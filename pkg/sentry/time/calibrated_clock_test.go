@@ -49,15 +49,15 @@ func TestConstantFrequency(t *testing.T) {
 		c.Update(false)
 	}
 
-	c.mu.RLock()
+	c.mu.Lock()
 	if !c.ready {
-		c.mu.RUnlock()
+		c.mu.Unlock()
 		t.Fatalf("clock not ready")
 		return // For checklocks consistency.
 	}
 	// A bit after the last sample.
 	now, ok := c.params.ComputeTime(750000)
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	if !ok {
 		t.Fatalf("ComputeTime ok got %v want true", ok)
 	}
@@ -74,24 +74,26 @@ func TestConstantFrequency(t *testing.T) {
 func TestGetTimeOverflow(t *testing.T) {
 	c := newTestCalibratedClock([]sample{{ref: 123}}, []TSCValue{math.MaxInt64})
 	c.mu.Lock()
+	c.seq.BeginWrite()
 	c.ready = true
 	c.params = Parameters{Frequency: 1}
+	c.seq.EndWrite()
 	c.mu.Unlock()
 
-	// Shared reader locks do not order the old reset's write with this read.
-	// An exclusive reset instead waits for this reader to unlock.
-	c.mu.RLock()
+	// GetTime must hold c.mu to reset the clock, so the reset cannot happen
+	// while the test holds it.
+	c.mu.Lock()
 	var got int64
 	var err error
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		got, err = c.GetTime()
 	})
-	readyWhileReadLocked := c.ready
-	c.mu.RUnlock()
+	readyWhileLocked := c.ready
+	c.mu.Unlock()
 	wg.Wait()
-	if !readyWhileReadLocked {
-		t.Error("clock reset while a reader held the mutex")
+	if !readyWhileLocked {
+		t.Error("clock reset while the test held the mutex")
 	}
 	if err != nil {
 		t.Fatalf("GetTime: %v", err)
@@ -99,11 +101,177 @@ func TestGetTimeOverflow(t *testing.T) {
 	if got != 123 {
 		t.Errorf("GetTime = %d, want 123 from reference clock", got)
 	}
-	c.mu.RLock()
+	c.mu.Lock()
 	ready := c.ready
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	if ready {
 		t.Error("clock remains ready after time computation overflow")
+	}
+	if params, ok := c.Params(); ok || params != (Parameters{}) {
+		t.Errorf("Params = %+v, %t after time computation overflow, want zero, false", params, ok)
+	}
+}
+
+// updatingReferenceClocks is a testReferenceClocks whose Sample and Cycles
+// first run an Update of c if update is set. Cycles then returns now.
+type updatingReferenceClocks struct {
+	testReferenceClocks
+	c      *CalibratedClock
+	update bool
+	now    TSCValue
+}
+
+// maybeUpdate runs an Update of r.c if r.update is set.
+func (r *updatingReferenceClocks) maybeUpdate() {
+	if r.update {
+		r.update = false
+		_, _ = r.c.Update(false)
+	}
+}
+
+// Sample implements referenceClocks.Sample.
+func (r *updatingReferenceClocks) Sample(c ClockID) (sample, error) {
+	r.maybeUpdate()
+	return r.testReferenceClocks.Sample(c)
+}
+
+// Cycles implements referenceClocks.Cycles.
+func (r *updatingReferenceClocks) Cycles() TSCValue {
+	r.maybeUpdate()
+	return r.now
+}
+
+// TestGetTimeConcurrentUpdate tests that GetTime does not combine parameters
+// with a TSC value read after an Update replaced them.
+func TestGetTimeConcurrentUpdate(t *testing.T) {
+	r := &updatingReferenceClocks{
+		testReferenceClocks: testReferenceClocks{
+			samples: []sample{
+				{before: 1000000, after: 1000001, ref: ReferenceNS(1 * ApproxUpdateInterval.Nanoseconds())},
+				{before: 2000000, after: 2000001, ref: ReferenceNS(2 * ApproxUpdateInterval.Nanoseconds())},
+				// The reference clock slows down, so the old parameters run
+				// ahead of the new ones after this sample.
+				{before: 3010000, after: 3010001, ref: ReferenceNS(3 * ApproxUpdateInterval.Nanoseconds())},
+			},
+		},
+		now: 3500000,
+	}
+	c := &CalibratedClock{ref: &sampler{clocks: r, overhead: defaultOverheadCycles}}
+	r.c = c
+	_, _ = c.Update(false)
+	if _, ready := c.Update(false); !ready {
+		t.Fatalf("clock not ready")
+	}
+
+	r.update = true
+	got, err := c.GetTime()
+	if err != nil {
+		t.Fatalf("GetTime: %v", err)
+	}
+	params, _ := c.Params()
+	want, ok := params.ComputeTime(r.now)
+	if !ok {
+		t.Fatalf("ComputeTime(%v) overflowed", r.now)
+	}
+	if got != want {
+		t.Errorf("GetTime = %d, want %d from the updated parameters", got, want)
+	}
+}
+
+// TestGetTimeUncalibratedConcurrentUpdate tests that GetTime does not return
+// the reference clock that it read while an Update calibrated the clock.
+func TestGetTimeUncalibratedConcurrentUpdate(t *testing.T) {
+	r := &updatingReferenceClocks{
+		testReferenceClocks: testReferenceClocks{
+			samples: []sample{
+				{before: 1000000, after: 1000001, ref: ReferenceNS(1 * ApproxUpdateInterval.Nanoseconds())},
+				{before: 2000000, after: 2000001, ref: ReferenceNS(2 * ApproxUpdateInterval.Nanoseconds())},
+				// GetTime's fallback reads this sample after the Update in
+				// Sample calibrates the clock, so GetTime must discard it.
+				{before: 2000002, after: 2000003, ref: ReferenceNS(2 * ApproxUpdateInterval.Nanoseconds())},
+			},
+		},
+		now: 2500000,
+	}
+	c := &CalibratedClock{ref: &sampler{clocks: r, overhead: defaultOverheadCycles}}
+	r.c = c
+	if _, ready := c.Update(false); ready {
+		t.Fatalf("clock ready after one sample")
+	}
+
+	r.update = true
+	got, err := c.GetTime()
+	if err != nil {
+		t.Fatalf("GetTime: %v", err)
+	}
+	params, ok := c.Params()
+	if !ok {
+		t.Fatalf("clock not ready")
+	}
+	want, ok := params.ComputeTime(r.now)
+	if !ok {
+		t.Fatalf("ComputeTime(%v) overflowed", r.now)
+	}
+	if got != want {
+		t.Errorf("GetTime = %d, want %d from the calibrated parameters", got, want)
+	}
+}
+
+// seqCheckingReferenceClocks is a testReferenceClocks that records whether
+// Sample runs, and whether a read of seq that began at epoch is still valid
+// when Sample runs.
+type seqCheckingReferenceClocks struct {
+	testReferenceClocks
+	seq            *sync.SeqCount
+	epoch          sync.SeqCountEpoch
+	sampled        bool
+	readOkInSample bool
+}
+
+// Sample implements referenceClocks.Sample.
+func (r *seqCheckingReferenceClocks) Sample(c ClockID) (sample, error) {
+	r.sampled = true
+	if r.seq.ReadOk(r.epoch) {
+		r.readOkInSample = true
+	}
+	return r.testReferenceClocks.Sample(c)
+}
+
+// TestUpdateSamplesInWriterCriticalSection tests that a reader that begins
+// before Update cannot complete its read with a TSC value taken after the
+// Update's sample.
+func TestUpdateSamplesInWriterCriticalSection(t *testing.T) {
+	r := &seqCheckingReferenceClocks{
+		testReferenceClocks: testReferenceClocks{
+			samples: []sample{{before: 1000000, after: 1000001, ref: 1}},
+		},
+	}
+	c := &CalibratedClock{ref: &sampler{clocks: r, overhead: defaultOverheadCycles}}
+	r.seq = &c.seq
+	r.epoch = c.seq.BeginRead()
+	_, _ = c.Update(false)
+	if !r.sampled {
+		t.Fatalf("Update did not sample the reference clock")
+	}
+	if r.readOkInSample {
+		t.Error("read that began before Update remained valid while Update sampled the reference clock")
+	}
+}
+
+func TestUpdateRejectsZeroFrequency(t *testing.T) {
+	// The TSC advances by at most one cycle in one second, so the frequency
+	// computes to zero.
+	c := newTestCalibratedClock([]sample{
+		{before: 0, after: 1, ref: 0},
+		{before: 1, after: 1, ref: 1_000_000_000},
+	}, nil)
+
+	_, _ = c.Update(false)
+	if params, ready := c.Update(false); ready {
+		t.Errorf("Update = %+v, %t, want not ready", params, ready)
+	}
+	if params, ok := c.Params(); ok {
+		t.Errorf("Params = %+v, %t, want not ready", params, ok)
 	}
 }
 
@@ -125,9 +293,9 @@ func TestUpdateReportsCalibrationReset(t *testing.T) {
 		t.Fatalf("second Update ready = %t, want %t", got, want)
 	}
 	_, ready = c.Update(false)
-	c.mu.RLock()
+	c.mu.Lock()
 	clockReady := c.ready
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	if got, want := clockReady, false; got != want {
 		t.Fatalf("clock ready after rejected calibration = %t, want %t", got, want)
 	}
@@ -230,18 +398,18 @@ func TestErrorCorrection(t *testing.T) {
 
 			// As the reference clock stabilizes, ensure that the clock error
 			// decreases.
-			c.mu.RLock()
+			c.mu.Lock()
 			initialErr := c.errorNS
-			c.mu.RUnlock()
+			c.mu.Unlock()
 			t.Logf("initial error: %v ns", initialErr)
 
 			_, ok = c.Update(false)
 			if !ok {
 				t.Fatalf("Update not ready")
 			}
-			c.mu.RLock()
+			c.mu.Lock()
 			currentErr := c.errorNS
-			c.mu.RUnlock()
+			c.mu.Unlock()
 			if currentErr.Magnitude() > initialErr.Magnitude() {
 				t.Errorf("errorNS increased, got %v want |%v| <= |%v|", currentErr, currentErr, initialErr)
 			}
@@ -250,9 +418,9 @@ func TestErrorCorrection(t *testing.T) {
 			if !ok {
 				t.Fatalf("Update not ready")
 			}
-			c.mu.RLock()
+			c.mu.Lock()
 			currentErr = c.errorNS
-			c.mu.RUnlock()
+			c.mu.Unlock()
 			if currentErr.Magnitude() > initialErr.Magnitude() {
 				t.Errorf("errorNS increased, got %v want |%v| <= |%v|", currentErr, currentErr, initialErr)
 			}
@@ -260,4 +428,36 @@ func TestErrorCorrection(t *testing.T) {
 			t.Logf("final error: %v ns", currentErr)
 		})
 	}
+}
+
+func BenchmarkCalibratedClockGetTime(b *testing.B) {
+	b.Run("Calibrated", func(b *testing.B) {
+		c := NewCalibratedClock(Monotonic)
+		for i := 0; ; i++ {
+			if _, ready := c.Update(false); ready {
+				break
+			}
+			if i == 100 {
+				b.Fatalf("clock not calibrated")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		benchmarkGetTime(b, c)
+	})
+	b.Run("Uncalibrated", func(b *testing.B) {
+		benchmarkGetTime(b, NewCalibratedClock(Monotonic))
+	})
+}
+
+// benchmarkGetTime runs c.GetTime in parallel.
+func benchmarkGetTime(b *testing.B, c *CalibratedClock) {
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := c.GetTime(); err != nil {
+				b.Errorf("GetTime: %v", err)
+				return
+			}
+		}
+	})
 }
