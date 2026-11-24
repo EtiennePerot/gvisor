@@ -99,6 +99,25 @@ func TestShouldExposeTpuDevice(t *testing.T) {
 	}
 }
 
+func TestShouldExposeDevice(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"/dev/nvidia0", true},
+		{"/dev/vfio/0", true},
+		{"/dev/infiniband/uverbs0", true},
+		// Not clean.
+		{"/dev/vfio/../sda", false},
+		{"/dev/vfio//0", false},
+		{"/dev/infiniband/uverbs/../../sda", false},
+	} {
+		if got := ShouldExposeDevice(tc.path, true, true, true); got != tc.want {
+			t.Errorf("ShouldExposeDevice(%q) = %t, want %t", tc.path, got, tc.want)
+		}
+	}
+}
+
 func TestSafeSetupAndMoveMountDanglingSymlink(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
