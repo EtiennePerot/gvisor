@@ -31,7 +31,10 @@ import (
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/pool"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 // startStuckChild starts a child process that never responds
@@ -359,6 +362,11 @@ func TestCreateSysmsgThreadDeadClone(t *testing.T) {
 	if _, ok := s.sysmsgStackPool.Get(); !ok {
 		t.Fatalf("expected sysmsgStackID to be returned to pool on failure")
 	}
+	s.kickSysmsgMu.Lock()
+	defer s.kickSysmsgMu.Unlock()
+	if s.numSysmsgStacksOutOfUse != 0 {
+		t.Errorf("numSysmsgStacksOutOfUse: got %d, want 0", s.numSysmsgStacksOutOfUse)
+	}
 }
 
 func TestSyscallThreadKillMarksSubprocessDead(t *testing.T) {
@@ -386,5 +394,68 @@ func TestInitSyscallThreadPoolExhausted(t *testing.T) {
 	p := &thread{tgid: 1 << 30, tid: 1 << 30}
 	if err := s.initSyscallThread(p, false); err == nil {
 		t.Fatalf("initSyscallThread succeeded when pool was exhausted, want error")
+	}
+}
+
+// isFreed returns true if `fr` has no reference in `mf`.
+func isFreed(mf *pgalloc.MemoryFile, fr memmap.FileRange) (freed bool) {
+	recoverArmed := true
+	defer func() {
+		if recoverArmed && recover() != nil { // Panic from `IncRef`, so the range was freed.
+			freed = true
+		}
+	}()
+	mf.IncRef(fr, 0)
+	recoverArmed = false
+	mf.DecRef(fr)
+	return false
+}
+
+// TestSyscallThreadDestroy verifies that `destroy` frees the stack range and
+// stack ID, unless it cannot unmap the message from the stub.
+func TestSyscallThreadDestroy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stubAddr  uintptr
+		wantFreed bool
+	}{
+		{name: "stub munmap fails", stubAddr: hostarch.PageSize, wantFreed: false},
+		{name: "not mapped in stub", stubAddr: 0, wantFreed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mf, err := createMemoryFile()
+			if err != nil {
+				t.Fatalf("cannot create memory file: %v", err)
+			}
+			defer mf.Destroy()
+			fr, err := mf.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
+			if err != nil {
+				t.Fatalf("cannot allocate the message: %v", err)
+			}
+			s := &subprocess{
+				memoryFile:      mf,
+				sysmsgStackPool: pool.Pool{Start: 0, Limit: 1},
+			}
+			id, ok := s.sysmsgStackPool.Get()
+			if !ok {
+				t.Fatalf("cannot get a stack ID")
+			}
+			st := &syscallThread{
+				subproc: s,
+				// The thread does not exist, so munmap in stub fails.
+				thread:        &thread{tgid: 1 << 30, tid: 1 << 30, sysmsgStackID: id},
+				stackRange:    fr,
+				stubAddr:      tc.stubAddr,
+				seccompNotify: atomicbitops.FromInt32(-1),
+			}
+			st.destroy()
+
+			if freed := isFreed(mf, fr); freed != tc.wantFreed {
+				t.Errorf("stack range freed: got %t, want %t", freed, tc.wantFreed)
+			}
+			if _, ok := s.sysmsgStackPool.Get(); ok != tc.wantFreed {
+				t.Errorf("stack ID returned to the pool: got %t, want %t", ok, tc.wantFreed)
+			}
+		})
 	}
 }

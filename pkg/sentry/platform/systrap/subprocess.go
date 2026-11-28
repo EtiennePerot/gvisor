@@ -177,6 +177,12 @@ type subprocess struct {
 	// counter instead of using len(sysmsgThreads) because we need to synchronize
 	// how many threads get created _before_ the creation happens.
 	numSysmsgThreads int
+	// numSysmsgStacksOutOfUse counts the sysmsg stacks that stay out of use
+	// because they may still be mapped in the stub. Each one takes a stack ID
+	// from sysmsgStackPool.
+	//
+	// +checklocks:kickSysmsgMu
+	numSysmsgStacksOutOfUse int
 
 	// contextQueue is a queue of all contexts that are ready to switch back to
 	// user mode.
@@ -914,11 +920,13 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	// Check if there's been an error.
 	if ctxState == sysmsg.ContextStateUnexpectedDeath {
 		threadID := ctx.threadID()
+		var sysmsgErr *platform.ContextError
 		s.sysmsgThreadsMu.RLock()
-		sysThread, ok := s.sysmsgThreads[threadID]
+		if sysThread, ok := s.sysmsgThreads[threadID]; ok && sysThread.msg.Err != 0 {
+			sysmsgErr = sysThread.msg.ConvertSysmsgErr()
+		}
 		s.sysmsgThreadsMu.RUnlock()
-		if ok && sysThread.msg.Err != 0 {
-			sysmsgErr := sysThread.msg.ConvertSysmsgErr()
+		if sysmsgErr != nil {
 			log.BugTraceback(sysmsgErr)
 			return false, false, hostarch.NoAccess, sysmsgErr
 		}
@@ -1050,7 +1058,7 @@ func (s *subprocess) kickSysmsgThread() bool {
 	}
 	numTimesStubKicked.Increment()
 	atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
-	if s.numSysmsgThreads < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
+	if s.numSysmsgThreads+s.numSysmsgStacksOutOfUse < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
 		s.numSysmsgThreads++
 		s.kickSysmsgMu.Unlock()
 		if err := s.createSysmsgThread(); err != nil {
@@ -1157,8 +1165,9 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 		return fmt.Errorf("createSysmsgThread: failed to get clone")
 	}
 	success := false
+	stackMayBeMapped := false
 	defer func() {
-		if !success {
+		if !success && !stackMayBeMapped {
 			s.sysmsgStackPool.Put(p.sysmsgStackID)
 		}
 	}()
@@ -1191,9 +1200,17 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 		return fmt.Errorf("failed to allocate a new stack: %w", err)
 	}
 	defer func() {
-		if !success {
-			s.memoryFile.DecRef(fr)
+		if success {
+			return
 		}
+		if stackMayBeMapped {
+			p.Warningf("The stub may still map the sysmsg stack, keeping %v and stack ID %d out of use", fr, p.sysmsgStackID)
+			s.kickSysmsgMu.Lock()
+			s.numSysmsgStacksOutOfUse++
+			s.kickSysmsgMu.Unlock()
+			return
+		}
+		s.memoryFile.DecRef(fr)
 	}()
 	sysThread := &sysmsgThread{
 		thread:     p,
@@ -1227,6 +1244,9 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	// stub threads, so lets map the future BPF stack as read-only and
 	// fill syscall arguments from the Sentry.
 	sysmsgStackAddr := sysThread.sysmsgPerThreadMemAddr() + sysmsg.PerThreadSharedStackOffset
+	// mapStack can fail after the stub mapped the stack, for example when
+	// the Sentry cannot read the result of the mmap.
+	stackMayBeMapped = true
 	err = sysThread.mapStack(sysmsgStackAddr, true)
 	if err != nil {
 		return fmt.Errorf("mmap failed: %w", err)
@@ -1249,9 +1269,10 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 		return fmt.Errorf("mmap failed: %w", err)
 	}
 
+	msgSelf := uint64(sysmsgStackAddr + sysmsg.MsgOffsetFromSharedStack)
 	sysThread.setMsg(sysmsg.StackAddrToMsg(sentryStackAddr))
 	sysThread.msg.Init(threadID)
-	sysThread.msg.Self = uint64(sysmsgStackAddr + sysmsg.MsgOffsetFromSharedStack)
+	sysThread.msg.Self = msgSelf
 	sysThread.msg.SyshandlerStack = uint64(sysmsg.StackAddrToSyshandlerStack(sysThread.sysmsgPerThreadMemAddr()))
 	sysThread.msg.Syshandler = uint64(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_syshandler))
 
@@ -1273,7 +1294,7 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	// Prepare to start the BPF process.
 	tregs := &arch.Registers{}
 	s.resetSysemuRegs(tregs)
-	setArchSpecificRegs(sysThread, tregs)
+	setArchSpecificRegs(msgSelf, tregs)
 	if err := p.setRegs(tregs); err != nil {
 		return fmt.Errorf("ptrace set regs failed: %w", err)
 	}

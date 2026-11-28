@@ -190,7 +190,8 @@ func (t *syscallThread) destroy() {
 			arch.SyscallArgument{Value: t.stubAddr},
 			arch.SyscallArgument{Value: syscallThreadMessageSize})
 		if err != nil {
-			t.thread.Warningf("munmap failed: %v", err)
+			t.thread.Warningf("Cannot unmap the syscall thread message from the stub, keeping %v and stack ID %d out of use: %v", t.stackRange, t.thread.sysmsgStackID, err)
+			return
 		}
 	}
 	t.subproc.memoryFile.DecRef(t.stackRange)
