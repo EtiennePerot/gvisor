@@ -127,6 +127,16 @@ Nonetheless, any changes to the Sentry are very security-sensitive and must be
 reviewed carefully to avoid introducing new escalation vectors. See
 `SECURITY.md` for various aspects of gVisor security.
 
+If gVisor cannot use a security measure on itself (e.g. it is denied due to
+insufficient host kernel permissions or running as unprivileged user), such
+codepaths should generally fail loudly and require an explicit configuration
+knob to bypass. Implicit fallbacks are not appropriate, except when they fall
+back to most-secure behavior. When a fallback to a not-most-secure behavior
+occurs, or when a configuration knob that bypasses a security measure is
+active and the measure does get bypassed, the Sentry should log a warning-level
+log prefixed with `SECURITY:`. This helps users self-diagnose security issues
+with an easy-to-grep log pattern.
+
 #### Compatibility in practice
 
 gVisor aims to match broad Linux-like behavior, but this is a moving target and
@@ -304,6 +314,10 @@ Do not run adversarial review:
 -   On changes that the human said are not meant to go upstream, such as
     exploratory prototypes, debug instrumentation, or local benchmark scripts.
 -   When the human explicitly tells you to skip it.
+-   Before you have a solid understanding of the intent and scope of the change
+    at hand. Confirm with the human if this is unclear before proceeding.
+-   On individual changes of a larger whole that is being split up, when that
+    larger whole has already been fully adversarially-reviewed.
 
 Scale the number of sub-agents to the size and risk of the change (a one-line
 fix needs fewer reviewers than a new Sentry feature).
@@ -314,26 +328,29 @@ The applicable set of sub-agents depends on the type of change. Consider these:
     the checks you may have added: bad permission checks, race conditions, user
     namespace considerations, ability for a compromised Sentry to do more than
     it used to be able to do before the change, etc. Must be present for any
-    Sentry, Gofer, `runsc`, or seccomp change.
+    Sentry, Gofer, `runsc`, or seccomp change. Not needed for test-only or
+    comment-only changes.
 -   Run a **security hardening agent** looking for ways to increase the security
     of your change further: usages of less-error-prone Linux system calls (e.g.
     FD-based over path-based file syscalls), specific flags in syscall that
     reduce the likelihood of the syscall being used for something it's not
     intended to do (e.g. `O_NOFOLLOW`, `O_PATH`, `O_CLOEXEC`, `O_NOCTTY`,
     `RESOLVE_*`, etc), tighter seccomp filter rules on the Sentry, etc. Must be
-    present for any Sentry, Gofer, `runsc`, or seccomp change.
+    present for any Sentry, Gofer, `runsc`, or seccomp change. Not needed for
+    test-only or comment-only changes.
 -   Run a **performance regression agent** looking for potential performance
     regressions, e.g. new dependency bloating the binary or adding `init()`
     functions, or adding a system call in the startup hot path causing an RCU
     stall, etc. Must be present for any Sentry, Gofer, or `runsc` change, or
-    changes to any of the performance-sensitive paths described above.
+    changes to any of the performance-sensitive paths described above. Not
+    needed for test-only or comment-only changes.
 -   Run a **performance optimization agent** looking for ways to optimize your
     change's performance, such as by avoiding allocations, adding `+checkescape`
     annotations, shortening functions where possible to make them inlineable,
     using newer higher-performance Go runtime features, using more efficient
     syscall patterns, etc. Must be present for any Sentry, Gofer, or `runsc`
     change, or changes to any of the performance-sensitive paths described
-    above.
+    above. Not needed for test-only or comment-only changes.
 -   Run a **testing exhaustivity agent** looking for missing test cases, e.g.
     adding more cases for black-box C++ syscall tests to more exhaustively cover
     expected behavior, or more ways to invoke `runsc` or gVisor in new ways that
@@ -352,7 +369,12 @@ The applicable set of sub-agents depends on the type of change. Consider these:
     to exist; ensure any agent-suggested documentation changes are scoped to
     strictly fixing actively-invalid documentation, not to adding a litany of
     caveats to existing still-generally-correct documentation. If in doubt, ask
-    the human if it is worth it.
+    the human if it is worth it. Not needed for test-only or comment-only
+    changes.
+-   Run a **change-simplification agent** looking for ways in which the change
+    can be made simpler and/or smaller. Must be present for any change larger
+    than a dozen non-test, non-comment, non-whitespace SLoC. Not needed for
+    test-only or comment-only changes.
 -   Run a **free-range agent** which is given the task to find what other
     sub-agents to spawn beyond the ones from the set above that are worth
     considering for the change at hand. Must be present for any change.
@@ -376,7 +398,11 @@ former arguments to determine whether they still hold. Do not reject a finding
 unless the sub-agent agrees with your reasoning for doing so. If you still
 disagree after three exchanges, list the finding as disputed in your report and
 let the human decide. If your eventual conclusion is that the finding should be
-acted upon, then implement it.
+acted upon, then implement it. If a rejected finding keeps coming up over and
+over by multiple sub-agents, you may add it to the brief shared with sub-agents,
+or in some cases it may be appropriate to leave a source code comment explaining
+this, so long as such a comment doesn't violate the repository's
+no-temporal-comments guidance.
 
 Review sub-agents may run tests or perform read-only operations without asking
 you for permission; do not tell them otherwise. If they need to modify code in
@@ -394,17 +420,20 @@ ended, run `make bazel-shutdown` in it, and then delete it.
 
 After you apply adversarial review findings, run build/tests/lint again. If any
 finding you applied may also result in performance changes, run benchmarks as
-well.
+well, unless the agent suggesting the performance change already ran them.
 
 You should stop adversarial review once sub-agents stop finding new issues and
 only nitpick or rehash previous findings that have already been rejected or
 listed as disputed. Follow-up rounds of adversarial review should still start
 with no more context than the first round, though you may include minimal
 context to avoid rehashing findings if the same finding comes up in at least two
-consecutive rounds of review. If a tenth consecutive round for the same request
+consecutive rounds of review. If a third consecutive round for the same request
 from the human (a new request resets the count; your own follow-up work does
 not) still leads you to change code or test logic, stop and ask the human how to
-proceed.
+proceed. If findings from a round of review have converged on functional changes
+and only touch on tests/comments, then future rounds of review past this round
+no longer need to run some agents (e.g. security and performance no longer
+apply), since functional changes have already converged.
 
 After you are done with these rounds of review, if they caused significant
 changes beyond your initial implementation or the human's initial request, or if
