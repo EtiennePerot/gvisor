@@ -764,12 +764,14 @@ func (t *thread) init() error {
 	// Set the TRACESYSGOOD option to differentiate real SIGTRAP.
 	// set PTRACE_O_EXITKILL to ensure that the unexpected exit of the
 	// sentry will immediately kill the associated stubs.
+	// Set PTRACE_O_TRACEFORK so that the kernel reports the PID of
+	// the new stub process.
 	errno := hostsyscall.RawSyscallErrno6(
 		unix.SYS_PTRACE,
 		unix.PTRACE_SETOPTIONS,
 		uintptr(t.tid),
 		0,
-		unix.PTRACE_O_TRACESYSGOOD|unix.PTRACE_O_TRACEEXIT|unix.PTRACE_O_EXITKILL,
+		unix.PTRACE_O_TRACESYSGOOD|unix.PTRACE_O_TRACEEXIT|unix.PTRACE_O_EXITKILL|unix.PTRACE_O_TRACEFORK,
 		0, 0)
 	if errno != 0 {
 		return fmt.Errorf("ptrace set options failed: %w", errno)
@@ -781,11 +783,12 @@ func (t *thread) init() error {
 //
 // This is _not_ for use by application system calls, rather it is for use when
 // a system call must be injected into the remote context (e.g. mmap, munmap).
-// Note that clones are handled separately.
-func (t *thread) syscall(regs *arch.Registers) (uintptr, error) {
+//
+// forkedPID is the PID of the process that the system call created.
+func (t *thread) syscall(regs *arch.Registers) (rval, forkedPID uintptr, err error) {
 	// Set registers.
 	if err := t.setRegs(regs); err != nil {
-		return 0, fmt.Errorf("ptrace set regs failed: %w", err)
+		return 0, 0, fmt.Errorf("ptrace set regs failed: %w", err)
 	}
 
 	for {
@@ -793,24 +796,39 @@ func (t *thread) syscall(regs *arch.Registers) (uintptr, error) {
 		// trap instruction which is right after the syscall
 		// instruction.
 		if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(t.tid), 0); errno != 0 {
-			return 0, fmt.Errorf("ptrace syscall-enter failed: %w", errno)
+			return 0, 0, fmt.Errorf("ptrace syscall-enter failed: %w", errno)
 		}
 
 		sig, err := t.wait(stopped)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if sig == unix.SIGTRAP {
 			// Reached the trap instruction after the system call.
 			break
 		}
+		if sig == unix.SIGTRAP|unix.PTRACE_EVENT_FORK<<8 {
+			// The kernel created a process, but the thread isn't at
+			// the trap instruction yet.
+			pid, err := t.getEventMessage()
+			if err != nil {
+				return 0, 0, fmt.Errorf("cannot get the PID of the new process: %w", err)
+			}
+			forkedPID = pid
+			// Detach now, so that the process runs while the thread
+			// goes to the trap instruction.
+			if err := detachForked(pid); err != nil {
+				return 0, 0, err
+			}
+			continue
+		}
 		if sig == unix.SIGSYS {
 			var si linux.SignalInfo
 			if err := t.getSignalInfo(&si); err != nil {
-				return 0, fmt.Errorf("cannot get signal info: %w", err)
+				return 0, 0, fmt.Errorf("cannot get signal info: %w", err)
 			}
 			if si.Code == linux.SYS_SECCOMP {
-				return 0, errStubSeccompRejected
+				return 0, 0, errStubSeccompRejected
 			}
 		}
 		// Some other signal caused a thread stop. Ignore.
@@ -821,9 +839,10 @@ func (t *thread) syscall(regs *arch.Registers) (uintptr, error) {
 
 	// Grab registers.
 	if err := t.getRegs(regs); err != nil {
-		return 0, fmt.Errorf("ptrace get regs failed: %w", err)
+		return 0, 0, fmt.Errorf("ptrace get regs failed: %w", err)
 	}
-	return syscallReturnValue(regs)
+	rval, err = syscallReturnValue(regs)
+	return rval, forkedPID, err
 }
 
 // syscallIgnoreInterrupt ignores interrupts on the system call thread and
@@ -834,7 +853,7 @@ func (t *thread) syscallIgnoreInterrupt(
 	args ...arch.SyscallArgument) (uintptr, error) {
 	for {
 		regs := createSyscallRegs(initRegs, sysno, args...)
-		rval, err := t.syscall(&regs)
+		rval, _, err := t.syscall(&regs)
 		switch err {
 		case ERESTARTSYS:
 			continue

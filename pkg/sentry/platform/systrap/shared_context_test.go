@@ -303,10 +303,81 @@ func TestThreadWaitECHILD(t *testing.T) {
 	}
 }
 
+// TestThreadCreateStubForgedTrap verifies that createStub fails with
+// `errNoForkEvent` when the source thread stops for a SIGTRAP while
+// the kernel hasn't reported any new process creation.
+func TestThreadCreateStubForgedTrap(t *testing.T) {
+	src := newTestStub(t)
+
+	// src stops for this signal before it runs the clone.
+	if err := unix.Tgkill(int(src.tgid), int(src.tid), unix.SIGTRAP); err != nil {
+		t.Fatalf("tgkill failed: %v", err)
+	}
+	if _, err := src.createStub(); !errors.Is(err, errNoForkEvent) {
+		t.Errorf("createStub got error %v, want %v", err, errNoForkEvent)
+	}
+}
+
+// TestThreadCreateStubRepeatedly verifies that a thread can create stub
+// processes one after the other.
+func TestThreadCreateStubRepeatedly(t *testing.T) {
+	src := newTestStub(t)
+
+	for range 100 {
+		child, err := src.createStub()
+		if err != nil {
+			t.Fatalf("createStub failed: %v", err)
+		}
+		child.kill()
+		_, _ = child.wait(killed)
+	}
+}
+
+// TestDetachForkedUnexpectedStop verifies that `detachForked` fails and
+// kills the process when the first stop of the process isn't for SIGSTOP.
+func TestDetachForkedUnexpectedStop(t *testing.T) {
+	th := newTestStub(t)
+
+	// th stops for this signal (so not SIGSTOP).
+	if err := unix.Tgkill(int(th.tgid), int(th.tid), unix.SIGUSR1); err != nil {
+		t.Fatalf("tgkill failed: %v", err)
+	}
+	if err := unix.PtraceCont(int(th.tid), 0); err != nil {
+		t.Fatalf("cannot resume the stub: %v", err)
+	}
+	if err := detachForked(uintptr(th.tid)); err == nil {
+		t.Error("detachForked succeeded, want error")
+	}
+	if !threadDead(t, th.tid) {
+		t.Errorf("stub %d is alive after detachForked", th.tid)
+	}
+}
+
+// TestDetachForkedNoProcess verifies that `detachForked` fails when
+// the wait for the process fails.
+func TestDetachForkedNoProcess(t *testing.T) {
+	if err := detachForked(1 << 30); !errors.Is(err, unix.ECHILD) {
+		t.Errorf("detachForked got error %v, want %v", err, unix.ECHILD)
+	}
+}
+
+// TestThreadCreateStubChildExits verifies that `createStub` fails
+// when the new stub process exits and doesn't stop itself.
+func TestThreadCreateStubChildExits(t *testing.T) {
+	src := newTestStub(t)
+
+	// The new stub process exits when its parent is different from
+	// expected.
+	setStubExpectedPPID(&src.initRegs, ^uint64(0))
+	if _, err := src.createStub(); !errors.Is(err, errDeadSubprocess) {
+		t.Errorf("createStub got error %v, want %v", err, errDeadSubprocess)
+	}
+}
+
 func TestThreadSyscallDeadThread(t *testing.T) {
 	missing := &thread{tgid: 1 << 30, tid: 1 << 30}
 	var regs arch.Registers
-	_, err := missing.syscall(&regs)
+	_, _, err := missing.syscall(&regs)
 	if !errors.Is(err, unix.ESRCH) {
 		t.Fatalf("syscall got error %v, want %v", err, unix.ESRCH)
 	}

@@ -23,10 +23,16 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/seccomp"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
 // testBadArch is a compat architecture.
 const testBadArch = unix.AUDIT_ARCH_I386
+
+// setStubExpectedPPID sets the PPID that a new stub process expects.
+func setStubExpectedPPID(regs *arch.Registers, ppid uint64) {
+	regs.R15 = ppid
+}
 
 // TestStubFilterConfinementAMD64 checks the AMD64-only rules of the stub
 // programs.
