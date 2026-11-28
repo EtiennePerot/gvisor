@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/pool"
@@ -69,7 +70,8 @@ func newChildSharedContext(pid int) *sharedContext {
 	s := &subprocess{
 		contextQueue: queue,
 		syscallThread: &syscallThread{
-			thread: child,
+			thread:        child,
+			seccompNotify: atomicbitops.FromInt32(-1),
 		},
 		sysmsgThreads: map[uint32]*sysmsgThread{
 			threadID: {thread: child},

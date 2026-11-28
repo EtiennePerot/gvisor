@@ -19,6 +19,9 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 func TestVerifySeccompNotifyFDListener(t *testing.T) {
@@ -27,7 +30,7 @@ func TestVerifySeccompNotifyFDListener(t *testing.T) {
 	if !seccompNotifyIsSupported {
 		t.Skip("seccomp user notification is not supported")
 	}
-	fd := as.(*subprocess).syscallThread.seccompNotify.Fd()
+	fd := uintptr(as.(*subprocess).syscallThread.seccompNotify.Load())
 	if err := verifySeccompNotifyFD(fd); err != nil {
 		t.Errorf("verifySeccompNotifyFD(listener) = %v, want nil", err)
 	}
@@ -90,5 +93,111 @@ func TestVerifySeccompNotifyFDNotListener(t *testing.T) {
 		if err := verifySeccompNotifyFD(tc.fd); err == nil {
 			t.Errorf("verifySeccompNotifyFD(%s) = nil, want error", tc.name)
 		}
+	}
+}
+
+// TestSeccompListenerSingleOwner verifies that a seccomp listener FD has at
+// most one owner, and that only this owner closes it.
+func TestSeccompListenerSingleOwner(t *testing.T) {
+	// newSystrapTest initializes `seccompNotifyIsSupported`.
+	s, as, _, _ := newSystrapTest(t)
+	if !seccompNotifyIsSupported {
+		t.Skip("seccomp user notification is not supported")
+	}
+	owned := uintptr(as.(*subprocess).syscallThread.seccompNotify.Load())
+	if fd, err := ownSeccompNotifyFD(owned); err == nil {
+		t.Fatalf("ownSeccompNotifyFD(%d) = %d for an FD that has an owner, want error", owned, fd)
+	}
+	// Check 32-bit truncation.
+	if fd, err := ownSeccompNotifyFD(1<<32 | owned); err == nil {
+		t.Fatalf("ownSeccompNotifyFD(1<<32 | %d) = %d, want error", owned, fd)
+	}
+	// The rejected calls did not close the FD.
+	if err := verifySeccompNotifyFD(owned); err != nil {
+		t.Errorf("verifySeccompNotifyFD(%d) after the rejected ownSeccompNotifyFD calls = %v, want nil", owned, err)
+	}
+
+	// memFD should be detected as not being a notification FD.
+	memFD := s.memoryFile.FD()
+	if fd, err := ownSeccompNotifyFD(uintptr(memFD)); err == nil {
+		t.Fatalf("ownSeccompNotifyFD(memory file) = %d, want error", fd)
+	}
+	notOwner := atomicbitops.FromInt32(int32(memFD))
+	closeSeccompNotifyFD(&notOwner)
+	if got := notOwner.Load(); got != -1 {
+		t.Errorf("non-owner of FD %d after closeSeccompNotifyFD = %d, want -1", memFD, got)
+	}
+	if _, err := unix.FcntlInt(uintptr(memFD), unix.F_GETFD, 0); err != nil {
+		t.Errorf("memory file FD %d after the rejected ownSeccompNotifyFD call and closeSeccompNotifyFD: got error %v, want nil", memFD, err)
+	}
+
+	// The first owner is the syscall thread of a dead subprocess.
+	// Its thread ID refers to nothing, so `release` reaps nothing.
+	dead := &subprocess{syscallThread: &syscallThread{
+		thread:        &thread{tgid: 1 << 30, tid: 1 << 30},
+		seccompNotify: atomicbitops.FromInt32(-1),
+	}}
+	dead.dead.Store(true)
+	first := &dead.syscallThread.seccompNotify
+	// The second owner is a syscall thread that `destroy` can clean up.
+	fr, err := s.memoryFile.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("cannot allocate a syscall message: %v", err)
+	}
+	second := syscallThread{
+		subproc:       &subprocess{memoryFile: s.memoryFile},
+		thread:        &thread{},
+		stackRange:    fr,
+		seccompNotify: atomicbitops.FromInt32(-1),
+	}
+
+	// A duplicate of the listener has no owner.
+	dup, err := unix.FcntlInt(owned, unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("cannot duplicate the listener: %v", err)
+	}
+	fd, err := ownSeccompNotifyFD(uintptr(dup))
+	if err != nil {
+		_ = unix.Close(dup)
+		t.Fatalf("ownSeccompNotifyFD(%d) failed: %v", dup, err)
+	}
+	first.Store(fd)
+	dead.release()
+	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != unix.EBADF {
+		t.Errorf("FD %d after release of the first owner: got error %v, want %v", dup, err, unix.EBADF)
+	}
+	if got := first.Load(); got != -1 {
+		t.Errorf("first owner of FD %d after release = %d, want -1", dup, got)
+	}
+
+	// The FD number is in use again, with the second owner. The second
+	// release of the first owner doesn't close the FD and doesn't remove
+	// the second owner.
+	reused, err := unix.FcntlInt(owned, unix.F_DUPFD_CLOEXEC, dup)
+	if err != nil {
+		t.Fatalf("cannot reuse FD %d: %v", dup, err)
+	}
+	if reused != dup {
+		_ = unix.Close(reused)
+		t.Fatalf("cannot reuse FD %d: it is in use", dup)
+	}
+	fd, err = ownSeccompNotifyFD(uintptr(dup))
+	if err != nil {
+		_ = unix.Close(dup)
+		t.Fatalf("ownSeccompNotifyFD(%d) failed after release of the first owner: %v", dup, err)
+	}
+	second.seccompNotify.Store(fd)
+	dead.release()
+	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != nil {
+		t.Errorf("FD %d after a second release of the first owner: got error %v, want nil", dup, err)
+	}
+	if fd, err := ownSeccompNotifyFD(uintptr(dup)); err == nil {
+		t.Errorf("ownSeccompNotifyFD(%d) = %d after a second release of the first owner, want error", dup, fd)
+	}
+
+	// `destroy` closes the listener of the syscall thread.
+	second.destroy()
+	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != unix.EBADF {
+		t.Errorf("FD %d after destroy of the second owner: got error %v, want %v", dup, err, unix.EBADF)
 	}
 }
