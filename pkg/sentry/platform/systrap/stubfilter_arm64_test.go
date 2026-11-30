@@ -17,7 +17,15 @@
 
 package systrap
 
-import "golang.org/x/sys/unix"
+import (
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
+)
 
 // testBadArch is a compat architecture.
 const testBadArch = unix.AUDIT_ARCH_ARM
+
+// setStubExpectedPPID sets the PPID that a new stub process expects.
+func setStubExpectedPPID(regs *arch.Registers, ppid uint64) {
+	regs.Regs[7] = ppid
+}
