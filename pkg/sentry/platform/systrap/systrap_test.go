@@ -16,6 +16,7 @@ package systrap
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -294,4 +296,179 @@ func threadDead(t *testing.T, tid int32) bool {
 	}
 	fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
 	return len(fields) == 0 || fields[0] == "Z" || fields[0] == "X"
+}
+
+// waitForRequestHandler returns when the request handler of `s` is not
+// attached to the syscall thread.
+func waitForRequestHandler(s *subprocess) {
+	// Wait for s.syscallThreadMu to become free.
+	s.syscallThreadMu.Lock()
+	defer s.syscallThreadMu.Unlock() // Must be in a `defer` to please SA2001.
+}
+
+// newSubprocessWithLimitedStub returns the subprocess of a new address space
+// whose stub can map only `room` more bytes.
+// New stub threads are cloned from the syscall thread and copy its limit,
+// so each later sysmsg thread setup fails at the first stub `mmap`.
+func newSubprocessWithLimitedStub(t *testing.T, room uint64) *subprocess {
+	t.Helper()
+	p, err := New(platform.Options{DisableSyscallPatching: true, DisableFastPath: true})
+	if err != nil {
+		t.Fatalf("cannot create the Systrap platform: %v", err)
+	}
+	as, err := p.NewAddressSpace(platform.AddressSpaceOptions{})
+	if err != nil {
+		t.Fatalf("cannot create the address space: %v", err)
+	}
+	s := as.(*subprocess)
+	t.Cleanup(as.Release)
+	// This cleanup runs before the release, so that the stub does not return
+	// to globalPool with its address space limit. The request handler panics
+	// if the stub dies before it detaches.
+	t.Cleanup(func() {
+		waitForRequestHandler(s)
+		s.kill()
+	})
+	// The new subprocess already has one sysmsg thread, so one more thread
+	// setup needs maxSysmsgThreads of at least 2.
+	if maxSysmsgThreads < 2 {
+		t.Skipf("maxSysmsgThreads is %d, want at least 2", maxSysmsgThreads)
+	}
+
+	tid := int(s.syscallThread.thread.tid)
+	statm, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", tid))
+	if err != nil {
+		t.Fatalf("cannot read the size of the stub: %v", err)
+	}
+	// The first field is the size of the address space in pages.
+	var pages uint64
+	if _, err := fmt.Sscan(string(statm), &pages); err != nil {
+		t.Fatalf("cannot parse statm %q: %v", statm, err)
+	}
+	var limit unix.Rlimit
+	if err := unix.Prlimit(tid, unix.RLIMIT_AS, nil, &limit); err != nil {
+		t.Fatalf("cannot read the address space limit of the stub: %v", err)
+	}
+	limit.Cur = pages*uint64(hostarch.PageSize) + room
+	if err := unix.Prlimit(tid, unix.RLIMIT_AS, &limit, nil); err != nil {
+		t.Fatalf("cannot set the address space limit of the stub: %v", err)
+	}
+	return s
+}
+
+// stubMappedRange returns the file range that the stub of `s` maps at `addr`,
+// or false if the stub has nothing mapped there.
+func stubMappedRange(t *testing.T, s *subprocess, addr, length uintptr) (memmap.FileRange, bool) {
+	t.Helper()
+	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", s.syscallThread.thread.tid))
+	if err != nil {
+		t.Fatalf("cannot read the mappings of the stub: %v", err)
+	}
+	for _, line := range strings.Split(string(maps), "\n") {
+		var (
+			start, end, offset uint64
+			perms              string
+		)
+		if _, err := fmt.Sscanf(line, "%x-%x %s %x", &start, &end, &perms, &offset); err != nil {
+			continue
+		}
+		if start <= uint64(addr) && uint64(addr) < end {
+			offset += uint64(addr) - start
+			return memmap.FileRange{Start: offset, End: offset + uint64(length)}, true
+		}
+	}
+	return memmap.FileRange{}, false
+}
+
+// TestCreateSysmsgThreadKeepsMappedStack verifies that a sysmsg thread setup
+// that fails after the stack may be mapped in the stub keeps the stack range
+// allocated and the stack ID out of the pool.
+func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// room is the address space that the stub can still map.
+		room       uint64
+		wantMapped bool
+	}{
+		// The mmap of the stack fails.
+		{name: "stack not mapped", room: 0},
+		// The mmap of the private stack fails.
+		{name: "stack mapped", room: uint64(sysmsg.PerThreadSharedStackSize), wantMapped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSubprocessWithLimitedStub(t, tc.room)
+			// The pool returns the last stack ID put into it, so the
+			// next sysmsg thread setup will get this one.
+			stackID, ok := s.sysmsgStackPool.Get()
+			if !ok {
+				t.Fatalf("cannot get a stack ID")
+			}
+			s.sysmsgStackPool.Put(stackID)
+
+			if err := s.createSysmsgThread(); !errors.Is(err, unix.ENOMEM) {
+				t.Fatalf("createSysmsgThread got error %v, want %v", err, unix.ENOMEM)
+			}
+			s.kickSysmsgMu.Lock()
+			outOfUse := s.numSysmsgStacksOutOfUse
+			s.kickSysmsgMu.Unlock()
+			if outOfUse != 1 {
+				t.Errorf("numSysmsgStacksOutOfUse: got %d, want 1", outOfUse)
+			}
+			if id, ok := s.sysmsgStackPool.Get(); ok && id == stackID {
+				t.Errorf("stack ID %d returned to the pool", id)
+			}
+			stackAddr := stubSysmsgStack + sysmsg.PerThreadMemSize*uintptr(stackID) + sysmsg.PerThreadSharedStackOffset
+			fr, mapped := stubMappedRange(t, s, stackAddr, sysmsg.PerThreadSharedStackSize)
+			if mapped != tc.wantMapped {
+				t.Fatalf("stack mapped at %#x in the stub: got %t, want %t", stackAddr, mapped, tc.wantMapped)
+			}
+			if mapped && isFreed(s.memoryFile, fr) {
+				t.Errorf("stack range %v was freed", fr)
+			}
+		})
+	}
+}
+
+// TestKickSysmsgThreadStopsAtMaxThreads verifies that `kickSysmsgThread`
+// counts sysmsg threads and stacks out of use against `maxSysmsgThreads`.
+func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// outOfUse is the number of stacks out of use, and free is the
+		// number of sysmsg threads that the subprocess can still
+		// create.
+		outOfUse, free int
+		// wantOutOfUse is the number of stacks out of use after the
+		// kick.
+		wantOutOfUse int
+	}{
+		{name: "threads at the limit", outOfUse: 0, free: 0, wantOutOfUse: 0},
+		{name: "threads and stacks out of use at the limit", outOfUse: 1, free: 0, wantOutOfUse: 1},
+		{name: "below the limit", outOfUse: 1, free: 1, wantOutOfUse: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSubprocessWithLimitedStub(t, 0)
+			threadsInUse := maxSysmsgThreads - tc.outOfUse - tc.free
+
+			// Make `canKickSysmsgThread` ask for more threads than
+			// `maxSysmsgThreads`, such that only that limit stops a new
+			// thread.
+			atomic.StoreUint32(&s.contextQueue.numActiveContexts, 1<<16)
+			atomic.StoreUint32(&s.contextQueue.numActiveThreads, 1<<15)
+			s.kickSysmsgMu.Lock()
+			s.numSysmsgThreads = threadsInUse
+			s.numSysmsgStacksOutOfUse = tc.outOfUse
+			s.kickSysmsgMu.Unlock()
+
+			if !s.kickSysmsgThread() {
+				t.Fatalf("kickSysmsgThread got false, want true")
+			}
+
+			s.kickSysmsgMu.Lock()
+			defer s.kickSysmsgMu.Unlock()
+			if s.numSysmsgStacksOutOfUse != tc.wantOutOfUse {
+				t.Errorf("numSysmsgStacksOutOfUse: got %d, want %d", s.numSysmsgStacksOutOfUse, tc.wantOutOfUse)
+			}
+		})
+	}
 }

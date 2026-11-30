@@ -165,7 +165,7 @@ func (s *subprocess) restoreArchSpecificState(ctx *sysmsg.ThreadContext, ac *arc
 	ctx.TLS = uint64(ac.TLS())
 }
 
-func setArchSpecificRegs(sysThread *sysmsgThread, regs *arch.Registers) {
+func setArchSpecificRegs(msgSelf uint64, regs *arch.Registers) {
 }
 
 func (s *subprocess) retrieveArchSpecificState(ctx *sysmsg.ThreadContext, ac *arch.Context64) {
