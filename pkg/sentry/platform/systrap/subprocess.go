@@ -220,8 +220,9 @@ func (s *subprocess) initSyscallThread(ptraceThread *thread, seccompNotify bool)
 
 	ptraceThread.sysmsgStackID = id
 	t := syscallThread{
-		subproc: s,
-		thread:  ptraceThread,
+		subproc:       s,
+		thread:        ptraceThread,
+		seccompNotify: atomicbitops.FromInt32(-1),
 	}
 
 	if err := t.init(seccompNotify); err != nil {
@@ -535,9 +536,7 @@ func (s *subprocess) release() {
 		return
 	}
 	if s.syscallThread != nil {
-		if s.syscallThread.seccompNotify != nil {
-			s.syscallThread.seccompNotify.Close()
-		}
+		closeSeccompNotifyFD(&s.syscallThread.seccompNotify)
 		wstatus := unix.WaitStatus(0)
 		unix.Wait4(int(s.syscallThread.thread.tid), &wstatus, unix.WNOHANG, nil)
 	}

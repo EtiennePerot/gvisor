@@ -136,6 +136,7 @@ go_test(
     env = {"GLIBC_TUNABLES": "glibc.pthread.rseq=0"},
     deps = [
         "//pkg/abi/linux",
+        "//pkg/atomicbitops",
         "//pkg/bpf",
         "//pkg/context",
         "//pkg/cpuid",
