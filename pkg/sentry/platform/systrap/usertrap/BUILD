@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -28,4 +28,11 @@ go_library(
         "//pkg/usermem",
         "@org_golang_x_sys//unix:go_default_library",
     ],
+)
+
+go_test(
+    name = "usertrap_test",
+    size = "small",
+    srcs = ["usertrap_amd64_test.go"],
+    embed = [":usertrap"],
 )
