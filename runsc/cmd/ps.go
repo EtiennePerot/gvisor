@@ -16,11 +16,14 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"text/tabwriter"
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
-	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -40,7 +43,7 @@ func (*PS) Name() string {
 
 // Synopsis implements subcommands.Command.Synopsis.
 func (*PS) Synopsis() string {
-	return "ps displays the processes running inside a container"
+	return "ps displays the sandbox process that runs a container"
 }
 
 // Usage implements subcommands.Command.Usage.
@@ -75,20 +78,30 @@ func (ps *PS) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcomm
 	if err != nil {
 		util.Fatalf("loading container: %v", err)
 	}
-	pList, err := c.Processes()
+	// Programs written for `runc`, such as the `runc` shim of `containerd`,
+	// interpret the PIDs that this command returns as host PIDs.
+	// Thus, all formats print **host** PIDs only.
+	pids, err := c.HostPIDs()
 	if err != nil {
-		util.Fatalf("getting processes for container: %v", err)
+		util.Fatalf("getting host PIDs for container: %v", err)
 	}
 
 	switch ps.format {
 	case "table":
-		fmt.Println(controlapi.ProcessListToTable(pList))
+		tw := tabwriter.NewWriter(os.Stdout, 10, 1, 3, ' ', 0)
+		fmt.Fprintln(tw, "PID\tSANDBOX")
+		for _, pid := range pids {
+			fmt.Fprintf(tw, "%d\t%s\n", pid, c.Sandbox.ID)
+		}
+		_ = tw.Flush()
+		// Hint for humans. Stdout must remain parsable, so this goes to stderr.
+		fmt.Fprintln(os.Stderr, "Note: this is the sandbox process that runs the container. `runsc debug --ps` lists the processes inside the container.")
 	case "json":
-		o, err := controlapi.PrintPIDsJSON(pList)
+		o, err := json.Marshal(pids)
 		if err != nil {
 			util.Fatalf("generating JSON: %v", err)
 		}
-		fmt.Println(o)
+		fmt.Println(string(o))
 	default:
 		util.Fatalf("unsupported format: %s", ps.format)
 	}

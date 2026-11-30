@@ -41,7 +41,6 @@ go_library(
         "@com_github_containerd_containerd_api//runtime/sandbox/v1:go_default_library",
         "@com_github_containerd_containerd_api//runtime/task/v3:go_default_library",
         "@com_github_containerd_containerd_api//types:go_default_library",
-        "@com_github_containerd_containerd_api//types/runc/options:go_default_library",
         "@com_github_containerd_containerd_api//types/task:go_default_library",
         "@com_github_containerd_containerd_v2//cmd/containerd-shim-runc-v2/process:go_default_library",
         "@com_github_containerd_containerd_v2//core/events:go_default_library",
