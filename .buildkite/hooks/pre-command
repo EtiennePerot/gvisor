@@ -30,7 +30,7 @@ buildkite-agent artifact download 'tools/bazeldefs/*' . || true
 # as should Go itself. We just install some extra bits and pieces.
 export DEBIAN_FRONTEND=noninteractive
 packages=(
-  make linux-libc-dev graphviz jq curl binutils gnupg gnupg-agent
+  make linux-libc-dev jq curl binutils gnupg gnupg-agent
   gcc pkg-config apt-transport-https ca-certificates
   software-properties-common rsync kmod systemd unzip
 )
