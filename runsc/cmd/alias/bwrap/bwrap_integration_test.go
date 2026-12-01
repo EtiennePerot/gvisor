@@ -1196,3 +1196,61 @@ func TestDev(t *testing.T) {
 		})
 	}
 }
+
+// TestArgsAfterSubcommand checks that the bwrap arguments start after the
+// subcommand name, also when an earlier argument is "bwrap".
+func TestArgsAfterSubcommand(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatalf("failed to configure exe path: %v", err)
+	}
+
+	stop := testutil.StartReaper()
+	defer stop()
+
+	bwrapArgs := []string{"--ro-bind", "/", "/", "--", "/bin/echo", "ok"}
+	tests := []struct {
+		name string
+		cmd  func(t *testing.T) *exec.Cmd
+	}{
+		{
+			// Tools find bwrap through PATH, so argv[0] is the bare name.
+			// runsc then gets no global flags, so XDG_RUNTIME_DIR sets the
+			// runtime root directory.
+			name: "Alias",
+			cmd: func(t *testing.T) *exec.Cmd {
+				link := filepath.Join(t.TempDir(), "bwrap")
+				if err := os.Symlink(specutils.ExePath, link); err != nil {
+					t.Fatalf("failed to create symlink: %v", err)
+				}
+				xdgDir := t.TempDir()
+				t.Cleanup(func() { specutils.UnmountNullNetNS(filepath.Join(xdgDir, "runsc")) })
+				cmd := exec.Command(link, bwrapArgs...)
+				cmd.Args[0] = "bwrap"
+				cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+xdgDir)
+				return cmd
+			},
+		},
+		{
+			name: "GlobalFlagValue",
+			cmd: func(t *testing.T) *exec.Cmd {
+				args := append([]string{"--root", newRunRootDir(t), "--debug-command", "bwrap", "bwrap"}, bwrapArgs...)
+				return exec.Command(specutils.ExePath, args...)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := tc.cmd(t)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := testutil.RunCmd(cmd); err != nil {
+				t.Fatalf("bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+			if got, want := stdout.String(), "ok\n"; got != want {
+				t.Errorf("stdout = %q, want %q", got, want)
+			}
+		})
+	}
+}

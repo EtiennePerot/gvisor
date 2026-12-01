@@ -253,30 +253,19 @@ func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 	return cfg, nil
 }
 
-func (c *Cli) getBwrapArgs(args []string) []string {
-	delimiter := c.Name()
-	// Skip all arguments until the delimiter.
-	for i, arg := range args {
-		if arg == delimiter {
-			return args[i+1:]
-		}
-	}
-	return nil
-}
-
 // Execute implements subcommands.Command.Execute.
 func (c *Cli) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
 	conf := args[0].(*config.Config)
 	waitStatus := args[1].(*unix.WaitStatus)
 
-	// Parse bwrap arguments.
-	bwrapArgs := c.getBwrapArgs(os.Args)
-	cfg, err := parseBwrapArgs(bwrapArgs)
+	// The bwrap arguments follow the subcommand name, which is the first
+	// argument after the global flags. When runsc runs as "bwrap",
+	// HandleAlias inserts that name.
+	cfg, err := parseBwrapArgs(flag.CommandLine.Args()[1:])
 	if err != nil {
 		return util.Errorf("bwrap: %v", err)
 	}
 	cfg.runscConfig = conf
-	// When called as `runsc bwrap`, arguments start at index 2.
 	return do(ctx, cfg, waitStatus)
 }
 
