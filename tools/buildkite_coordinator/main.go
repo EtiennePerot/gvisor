@@ -55,7 +55,7 @@ const (
 
 	// reservedJobsPerBuild is how many reserved jobs, with job acquisition
 	// tokens, the pool keeps ready for each build on each queue.
-	reservedJobsPerBuild = 10
+	reservedJobsPerBuild = 32
 
 	// httpShutdownTimeout and stackShutdownTimeout bound draining requests and
 	// deregistering the stack at shutdown.
