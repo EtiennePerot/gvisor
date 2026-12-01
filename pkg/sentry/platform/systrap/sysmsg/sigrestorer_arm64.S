@@ -19,4 +19,6 @@
 __export_restore_rt:
   mov x8, __NR_rt_sigreturn
   svc #0
+.global __export_restore_rt_end;
+__export_restore_rt_end:
 .size __export_restore_rt,.-__export_restore_rt

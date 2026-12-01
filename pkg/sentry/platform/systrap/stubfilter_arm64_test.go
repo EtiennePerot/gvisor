@@ -29,3 +29,9 @@ const testBadArch = unix.AUDIT_ARCH_ARM
 func setStubExpectedPPID(regs *arch.Registers, ppid uint64) {
 	regs.Regs[7] = ppid
 }
+
+// archStubSyscalls returns no system calls: the arm64 sysmsg code has no
+// arch-specific system calls.
+func archStubSyscalls([][]string) []stubSyscall {
+	return nil
+}

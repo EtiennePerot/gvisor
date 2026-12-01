@@ -19,4 +19,6 @@
 __export_restore_rt:
   movq $__NR_rt_sigreturn, %rax
   syscall
+.global __export_restore_rt_end;
+__export_restore_rt_end:
 .size __export_restore_rt,.-__export_restore_rt

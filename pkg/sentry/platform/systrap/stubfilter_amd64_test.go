@@ -34,12 +34,28 @@ func setStubExpectedPPID(regs *arch.Registers, ppid uint64) {
 	regs.R15 = ppid
 }
 
+// archStubSyscalls returns the amd64-only system calls of the sysmsg code.
+func archStubSyscalls(sysmsgStacks [][]string) []stubSyscall {
+	return []stubSyscall{
+		{"arch_prctl_set_fs", sysmsgCode, unix.SYS_ARCH_PRCTL, [6]uint64{linux.ARCH_SET_FS, 0x1000}, sysmsgStacks, allow},
+		{"arch_prctl_get_fs", sysmsgCode, unix.SYS_ARCH_PRCTL, [6]uint64{linux.ARCH_GET_FS, testStubData}, sysmsgStacks, allow},
+		{"arch_prctl_set_gs", sysmsgCode, unix.SYS_ARCH_PRCTL, [6]uint64{linux.ARCH_SET_GS, 0x1000}, sysmsgStacks, allow},
+		{"arch_prctl_get_gs", sysmsgCode, unix.SYS_ARCH_PRCTL, [6]uint64{linux.ARCH_GET_GS, testStubData}, sysmsgStacks, allow},
+	}
+}
+
 // TestStubFilterConfinementAMD64 checks the AMD64-only rules of the stub
 // programs.
 func TestStubFilterConfinementAMD64(t *testing.T) {
 	checkStubFilterCases(t, []stubFilterCase{
-		{progStub, "arch_prctl_set_fs", unix.SYS_ARCH_PRCTL, testSysmsgIP, [6]uint64{linux.ARCH_SET_FS, 0x1000}, allow},
 		{progStub, "arch_prctl_set_cpuid", unix.SYS_ARCH_PRCTL, testSysmsgIP, [6]uint64{linux.ARCH_SET_CPUID, 0}, trap},
+		{progStub, "arch_prctl_below_set_gs", unix.SYS_ARCH_PRCTL, testSysmsgIP, [6]uint64{linux.ARCH_SET_GS - 1}, trap},
+		{progStub, "arch_prctl_above_get_gs", unix.SYS_ARCH_PRCTL, testSysmsgIP, [6]uint64{linux.ARCH_GET_GS + 1}, trap},
+		{progStub, "arch_prctl_map_vdso_64", unix.SYS_ARCH_PRCTL, testSysmsgIP, [6]uint64{0x2003 /* ARCH_MAP_VDSO_64 */}, trap},
+		{progStub, "arch_prctl_at_sysmsg_start", unix.SYS_ARCH_PRCTL, testSysmsgStart, [6]uint64{linux.ARCH_SET_FS, 0x1000}, trap},
+		{progStub, "arch_prctl_after_sysmsg_start", unix.SYS_ARCH_PRCTL, testSysmsgStart + 2, [6]uint64{linux.ARCH_SET_FS, 0x1000}, allow},
+		{progStub, "arch_prctl_after_exec_end", unix.SYS_ARCH_PRCTL, testExecMapEnd + 2, [6]uint64{linux.ARCH_SET_FS, 0x1000}, trap},
+		{progStub, "arch_prctl_at_exec_end", unix.SYS_ARCH_PRCTL, testExecMapEnd, [6]uint64{linux.ARCH_SET_FS, 0x1000}, allow},
 		{progSysmsg, "arch_prctl_set_fs", unix.SYS_ARCH_PRCTL, testSysmsgIP, [6]uint64{linux.ARCH_SET_FS, 0x1000}, allow},
 		{progSysmsg, "arch_prctl_set_cpuid", unix.SYS_ARCH_PRCTL, testSysmsgIP, [6]uint64{linux.ARCH_SET_CPUID, 0}, trap},
 	})
@@ -48,7 +64,7 @@ func TestStubFilterConfinementAMD64(t *testing.T) {
 // TestStubFilterVsyscall checks that the stub programs trap the vsyscall
 // system calls, from the vsyscall page and from other code.
 func TestStubFilterVsyscall(t *testing.T) {
-	f := compileStubFilters(t)
+	f := compileStubFilters(t, testLayout(testMaxUserAddr, testStubStart))
 	for _, nr := range []uintptr{unix.SYS_GETTIMEOFDAY, unix.SYS_TIME, unix.SYS_GETCPU} {
 		for _, ip := range []uint64{testVsyscallIP, testVsyscallIP + 0x400, testVsyscallIP + 0x800, testGuestIP, testInitIP, testSysmsgIP} {
 			for _, prog := range []string{progStub, progSysmsg} {
@@ -68,7 +84,7 @@ func TestStubFilterVsyscall(t *testing.T) {
 // TestStubFilterX32 checks that the stub programs trap x32 system calls.
 func TestStubFilterX32(t *testing.T) {
 	const x32 = 0x40000000 // __X32_SYSCALL_BIT
-	f := compileStubFilters(t)
+	f := compileStubFilters(t, testLayout(testMaxUserAddr, testStubStart))
 	for _, nr := range []uintptr{unix.SYS_GETPID, unix.SYS_CLONE, unix.SYS_EXIT_GROUP, unix.SYS_FUTEX, unix.SYS_RT_SIGRETURN} {
 		for _, ip := range []uint64{testInitIP, testSysmsgIP, testGuestIP} {
 			for _, stack := range [][]string{stackSource, stackSyscall, stackFutexSysmsg, stackSysmsg} {
