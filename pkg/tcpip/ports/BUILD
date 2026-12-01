@@ -17,7 +17,6 @@ go_library(
         "//pkg/rand",
         "//pkg/sync",
         "//pkg/tcpip",
-        "//pkg/tcpip/header",
     ],
 )
 

@@ -15,6 +15,7 @@
 package ports
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -366,6 +367,57 @@ func TestPortReservation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReservePortWithoutPortSkipsReusablePorts(t *testing.T) {
+	const port = 16000
+	for _, flags := range []Flags{{MostRecent: true}, {LoadBalanced: true}} {
+		for _, test := range []struct {
+			name          string
+			device        tcpip.NICID
+			pickDevice    tcpip.NICID
+			wantPickError tcpip.Error
+		}{
+			{name: "no device", device: 0, pickDevice: 0, wantPickError: &tcpip.ErrNoPortAvailable{}},
+			{name: "pick on device", device: 0, pickDevice: 1, wantPickError: &tcpip.ErrNoPortAvailable{}},
+			{name: "held on device", device: 1, pickDevice: 0, wantPickError: &tcpip.ErrNoPortAvailable{}},
+			{name: "same device", device: 1, pickDevice: 1, wantPickError: &tcpip.ErrNoPortAvailable{}},
+			{name: "other device", device: 1, pickDevice: 2, wantPickError: nil},
+		} {
+			t.Run(fmt.Sprintf("%+v/%s", flags, test.name), func(t *testing.T) {
+				pm := NewPortManager()
+				if err := pm.SetPortRange(port, port); err != nil {
+					t.Fatalf("pm.SetPortRange(%d, %d) = %s", port, port, err)
+				}
+				rng := cryptorand.RNGFrom(cryptorand.Reader)
+				res := Reservation{
+					Networks:     []tcpip.NetworkProtocolNumber{fakeNetworkNumber},
+					Transport:    fakeTransNumber,
+					Addr:         fakeIPAddress,
+					Port:         port,
+					Flags:        flags,
+					BindToDevice: test.device,
+				}
+				if _, err := pm.ReservePort(rng, res, nil /* testPort */); err != nil {
+					t.Fatalf("pm.ReservePort(_, %+v, nil) = %s", res, err)
+				}
+
+				// A specified port is shared through the reuse flag.
+				res.BindToDevice = test.pickDevice
+				if _, err := pm.ReservePort(rng, res, nil /* testPort */); err != nil {
+					t.Fatalf("pm.ReservePort(_, %+v, nil) = %s", res, err)
+				}
+				pm.ReleasePort(res)
+
+				// A picked port must not be in use.
+				res.Port = 0
+				gotPort, err := pm.ReservePort(rng, res, nil /* testPort */)
+				if diff := cmp.Diff(test.wantPickError, err); diff != "" {
+					t.Fatalf("pm.ReservePort(_, %+v, nil) = (%d, %v), unexpected error (-want +got):\n%s", res, gotPort, err, diff)
+				}
+			})
+		}
 	}
 }
 

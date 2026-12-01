@@ -103,16 +103,27 @@ INSTANTIATE_TEST_SUITE_P(All, SocketInetLoopbackTest,
 using SocketMultiProtocolInetLoopbackTest =
     ::testing::TestWithParam<ProtocolTestParam>;
 
-TEST_P(SocketMultiProtocolInetLoopbackTest,
-       TCPBindAvoidsOtherBoundPortsReuseAddr) {
-  ProtocolTestParam const& param = GetParam();
-  // UDP sockets are allowed to bind/listen on an already bound port w/
-  // SO_REUSEADDR even when requesting a port from the kernel. In case of TCP
-  // rebinding is only permitted when SO_REUSEADDR is set and an explicit port
-  // is specified. When a zero port is specified to the bind() call then an
-  // already bound port will not be picked.
-  SKIP_IF(param.type != SOCK_STREAM);
+// Linux 7.4 and later never pick an ephemeral port that is in use for a UDP
+// socket, whatever reuse options the sockets set. Earlier versions can pick a
+// port that a socket with a shared reuse option holds. Netstack implements the
+// newer behavior.
+PosixErrorOr<bool> UDPAutobindAvoidsReusablePorts() {
+  if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
+    return true;
+  }
+  ASSIGN_OR_RETURN_ERRNO(const KernelVersion version, GetHostKernelVersion());
+  return version.major > 7 || (version.major == 7 && version.minor >= 4);
+}
 
+enum class Autobind { kBind, kConnect };
+
+// AutobindAvoidsOtherBoundPorts makes sockets with reuse option optname set
+// get an ephemeral port until all ephemeral ports are in use. Each socket
+// either binds to the v4 loopback address with port 0, or connects to the v4
+// loopback address without a bind. Reuse options apply only to a specified
+// port, so each socket must get a port that is not in use. When no free port
+// remains, bind must fail with EADDRINUSE and connect with EAGAIN.
+void AutobindAvoidsOtherBoundPorts(int type, int optname, Autobind autobind) {
   DisableSave ds;  // Too many syscalls.
 
   // A map of port to file descriptor binding the port.
@@ -120,8 +131,7 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
 
   // Reduce number of ephemeral ports if permitted to reduce running time of
   // the test.
-  [[maybe_unused]] const int nports =
-      ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
+  const int nports = ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
 
   // In native hostinet runs, tests often cannot write to
   // /proc/sys/net/ipv4/ip_local_port_range to reduce the ephemeral ports. If it
@@ -135,22 +145,29 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
 
   // Exhaust all ephemeral ports.
   while (true) {
-    // Bind the v4 loopback on a v4 socket.
     TestAddress const& test_addr = V4Loopback();
     sockaddr_storage bound_addr = test_addr.addr;
     FileDescriptor bound_fd =
-        ASSERT_NO_ERRNO_AND_VALUE(Socket(test_addr.family(), param.type, 0));
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(test_addr.family(), type, 0));
 
-    ASSERT_THAT(setsockopt(bound_fd.get(), SOL_SOCKET, SO_REUSEADDR,
-                           &kSockOptOn, sizeof(kSockOptOn)),
+    ASSERT_THAT(setsockopt(bound_fd.get(), SOL_SOCKET, optname, &kSockOptOn,
+                           sizeof(kSockOptOn)),
                 SyscallSucceeds());
 
-    int ret = bind(bound_fd.get(), AsSockAddr(&bound_addr), test_addr.addr_len);
+    int ret;
+    if (autobind == Autobind::kBind) {
+      ret = bind(bound_fd.get(), AsSockAddr(&bound_addr), test_addr.addr_len);
+    } else {
+      sockaddr_storage dst_addr = test_addr.addr;
+      // Any port works: UDP connect does not need a peer socket.
+      ASSERT_NO_ERRNO(SetAddrPort(test_addr.family(), &dst_addr, htons(1)));
+      ret = connect(bound_fd.get(), AsSockAddr(&dst_addr), test_addr.addr_len);
+    }
     if (ret != 0) {
-      ASSERT_EQ(errno, EADDRINUSE);
+      ASSERT_EQ(errno, autobind == Autobind::kBind ? EADDRINUSE : EAGAIN);
       break;
     }
-    // Get the port that we bound.
+    // Get the port that the socket got.
     socklen_t bound_addr_len = test_addr.addr_len;
     ASSERT_THAT(
         getsockname(bound_fd.get(), AsSockAddr(&bound_addr), &bound_addr_len),
@@ -158,68 +175,40 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
     uint16_t port = reinterpret_cast<sockaddr_in*>(&bound_addr)->sin_port;
 
     auto [iter, inserted] = bound_sockets.emplace(port, std::move(bound_fd));
-    ASSERT_TRUE(inserted);
+    ASSERT_TRUE(inserted) << "port " << ntohs(port) << " picked twice";
   }
 }
 
 TEST_P(SocketMultiProtocolInetLoopbackTest,
-       UDPBindMayBindOtherBoundPortsReuseAddr) {
+       BindAvoidsOtherBoundPortsReuseAddr) {
   ProtocolTestParam const& param = GetParam();
-  // UDP sockets are allowed to bind/listen on an already bound port w/
-  // SO_REUSEADDR even when requesting a port from the kernel.
-  SKIP_IF(param.type != SOCK_DGRAM);
+  SKIP_IF(param.type == SOCK_DGRAM &&
+          !ASSERT_NO_ERRNO_AND_VALUE(UDPAutobindAvoidsReusablePorts()));
+  AutobindAvoidsOtherBoundPorts(param.type, SO_REUSEADDR, Autobind::kBind);
+}
 
-  DisableSave ds;  // Too many syscalls.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       BindAvoidsOtherBoundPortsReusePort) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type == SOCK_DGRAM &&
+          !ASSERT_NO_ERRNO_AND_VALUE(UDPAutobindAvoidsReusablePorts()));
+  AutobindAvoidsOtherBoundPorts(param.type, SO_REUSEPORT, Autobind::kBind);
+}
 
-  // A map of port to file descriptor binding the port.
-  std::map<uint16_t, FileDescriptor> bound_sockets;
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       UDPConnectAvoidsOtherBoundPortsReuseAddr) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_DGRAM ||
+          !ASSERT_NO_ERRNO_AND_VALUE(UDPAutobindAvoidsReusablePorts()));
+  AutobindAvoidsOtherBoundPorts(param.type, SO_REUSEADDR, Autobind::kConnect);
+}
 
-  // Reduce number of ephemeral ports if permitted to reduce running time of
-  // the test.
-  [[maybe_unused]] const int nports =
-      ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
-
-  // In native hostinet runs, tests often cannot write to
-  // /proc/sys/net/ipv4/ip_local_port_range to reduce the ephemeral ports. If it
-  // defaults to the standard ~28,000 ports (between 32768 and 60999),
-  // attempting to exhaust all of them inside a single test will cause it to hit
-  // EMFILE or exceed test timeout. This is not an issue in non-native runs
-  // (gVisor sandbox) because the sandbox setup has privileges to write to its
-  // own virtual /proc, successfully limiting ports to ~50. We skip native cases
-  // since port exhaust tests are intended for constrained ranges anyway.
-  SKIP_IF(nports > 1000);
-
-  // Exhaust all ephemeral ports.
-  bool duplicate_binding = false;
-  while (true) {
-    // Bind the v4 loopback on a v4 socket.
-    TestAddress const& test_addr = V4Loopback();
-    sockaddr_storage bound_addr = test_addr.addr;
-    FileDescriptor bound_fd =
-        ASSERT_NO_ERRNO_AND_VALUE(Socket(test_addr.family(), param.type, 0));
-
-    ASSERT_THAT(setsockopt(bound_fd.get(), SOL_SOCKET, SO_REUSEADDR,
-                           &kSockOptOn, sizeof(kSockOptOn)),
-                SyscallSucceeds());
-
-    ASSERT_THAT(
-        bind(bound_fd.get(), AsSockAddr(&bound_addr), test_addr.addr_len),
-        SyscallSucceeds());
-
-    // Get the port that we bound.
-    socklen_t bound_addr_len = test_addr.addr_len;
-    ASSERT_THAT(
-        getsockname(bound_fd.get(), AsSockAddr(&bound_addr), &bound_addr_len),
-        SyscallSucceeds());
-    uint16_t port = reinterpret_cast<sockaddr_in*>(&bound_addr)->sin_port;
-
-    auto [iter, inserted] = bound_sockets.emplace(port, std::move(bound_fd));
-    if (!inserted) {
-      duplicate_binding = true;
-      break;
-    }
-  }
-  ASSERT_TRUE(duplicate_binding);
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       UDPConnectAvoidsOtherBoundPortsReusePort) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_DGRAM ||
+          !ASSERT_NO_ERRNO_AND_VALUE(UDPAutobindAvoidsReusablePorts()));
+  AutobindAvoidsOtherBoundPorts(param.type, SO_REUSEPORT, Autobind::kConnect);
 }
 
 INSTANTIATE_TEST_SUITE_P(AllFamilies, SocketMultiProtocolInetLoopbackTest,
