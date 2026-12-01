@@ -34,7 +34,9 @@ go_test(
         "//pkg/lisafs",
         "//pkg/lisafs/testsuite",
         "//pkg/log",
+        "//pkg/unet",
         "//runsc/config",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 

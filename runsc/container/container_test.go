@@ -7309,3 +7309,55 @@ func TestBindAtCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
+	podSpec := &specs.Spec{
+		Annotations: map[string]string{
+			sentryapi.MountPrefix + "m1.source":   "/host/suppressed",
+			sentryapi.MountPrefix + "m1.type":     "bind",
+			sentryapi.MountPrefix + "m1.share":    "shared",
+			sentryapi.MountPrefix + "m1.directfs": "off",
+			sentryapi.MountPrefix + "m2.source":   "/host/default",
+			sentryapi.MountPrefix + "m2.type":     "bind",
+			sentryapi.MountPrefix + "m2.share":    "shared",
+		},
+	}
+	podHints, err := sentryapi.NewPodMountHints(podSpec)
+	if err != nil {
+		t.Fatalf("NewPodMountHints: %v", err)
+	}
+
+	// Child container spec has rootfs.directfs=off, but does not repeat the
+	// pod-level mount annotations.
+	childSpec := &specs.Spec{
+		Root: &specs.Root{Path: "/rootfs", Readonly: true},
+		Annotations: map[string]string{
+			sentryapi.RootfsPrefix + "source":   "/rootfs",
+			sentryapi.RootfsPrefix + "type":     "bind",
+			sentryapi.RootfsPrefix + "directfs": "off",
+		},
+		Mounts: []specs.Mount{
+			{Type: "bind", Source: "/host/suppressed", Destination: "/mnt/suppressed"},
+			{Type: "bind", Source: "/host/default", Destination: "/mnt/default"},
+			{Type: "bind", Source: "/host/unannotated", Destination: "/mnt/unannotated"},
+		},
+	}
+	rootfsHint, err := sentryapi.NewRootfsHint(childSpec)
+	if err != nil {
+		t.Fatalf("NewRootfsHint: %v", err)
+	}
+
+	c := &Container{Spec: childSpec}
+	if err := c.initGoferConfs(config.Overlay2{}, podHints, rootfsHint); err != nil {
+		t.Fatalf("initGoferConfs: %v", err)
+	}
+	want := []bool{true, true, false, false}
+	if len(c.GoferMountConfs) != len(want) {
+		t.Fatalf("len(GoferMountConfs) = %d, want %d (%+v)", len(c.GoferMountConfs), len(want), c.GoferMountConfs)
+	}
+	for i, w := range want {
+		if got := c.GoferMountConfs[i].SuppressDirectFS; got != w {
+			t.Errorf("GoferMountConfs[%d].SuppressDirectFS = %t, want %t", i, got, w)
+		}
+	}
+}

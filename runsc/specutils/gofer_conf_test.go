@@ -156,8 +156,10 @@ func TestGoferConfFlags(t *testing.T) {
 		{Lower: NoneLower, Upper: SelfOverlay},
 		{Lower: NoneLower, Upper: AnonOverlay},
 		{Lower: Lisafs, Upper: NoOverlay},
+		{Lower: Lisafs, Upper: NoOverlay, SuppressDirectFS: true},
 		{Lower: Lisafs, Upper: MemoryOverlay},
 		{Lower: Lisafs, Upper: SelfOverlay},
+		{Lower: Lisafs, Upper: SelfOverlay, Size: "10m", SuppressDirectFS: true},
 		{Lower: Lisafs, Upper: AnonOverlay},
 		{Lower: Erofs, Upper: NoOverlay},
 		{Lower: Erofs, Upper: MemoryOverlay},
@@ -165,7 +167,9 @@ func TestGoferConfFlags(t *testing.T) {
 		{Lower: Erofs, Upper: AnonOverlay},
 	}
 	var got GoferMountConfFlags
-	got.Set(want.String())
+	if err := got.Set(want.String()); err != nil {
+		t.Fatalf("Set(%q) failed: %v", want.String(), err)
+	}
 	if len(got) != len(want) {
 		t.Fatalf("gofer conf flags is incorrect length: want = %d, got = %d", len(want), len(got))
 	}
@@ -197,6 +201,88 @@ func TestGoferMountConfSetGet(t *testing.T) {
 		s := conf.String()
 		if s != "lisafs:anon:size=1719" {
 			t.Fatalf("Expected lisafs:anon:size=1719, got %s", s)
+		}
+	})
+	t.Run("With nodirectfs", func(t *testing.T) {
+		conf := GoferMountConf{}
+		if err := conf.Set("lisafs:none:nodirectfs"); err != nil {
+			t.Fatalf("Expect success: %v", err)
+		}
+		if !conf.SuppressDirectFS {
+			t.Errorf("SuppressDirectFS = false, want true")
+		}
+		if s := conf.String(); s != "lisafs:none:nodirectfs" {
+			t.Fatalf("Expected lisafs:none:nodirectfs, got %s", s)
+		}
+	})
+	t.Run("With nodirectfs and size", func(t *testing.T) {
+		conf := GoferMountConf{}
+		if err := conf.Set("lisafs:anon:nodirectfs:size=1719"); err != nil {
+			t.Fatalf("Set failed: %v", err)
+		}
+		if conf.Size != "1719" || !conf.SuppressDirectFS {
+			t.Errorf("got %+v, want Size=1719 SuppressDirectFS=true", conf)
+		}
+		if s := conf.String(); s != "lisafs:anon:nodirectfs:size=1719" {
+			t.Errorf("String() = %q, want %q", s, "lisafs:anon:nodirectfs:size=1719")
+		}
+	})
+	t.Run("Malformed size cannot inject nodirectfs", func(t *testing.T) {
+		// Overlay2.Set and RootfsHint accept size strings verbatim. Putting
+		// nodirectfs before size= ensures a colon in Size cannot smuggle
+		// SuppressDirectFS=true across String()/Set().
+		malformed := GoferMountConf{
+			Lower: Lisafs,
+			Upper: MemoryOverlay,
+			Size:  "1g:nodirectfs",
+		}
+		var parsed GoferMountConf
+		if err := parsed.Set(malformed.String()); err == nil {
+			t.Errorf("Set(%q) succeeded (%+v), want error", malformed.String(), parsed)
+		}
+	})
+	t.Run("Reuse clears stale fields and error preserves receiver", func(t *testing.T) {
+		conf := GoferMountConf{
+			Lower:            Lisafs,
+			Upper:            MemoryOverlay,
+			Size:             "10m",
+			NonDir:           true,
+			SuppressDirectFS: true,
+		}
+		wantBefore := conf
+		for _, bad := range []string{"lisafs:anon:unknown", "none:none:nodirectfs"} {
+			if err := conf.Set(bad); err == nil {
+				t.Fatalf("Set(%q) succeeded, want error", bad)
+			}
+			if conf != wantBefore {
+				t.Errorf("Set(%q) mutated receiver: got %+v, want %+v", bad, conf, wantBefore)
+			}
+		}
+		if err := conf.Set("lisafs:none"); err != nil {
+			t.Fatalf("Set(lisafs:none) failed: %v", err)
+		}
+		wantAfter := GoferMountConf{Lower: Lisafs, Upper: NoOverlay}
+		if conf != wantAfter {
+			t.Errorf("Set(lisafs:none) = %+v, want %+v", conf, wantAfter)
+		}
+	})
+	t.Run("Invalid options", func(t *testing.T) {
+		for _, in := range []string{
+			"",
+			"lisafs",
+			"none:none:nodirectfs",
+			"lisafs:anon:unknown",
+			"lisafs:anon:nodirectfs:",
+			"lisafs:anon:nodirectfs:nodirectfs",
+			"lisafs:anon:size=1719:nodirectfs",
+			"lisafs:anon:size=1:size=2",
+			"lisafs:anon:size=:size=2",
+			"lisafs:anon:nodirectfs:size=1g:extra",
+		} {
+			conf := GoferMountConf{}
+			if err := conf.Set(in); err == nil {
+				t.Errorf("Set(%q) succeeded (%+v), want error", in, conf)
+			}
 		}
 	})
 }

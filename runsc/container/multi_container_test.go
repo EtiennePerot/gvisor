@@ -1851,16 +1851,17 @@ func TestMultiContainerMount(t *testing.T) {
 // sandbox's host filesystem seccomp level.
 func TestMultiContainerHostFSAccess(t *testing.T) {
 	for _, tc := range []struct {
-		name            string
-		overlay         string
-		podSandbox      bool
-		rootBindDir     bool
-		rootBindFile    bool
-		subBindFile     bool
-		subBindDir      bool
-		suppressSubDir  bool
-		wantNeedErr     string
-		wantStartSubErr string
+		name              string
+		overlay           string
+		podSandbox        bool
+		rootBindDir       bool
+		rootBindFile      bool
+		subBindFile       bool
+		subBindDir        bool
+		suppressSubDir    bool
+		suppressSubRootfs bool
+		wantNeedErr       string
+		wantStartSubErr   string
 	}{
 		{
 			name: "same access readonly",
@@ -1906,6 +1907,16 @@ func TestMultiContainerHostFSAccess(t *testing.T) {
 			name:           "suppressed directfs directory allowed",
 			subBindDir:     true,
 			suppressSubDir: true,
+		},
+		{
+			name:              "suppressed directfs rootfs allowed",
+			suppressSubRootfs: true,
+		},
+		{
+			name:              "suppressed directfs rootfs and pod bind directory allowed",
+			subBindDir:        true,
+			suppressSubDir:    true,
+			suppressSubRootfs: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1979,12 +1990,18 @@ func TestMultiContainerHostFSAccess(t *testing.T) {
 				})
 			}
 			if tc.suppressSubDir {
-				for _, spec := range sps {
-					spec.Annotations[sentryapi.MountPrefix+"m1.source"] = hostDir
-					spec.Annotations[sentryapi.MountPrefix+"m1.type"] = "bind"
-					spec.Annotations[sentryapi.MountPrefix+"m1.share"] = "shared"
-					spec.Annotations[sentryapi.MountPrefix+"m1.directfs"] = "off"
-				}
+				// Pod mount hints live on the root/sandbox spec; subcontainers
+				// inherit them from the sandbox without repeating them.
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.source"] = hostDir
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.type"] = "bind"
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.share"] = "shared"
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.directfs"] = "off"
+			}
+			if tc.suppressSubRootfs {
+				sps[1].Annotations[sentryapi.RootfsPrefix+"source"] = sps[1].Root.Path
+				sps[1].Annotations[sentryapi.RootfsPrefix+"type"] = "bind"
+				sps[1].Annotations[sentryapi.RootfsPrefix+"overlay"] = "memory"
+				sps[1].Annotations[sentryapi.RootfsPrefix+"directfs"] = "off"
 			}
 
 			// Start the root container first so a root startup failure cannot
@@ -2061,6 +2078,23 @@ func TestMultiContainerHostFSAccess(t *testing.T) {
 					}
 					if string(got) != "sub\n" {
 						t.Errorf("hostFile content after subcontainer write = %q, want %q", got, "sub\n")
+					}
+				}
+				if tc.suppressSubRootfs && !tc.subBindDir {
+					// Read the overlaid rootfs via the child gofer's lisafs
+					// connection (getdents64) to verify rootfs directfs=off was
+					// propagated even when no submount suppresses directfs.
+					if out, err := executeCombinedOutput(&subConf, sub, nil, "/bin/sh", "-c", "ls / >/dev/null"); err != nil {
+						t.Fatalf("listing suppressed rootfs in subcontainer failed: %v (output: %q)", err, out)
+					}
+				}
+				if tc.subBindDir && tc.suppressSubDir {
+					// Exercise directory mutation through the child gofer's
+					// lisafs connection to ensure pod-level directfs=off was
+					// propagated to the child gofer's seccomp filter.
+					if out, err := executeCombinedOutput(&subConf, sub, nil, "/bin/sh", "-c",
+						`set -e; mkdir "$1/sub"; rmdir "$1/sub"`, "--", hostDir); err != nil {
+						t.Fatalf("dir mutations in subcontainer failed: %v (output: %q)", err, out)
 					}
 				}
 				return

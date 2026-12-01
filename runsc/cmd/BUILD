@@ -145,6 +145,7 @@ go_test(
         "//runsc/config",
         "//runsc/container",
         "//runsc/flag",
+        "//runsc/gofer/fs/filter",
         "//runsc/gvisorbinaries",
         "//runsc/mitigate",
         "//runsc/sandbox",

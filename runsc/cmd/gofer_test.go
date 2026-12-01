@@ -22,8 +22,8 @@ import (
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
-	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
+	"gvisor.dev/gvisor/runsc/gofer/fs/filter"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -166,107 +166,471 @@ func TestResolveSymlinksLoop(t *testing.T) {
 	}
 }
 
-func TestLisafsNeededForDirectFSSuppression(t *testing.T) {
+func TestHostFSAccess(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		spec       *specs.Spec
-		mountConfs []specutils.GoferMountConf
-		want       bool
+		name          string
+		cfgs          []connectionConfig
+		hasExtensions bool
+		want          filter.HostFSAccess
 	}{
 		{
-			name:       "no suppression",
-			spec:       suppressedMountSpec("foo", "default"),
-			mountConfs: lisafsMountConfs(),
+			name: "no connection",
+			want: filter.HostFSNone,
 		},
 		{
-			name:       "suppressed lisafs mount",
-			spec:       suppressedMountSpec("foo", "off"),
-			mountConfs: lisafsMountConfs(),
-			want:       true,
+			name:          "no connection with extensions",
+			hasExtensions: true,
+			want:          filter.HostFSNone,
 		},
 		{
-			name:       "suppressed mount not in spec",
-			spec:       suppressedMountSpec("bar", "off"),
-			mountConfs: lisafsMountConfs(),
-		},
-		{
-			name: "suppressed erofs mount",
-			spec: suppressedMountSpec("foo", "off"),
-			mountConfs: []specutils.GoferMountConf{
-				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
-				{Lower: specutils.Erofs, Upper: specutils.NoOverlay},
+			name: "read-only connections",
+			cfgs: []connectionConfig{
+				{mountPath: "/dir", readonly: true},
+				{mountPath: "/file", readonly: true, nonDir: true},
 			},
+			want: filter.HostFSReadOnly,
 		},
 		{
-			name:       "suppressed bind rootfs",
-			spec:       suppressedRootfsSpec("bind", "off"),
-			mountConfs: rootfsOnlyMountConfs(specutils.Lisafs),
-			want:       true,
+			name:          "read-only connections with extensions",
+			cfgs:          []connectionConfig{{mountPath: "/dir", readonly: true}},
+			hasExtensions: true,
+			want:          filter.HostFSReadWrite,
 		},
 		{
-			name:       "rootfs hint without suppression",
-			spec:       suppressedRootfsSpec("bind", "default"),
-			mountConfs: rootfsOnlyMountConfs(specutils.Lisafs),
+			name: "single writable non-dir",
+			cfgs: []connectionConfig{{mountPath: "/file", nonDir: true}},
+			want: filter.HostFSReadWriteExistingFiles,
 		},
 		{
-			name:       "suppressed erofs rootfs",
-			spec:       suppressedRootfsSpec("erofs", "off"),
-			mountConfs: rootfsOnlyMountConfs(specutils.Erofs),
+			name: "read-only directory then writable non-dir",
+			cfgs: []connectionConfig{
+				{mountPath: "/dir", readonly: true},
+				{mountPath: "/file", nonDir: true},
+			},
+			want: filter.HostFSReadWriteExistingFiles,
+		},
+		{
+			name: "writable non-dir then read-only directory",
+			cfgs: []connectionConfig{
+				{mountPath: "/file", nonDir: true},
+				{mountPath: "/dir", readonly: true},
+			},
+			want: filter.HostFSReadWriteExistingFiles,
+		},
+		{
+			name:          "writable non-dir with extensions",
+			cfgs:          []connectionConfig{{mountPath: "/file", nonDir: true}},
+			hasExtensions: true,
+			want:          filter.HostFSReadWrite,
+		},
+		{
+			name: "dev gofer",
+			cfgs: []connectionConfig{{mountPath: "/dev", nonDir: true, devGofer: true}},
+			want: filter.HostFSReadWrite,
+		},
+		{
+			name: "non-dev-gofer mount at /dev",
+			cfgs: []connectionConfig{{mountPath: "/dev", nonDir: true}},
+			want: filter.HostFSReadWriteExistingFiles,
+		},
+		{
+			name: "writable directory",
+			cfgs: []connectionConfig{
+				{mountPath: "/file", nonDir: true},
+				{mountPath: "/dir"},
+			},
+			want: filter.HostFSReadWrite,
+		},
+		{
+			name: "writable directory before non-dir",
+			cfgs: []connectionConfig{
+				{mountPath: "/dir"},
+				{mountPath: "/file", nonDir: true},
+			},
+			want: filter.HostFSReadWrite,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mountHints, err := sentryapi.NewPodMountHints(tc.spec)
-			if err != nil {
-				t.Fatalf("NewPodMountHints failed: %v", err)
-			}
-			rootfsHint, err := sentryapi.NewRootfsHint(tc.spec)
-			if err != nil {
-				t.Fatalf("NewRootfsHint failed: %v", err)
-			}
-			if got := lisafsNeededForDirectFSSuppression(tc.spec, mountHints, rootfsHint, tc.mountConfs); got != tc.want {
-				t.Errorf("lisafsNeededForDirectFSSuppression = %t, want %t", got, tc.want)
+			if got := hostFSAccess(tc.cfgs, tc.hasExtensions); got != tc.want {
+				t.Errorf("hostFSAccess() = %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-func suppressedMountSpec(hintSource, directfs string) *specs.Spec {
-	return &specs.Spec{
-		Annotations: map[string]string{
-			sentryapi.MountPrefix + "mount1.source":   hintSource,
-			sentryapi.MountPrefix + "mount1.type":     "bind",
-			sentryapi.MountPrefix + "mount1.share":    "container",
-			sentryapi.MountPrefix + "mount1.directfs": directfs,
+func TestGoferFilterAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		directFS       bool
+		allowUDSCreate bool
+		hasExtensions  bool
+		cfgs           []connectionConfig
+		wantHostFS     filter.HostFSAccess
+		wantUDSCreate  bool
+	}{
+		{
+			name:           "lisafs readonly narrows UDSCreate",
+			allowUDSCreate: true,
+			cfgs:           []connectionConfig{{mountPath: "/dir", readonly: true}},
+			wantHostFS:     filter.HostFSReadOnly,
+			wantUDSCreate:  false,
 		},
-		Mounts: []specs.Mount{
-			{
-				Source:      "foo",
-				Type:        "bind",
-				Destination: "/mnt",
+		{
+			name:           "lisafs writable file narrows UDSCreate",
+			allowUDSCreate: true,
+			cfgs:           []connectionConfig{{mountPath: "/file", nonDir: true}},
+			wantHostFS:     filter.HostFSReadWriteExistingFiles,
+			wantUDSCreate:  false,
+		},
+		{
+			name:           "lisafs writable dir keeps UDSCreate",
+			allowUDSCreate: true,
+			cfgs:           []connectionConfig{{mountPath: "/dir"}},
+			wantHostFS:     filter.HostFSReadWrite,
+			wantUDSCreate:  true,
+		},
+		{
+			name:           "lisafs writable dir without UDSCreate",
+			allowUDSCreate: false,
+			cfgs:           []connectionConfig{{mountPath: "/dir"}},
+			wantHostFS:     filter.HostFSReadWrite,
+			wantUDSCreate:  false,
+		},
+		{
+			name:           "directfs no suppression writable dir without UDSCreate",
+			directFS:       true,
+			allowUDSCreate: false,
+			cfgs:           []connectionConfig{{mountPath: "/dir"}},
+			wantHostFS:     filter.HostFSNone,
+			wantUDSCreate:  false,
+		},
+		{
+			name:           "directfs no suppression writable dir keeps UDSCreate",
+			directFS:       true,
+			allowUDSCreate: true,
+			cfgs:           []connectionConfig{{mountPath: "/dir"}},
+			wantHostFS:     filter.HostFSNone,
+			wantUDSCreate:  true,
+		},
+		{
+			name:           "directfs no suppression readonly narrows UDSCreate",
+			directFS:       true,
+			allowUDSCreate: true,
+			cfgs:           []connectionConfig{{mountPath: "/dir", readonly: true}},
+			wantHostFS:     filter.HostFSNone,
+			wantUDSCreate:  false,
+		},
+		{
+			name:           "directfs no suppression writable file narrows UDSCreate",
+			directFS:       true,
+			allowUDSCreate: true,
+			cfgs:           []connectionConfig{{mountPath: "/file", nonDir: true}},
+			wantHostFS:     filter.HostFSNone,
+			wantUDSCreate:  false,
+		},
+		{
+			name:           "directfs partial suppression ro mount with unsuppressed writable dir",
+			directFS:       true,
+			allowUDSCreate: true,
+			cfgs: []connectionConfig{
+				{mountPath: "/dir"},
+				{mountPath: "/ro", readonly: true, suppressDirectFS: true},
+			},
+			wantHostFS:    filter.HostFSReadOnly,
+			wantUDSCreate: true,
+		},
+		{
+			name:           "directfs partial suppression writable file with unsuppressed writable dir",
+			directFS:       true,
+			allowUDSCreate: true,
+			cfgs: []connectionConfig{
+				{mountPath: "/dir"},
+				{mountPath: "/file", nonDir: true, suppressDirectFS: true},
+			},
+			wantHostFS:    filter.HostFSReadWriteExistingFiles,
+			wantUDSCreate: true,
+		},
+		{
+			name:           "directfs partial suppression writable file with unsuppressed ro dir",
+			directFS:       true,
+			allowUDSCreate: true,
+			cfgs: []connectionConfig{
+				{mountPath: "/ro", readonly: true},
+				{mountPath: "/file", nonDir: true, suppressDirectFS: true},
+			},
+			wantHostFS:    filter.HostFSReadWriteExistingFiles,
+			wantUDSCreate: false,
+		},
+		{
+			name:           "directfs partial suppression with extensions",
+			directFS:       true,
+			allowUDSCreate: true,
+			hasExtensions:  true,
+			cfgs: []connectionConfig{
+				{mountPath: "/ro1", readonly: true},
+				{mountPath: "/ro2", readonly: true, suppressDirectFS: true},
+			},
+			wantHostFS:    filter.HostFSReadWrite,
+			wantUDSCreate: true,
+		},
+		{
+			name:           "no connections narrows UDSCreate",
+			allowUDSCreate: true,
+			hasExtensions:  true,
+			wantHostFS:     filter.HostFSNone,
+			wantUDSCreate:  false,
+		},
+		{
+			name:           "directfs suppressed writable dir",
+			directFS:       true,
+			allowUDSCreate: true,
+			cfgs:           []connectionConfig{{mountPath: "/dir", suppressDirectFS: true}},
+			wantHostFS:     filter.HostFSReadWrite,
+			wantUDSCreate:  true,
+		},
+		{
+			name:           "directfs no suppression with extensions",
+			directFS:       true,
+			allowUDSCreate: true,
+			hasExtensions:  true,
+			cfgs:           []connectionConfig{{mountPath: "/ro", readonly: true}},
+			wantHostFS:     filter.HostFSNone,
+			wantUDSCreate:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotHostFS, gotUDSCreate := goferFilterAccess(tc.directFS, tc.allowUDSCreate, tc.hasExtensions, tc.cfgs)
+			if gotHostFS != tc.wantHostFS || gotUDSCreate != tc.wantUDSCreate {
+				t.Errorf("goferFilterAccess() = (%v, %t), want (%v, %t)", gotHostFS, gotUDSCreate, tc.wantHostFS, tc.wantUDSCreate)
+			}
+		})
+	}
+}
+
+func TestRejectDirOrSymlinkRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		cfg               connectionConfig
+		directFS          bool
+		hostFS            filter.HostFSAccess
+		udsCreateNarrowed bool
+		want              bool
+	}{
+		{
+			name:              "readonly connection never rejects",
+			cfg:               connectionConfig{readonly: true},
+			hostFS:            filter.HostFSReadOnly,
+			udsCreateNarrowed: true,
+			want:              false,
+		},
+		{
+			name:              "devGofer never rejects",
+			cfg:               connectionConfig{devGofer: true},
+			hostFS:            filter.HostFSReadWriteExistingFiles,
+			udsCreateNarrowed: true,
+			want:              false,
+		},
+		{
+			name:   "lisafs narrowed hostFS rejects",
+			cfg:    connectionConfig{},
+			hostFS: filter.HostFSReadWriteExistingFiles,
+			want:   true,
+		},
+		{
+			name:   "lisafs full hostFS does not reject",
+			cfg:    connectionConfig{},
+			hostFS: filter.HostFSReadWrite,
+			want:   false,
+		},
+		{
+			name:     "directfs unsuppressed without UDSCreate narrowing does not reject",
+			cfg:      connectionConfig{},
+			directFS: true,
+			hostFS:   filter.HostFSNone,
+			want:     false,
+		},
+		{
+			name:     "directfs unsuppressed with partial suppression readonly does not reject",
+			cfg:      connectionConfig{},
+			directFS: true,
+			hostFS:   filter.HostFSReadOnly,
+			want:     false,
+		},
+		{
+			name:     "directfs suppressed with narrowed hostFS rejects",
+			cfg:      connectionConfig{suppressDirectFS: true},
+			directFS: true,
+			hostFS:   filter.HostFSReadWriteExistingFiles,
+			want:     true,
+		},
+		{
+			name:              "directfs unsuppressed with UDSCreate narrowed rejects",
+			cfg:               connectionConfig{},
+			directFS:          true,
+			hostFS:            filter.HostFSNone,
+			udsCreateNarrowed: true,
+			want:              true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rejectDirOrSymlinkRoot(tc.cfg, tc.directFS, tc.hostFS, tc.udsCreateNarrowed); got != tc.want {
+				t.Errorf("rejectDirOrSymlinkRoot() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConnectionConfigs(t *testing.T) {
+	type wantCfg struct {
+		ioFD             int
+		mountPath        string
+		readonly         bool
+		nonDir           bool
+		suppressDirectFS bool
+		devGofer         bool
+	}
+	bindSpec := func() *specs.Spec {
+		return &specs.Spec{
+			Mounts: []specs.Mount{
+				{
+					Source:      "foo",
+					Type:        "bind",
+					Destination: "/mnt",
+				},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		spec       *specs.Spec
+		mountConfs []specutils.GoferMountConf
+		ioFDs      []int
+		devIoFD    int
+		want       []wantCfg
+	}{
+		{
+			name: "no suppression",
+			spec: bindSpec(),
+			mountConfs: []specutils.GoferMountConf{
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+			},
+			ioFDs:   []int{10, 11},
+			devIoFD: -1,
+			want: []wantCfg{
+				{ioFD: 10, mountPath: "/"},
+				{ioFD: 11, mountPath: "/mnt"},
 			},
 		},
-	}
-}
-
-func suppressedRootfsSpec(rootfsType, directfs string) *specs.Spec {
-	return &specs.Spec{
-		Annotations: map[string]string{
-			sentryapi.RootfsPrefix + "source":   "/tmp/rootfs",
-			sentryapi.RootfsPrefix + "type":     rootfsType,
-			sentryapi.RootfsPrefix + "directfs": directfs,
+		{
+			name: "suppressed lisafs mount and nonDir",
+			spec: bindSpec(),
+			mountConfs: []specutils.GoferMountConf{
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay, NonDir: true},
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay, NonDir: true, SuppressDirectFS: true},
+			},
+			ioFDs:   []int{10, 11},
+			devIoFD: -1,
+			want: []wantCfg{
+				// Rootfs is always treated as a directory (nonDir: false).
+				{ioFD: 10, mountPath: "/"},
+				{ioFD: 11, mountPath: "/mnt", nonDir: true, suppressDirectFS: true},
+			},
 		},
-	}
-}
-
-func lisafsMountConfs() []specutils.GoferMountConf {
-	return []specutils.GoferMountConf{
-		{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
-		{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
-	}
-}
-
-func rootfsOnlyMountConfs(lower specutils.GoferMountConfLowerType) []specutils.GoferMountConf {
-	return []specutils.GoferMountConf{
-		{Lower: lower, Upper: specutils.NoOverlay},
+		{
+			name: "suppressed erofs mount skipped",
+			spec: bindSpec(),
+			mountConfs: []specutils.GoferMountConf{
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+				{Lower: specutils.Erofs, Upper: specutils.NoOverlay, SuppressDirectFS: true},
+			},
+			ioFDs:   []int{10},
+			devIoFD: -1,
+			want: []wantCfg{
+				{ioFD: 10, mountPath: "/"},
+			},
+		},
+		{
+			name: "suppressed bind rootfs",
+			spec: &specs.Spec{},
+			mountConfs: []specutils.GoferMountConf{
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay, SuppressDirectFS: true},
+			},
+			ioFDs:   []int{10},
+			devIoFD: -1,
+			want: []wantCfg{
+				{ioFD: 10, mountPath: "/", suppressDirectFS: true},
+			},
+		},
+		{
+			name: "suppressed erofs rootfs skipped",
+			spec: &specs.Spec{},
+			mountConfs: []specutils.GoferMountConf{
+				{Lower: specutils.Erofs, Upper: specutils.NoOverlay, SuppressDirectFS: true},
+			},
+			devIoFD: -1,
+		},
+		{
+			name: "readonly overlays non-lisafs and devGofer",
+			spec: &specs.Spec{
+				Root: &specs.Root{Readonly: true},
+				Mounts: []specs.Mount{
+					{Type: "proc", Destination: "/proc"},
+					{Type: "bind", Source: "/ro", Destination: "/ro", Options: []string{"ro"}},
+					{Type: "bind", Source: "/rro", Destination: "/rro", Options: []string{"rro"}},
+					{Type: "bind", Source: "/ovl", Destination: "/ovl"},
+					{Type: "bind", Source: "/tmpfs-ovl", Destination: "/tmpfs-ovl"},
+					{Type: "bind", Source: "/rw", Destination: "/rw"},
+				},
+			},
+			mountConfs: []specutils.GoferMountConf{
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+				{Lower: specutils.Lisafs, Upper: specutils.MemoryOverlay},
+				{Lower: specutils.NoneLower, Upper: specutils.MemoryOverlay},
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay, NonDir: true},
+			},
+			ioFDs:   []int{10, 11, 12, 13, 14},
+			devIoFD: 20,
+			want: []wantCfg{
+				{ioFD: 10, mountPath: "/", readonly: true},
+				{ioFD: 11, mountPath: "/ro", readonly: true},
+				{ioFD: 12, mountPath: "/rro", readonly: true},
+				{ioFD: 13, mountPath: "/ovl", readonly: true},
+				{ioFD: 14, mountPath: "/rw", readonly: false, nonDir: true},
+				{ioFD: 20, mountPath: "/dev", devGofer: true},
+			},
+		},
+		{
+			name: "overlaid rootfs is readonly",
+			spec: &specs.Spec{Root: &specs.Root{Readonly: false}},
+			mountConfs: []specutils.GoferMountConf{
+				{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay},
+			},
+			ioFDs:   []int{10},
+			devIoFD: -1,
+			want: []wantCfg{
+				{ioFD: 10, mountPath: "/", readonly: true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &Gofer{
+				ioFDs:      tc.ioFDs,
+				devIoFD:    tc.devIoFD,
+				mountConfs: tc.mountConfs,
+			}
+			got := g.connectionConfigs(tc.spec, "/root")
+			if len(got) != len(tc.want) {
+				t.Fatalf("connectionConfigs() returned %d entries (%+v), want %d (%+v)", len(got), got, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				g := got[i]
+				if g.ioFD != w.ioFD || g.mountPath != w.mountPath || g.readonly != w.readonly || g.nonDir != w.nonDir || g.suppressDirectFS != w.suppressDirectFS || g.devGofer != w.devGofer {
+					t.Errorf("connectionConfigs()[%d] = %+v, want %+v", i, g, w)
+				}
+			}
+		})
 	}
 }

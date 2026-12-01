@@ -1335,6 +1335,9 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 	if err != nil {
 		return err
 	}
+	if rootfsHint != nil {
+		goferConf.SuppressDirectFS = rootfsHint.SuppressDirectFS
+	}
 	c.GoferMountConfs = append(c.GoferMountConfs, goferConf)
 
 	// Handle sub mounts.
@@ -1353,7 +1356,8 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 		if specutils.IsReadonlyMount(c.Spec.Mounts[i].Options) {
 			overlayMedium = config.NoOverlay
 		}
-		if hint := mountHints.FindMount(c.Spec.Mounts[i].Source); hint != nil && hint.IsSandboxLocal() {
+		hint := mountHints.FindMount(c.Spec.Mounts[i].Source)
+		if hint != nil && hint.IsSandboxLocal() {
 			// Note that we want overlayMedium=self even if this is a read-only mount so that
 			// the shared mount is created correctly. Future containers may mount this writably.
 			overlayMedium = config.SelfOverlay
@@ -1365,6 +1369,9 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 		goferConf, err := createGoferConf(overlayMedium, overlaySize, mountType, c.Spec.Mounts[i].Source)
 		if err != nil {
 			return err
+		}
+		if hint != nil && hint.SuppressDirectFS {
+			goferConf.SuppressDirectFS = true
 		}
 		c.GoferMountConfs = append(c.GoferMountConfs, goferConf)
 	}
