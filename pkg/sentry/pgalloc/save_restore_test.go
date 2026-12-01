@@ -49,22 +49,25 @@ func openSaveTestFile(tb testing.TB, dir string) *os.File {
 	return file
 }
 
-// newSaveTestMemoryFile returns a MemoryFile backed by a file in dir, or by a
-// memfd if dir is empty.
-func newSaveTestMemoryFile(t *testing.T, dir string, diskBacked bool) *MemoryFile {
+func newSaveTestMemoryFileWithOpts(t *testing.T, dir string, opts MemoryFileOpts) *MemoryFile {
 	t.Helper()
 	file := openSaveTestFile(t, dir)
-	f, err := NewMemoryFile(file, MemoryFileOpts{
-		DelayedEviction:         DelayedEvictionDisabled,
-		DisableMemoryAccounting: true,
-		DiskBackedFile:          diskBacked,
-	})
+	opts.DelayedEviction = DelayedEvictionDisabled
+	opts.DisableMemoryAccounting = true
+	f, err := NewMemoryFile(file, opts)
 	if err != nil {
 		file.Close()
 		t.Fatalf("NewMemoryFile: %v", err)
 	}
 	t.Cleanup(f.Destroy)
 	return f
+}
+
+// newSaveTestMemoryFile returns a MemoryFile backed by a file in dir, or by a
+// memfd if dir is empty.
+func newSaveTestMemoryFile(t *testing.T, dir string, diskBacked bool) *MemoryFile {
+	t.Helper()
+	return newSaveTestMemoryFileWithOpts(t, dir, MemoryFileOpts{DiskBackedFile: diskBacked})
 }
 
 func allocateSaveTestPages(t *testing.T, f *MemoryFile) memmap.FileRange {
@@ -140,6 +143,18 @@ func TestHostFileDataSeeker(t *testing.T) {
 	if d := pipeMemFile.newHostFileDataSeeker(); d != nil {
 		t.Errorf("newHostFileDataSeeker returned %v for a closed file, want nil", d)
 	}
+
+	noSeekMemFile := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{DisableSeekData: true})
+	if d := noSeekMemFile.newHostFileDataSeeker(); d != nil {
+		t.Errorf("newHostFileDataSeeker() = %v, want nil when DisableSeekData is true", d)
+	}
+	noSeekDiskMemFile := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{
+		DiskBackedFile:  true,
+		DisableSeekData: true,
+	})
+	if d := noSeekDiskMemFile.newHostFileDataSeeker(); d != nil {
+		t.Errorf("newHostFileDataSeeker() = %v, want nil for disk-backed file when DisableSeekData is true", d)
+	}
 }
 
 func TestUnaccountedUsage(t *testing.T) {
@@ -201,12 +216,14 @@ func TestUnaccountedUsage(t *testing.T) {
 
 func TestSaveToPreservesContents(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		diskBacked    bool
-		exclude       bool
-		wantCommitted uint64
+		name            string
+		diskBacked      bool
+		disableSeekData bool
+		exclude         bool
+		wantCommitted   uint64
 	}{
 		{name: "memfd", wantCommitted: 3 * uint64(hostarch.PageSize)},
+		{name: "memfd_without_seek_data", disableSeekData: true, wantCommitted: 3 * uint64(hostarch.PageSize)},
 		{name: "memfd excluding committed zero pages", exclude: true, wantCommitted: 2 * uint64(hostarch.PageSize)},
 		{name: "disk-backed", diskBacked: true, wantCommitted: 3 * uint64(hostarch.PageSize)},
 	} {
@@ -215,7 +232,10 @@ func TestSaveToPreservesContents(t *testing.T) {
 			if tc.diskBacked {
 				dir = t.TempDir()
 			}
-			f := newSaveTestMemoryFile(t, dir, tc.diskBacked)
+			f := newSaveTestMemoryFileWithOpts(t, dir, MemoryFileOpts{
+				DiskBackedFile:  tc.diskBacked,
+				DisableSeekData: tc.disableSeekData,
+			})
 			fr := allocateSaveTestPages(t, f)
 			pwritePage(t, f, fr, 2, 1)
 			pwritePage(t, f, fr, 13, 2)
@@ -348,13 +368,15 @@ func TestSaveToExitAfterSaving(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		exitAfterSaving bool
+		disableSeekData bool
 		wantDecommitted bool
 	}{
 		{name: "resume", wantDecommitted: true},
 		{name: "exit after saving", exitAfterSaving: true},
+		{name: "exit_after_saving_without_seek_data", exitAfterSaving: true, disableSeekData: true, wantDecommitted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newSaveTestMemoryFile(t, "", false)
+			f := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{DisableSeekData: tc.disableSeekData})
 			fr := allocateSaveTestPages(t, f)
 			pwritePage(t, f, fr, 2, 1)
 			pwritePage(t, f, fr, 5, 0)

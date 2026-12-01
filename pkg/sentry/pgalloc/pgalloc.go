@@ -392,6 +392,11 @@ type MemoryFileOpts struct {
 	// If DisableMemoryAccounting is true, memory usage observed by the
 	// MemoryFile will not be reported in usage.MemoryAccounting.
 	DisableMemoryAccounting bool
+
+	// If DisableSeekData is true, MemoryFile.SaveTo will not use
+	// lseek(SEEK_DATA/SEEK_HOLE) to skip host holes, and will instead scan all
+	// possibly-committed pages directly.
+	DisableSeekData bool
 }
 
 // DelayedEvictionType is the type of MemoryFileOpts.DelayedEviction.
