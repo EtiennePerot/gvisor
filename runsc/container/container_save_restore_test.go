@@ -785,6 +785,107 @@ func TestCheckpointRestoreHostname(t *testing.T) {
 	}
 }
 
+// readCheckpointHostFS returns the "host_fs" metadata entry from a checkpoint
+// directory's state file.
+func readCheckpointHostFS(t *testing.T, dir string) (string, bool) {
+	t.Helper()
+	f, err := os.Open(filepath.Join(dir, checkpointfiles.StateFileName))
+	if err != nil {
+		t.Fatalf("error opening state file: %v", err)
+	}
+	defer f.Close()
+	metadata, err := statefile.Metadata(f, nil /* key */)
+	if err != nil {
+		t.Fatalf("error reading state file metadata: %v", err)
+	}
+	val, ok := metadata["host_fs"]
+	return val, ok
+}
+
+// TestCheckpointRestoreHostFS verifies that the host filesystem seccomp level
+// is recorded in checkpoint metadata and preserved across restore, both when
+// narrowed and when the restore configuration adds an overlay.
+func TestCheckpointRestoreHostFS(t *testing.T) {
+	newSpecConf := func(t *testing.T, overlay string) (*specs.Spec, *config.Config) {
+		t.Helper()
+		spec, conf := sleepSpecConf(t)
+		spec.Root.Readonly = false
+		conf.DirectFS = true
+		if err := conf.Overlay2.Set(overlay); err != nil {
+			t.Fatalf("Overlay2.Set(%q) failed: %v", overlay, err)
+		}
+		return spec, conf
+	}
+
+	for _, tc := range []struct {
+		name           string
+		saveOverlay    string
+		restoreOverlay string
+		wantHostFS     string
+		afterRestore   func(t *testing.T, conf *config.Config, cont *Container)
+	}{
+		{
+			name:           "narrowed_preserved",
+			saveOverlay:    "all:memory",
+			restoreOverlay: "all:memory",
+			wantHostFS:     "readonly",
+			afterRestore: func(t *testing.T, conf *config.Config, cont *Container) {
+				if out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c",
+					"set -e; mkdir -p /overlay-test; echo ok > /overlay-test/f; rm -rf /overlay-test"); err != nil {
+					t.Fatalf("overlay mutations failed: %v (output: %q)", err, out)
+				}
+			},
+		},
+		{
+			name:           "overlay_change_keeps_readwrite",
+			saveOverlay:    "none",
+			restoreOverlay: "all:memory",
+			wantHostFS:     "readwrite",
+			afterRestore: func(t *testing.T, conf *config.Config, cont *Container) {
+				newDir := filepath.Join(makeTempDir(t, "checkpoint-overlay-work"), "restored")
+				if out, err := executeCombinedOutput(conf, cont, nil, "/bin/mkdir", newDir); err != nil {
+					if !strings.Contains(string(out), "Read-only file system") {
+						t.Fatalf("mkdir %q failed unexpectedly: %v, output: %s", newDir, err, out)
+					}
+				}
+				if out, err := executeCombinedOutput(conf, cont, nil, "/bin/true"); err != nil {
+					t.Fatalf("exec failed after restore: %v, output: %s", err, out)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, conf := newSpecConf(t, tc.saveOverlay)
+			cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), nil)
+			dir1 := makeTempDir(t, "checkpoint-hostfs-1")
+			if err := cont.Checkpoint(conf, dir1, sandbox.CheckpointOpts{}); err != nil {
+				t.Fatalf("error checkpointing: %v", err)
+			}
+			cont.Destroy()
+			if got, ok := readCheckpointHostFS(t, dir1); !ok || got != tc.wantHostFS {
+				t.Fatalf("initial checkpoint host_fs = (%q, %t), want (%q, true)", got, ok, tc.wantHostFS)
+			}
+
+			spec2, conf2 := newSpecConf(t, tc.restoreOverlay)
+			cont2 := newContainer(t, conf2, spec2, setupBundle(t, conf2, spec2), func(args *Args) {
+				args.ID = cont.ID
+			})
+			if err := cont2.Restore(conf2, dir1, sandbox.DirectIOOff, false, nil); err != nil {
+				t.Fatalf("error restoring: %v", err)
+			}
+			tc.afterRestore(t, conf2, cont2)
+
+			dir2 := makeTempDir(t, "checkpoint-hostfs-2")
+			if err := cont2.Checkpoint(conf2, dir2, sandbox.CheckpointOpts{}); err != nil {
+				t.Fatalf("error re-checkpointing: %v", err)
+			}
+			if got, ok := readCheckpointHostFS(t, dir2); !ok || got != tc.wantHostFS {
+				t.Fatalf("restored checkpoint host_fs = (%q, %t), want (%q, true)", got, ok, tc.wantHostFS)
+			}
+		})
+	}
+}
+
 // TestCheckpointRestoreHostinet does the checkpoint/restore test with host
 // networking.
 func TestCheckpointRestoreHostinet(t *testing.T) {

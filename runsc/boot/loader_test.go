@@ -2304,30 +2304,6 @@ func TestRootHostFSAccess(t *testing.T) {
 	}
 }
 
-func TestRestoreHostFSAccess(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		directFS bool
-		want     filter.HostFSAccess
-	}{
-		{name: "no directfs", directFS: false, want: filter.HostFSNone},
-		{name: "directfs", directFS: true, want: filter.HostFSReadWrite},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			conf := testConfig()
-			conf.DirectFS = tc.directFS
-			l := &Loader{root: containerInfo{
-				conf:            conf,
-				spec:            testSpec(),
-				goferMountConfs: []specutils.GoferMountConf{{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay}},
-			}}
-			if got := l.restoreHostFSAccess(); got != tc.want {
-				t.Errorf("restoreHostFSAccess() = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestCheckDirectFSMount(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -2771,5 +2747,570 @@ func TestStartSubcontainerHostFSAccessRejected(t *testing.T) {
 	l.mu.Unlock()
 	if !failed {
 		t.Errorf("failedToStart does not record rejected subcontainer")
+	}
+}
+
+func TestHostFSAccessForSave(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		state          loaderState
+		directFS       bool
+		disableSeccomp bool
+		hostFS         filter.HostFSAccess
+		want           filter.HostFSAccess
+		wantErr        bool
+	}{
+		{
+			name:     "started returns HostFSNone",
+			state:    started,
+			directFS: true,
+			hostFS:   filter.HostFSNone,
+			want:     filter.HostFSNone,
+		},
+		{
+			name:     "started returns installed level",
+			state:    started,
+			directFS: true,
+			hostFS:   filter.HostFSReadOnly,
+			want:     filter.HostFSReadOnly,
+		},
+		{
+			name:     "restoringStarted returns installed level",
+			state:    restoringStarted,
+			directFS: true,
+			hostFS:   filter.HostFSReadWriteExistingFiles,
+			want:     filter.HostFSReadWriteExistingFiles,
+		},
+		{
+			name:     "restored returns installed level",
+			state:    restored,
+			directFS: true,
+			hostFS:   filter.HostFSReadOnly,
+			want:     filter.HostFSReadOnly,
+		},
+		{
+			name:     "created fails",
+			state:    created,
+			directFS: true,
+			wantErr:  true,
+		},
+		{
+			name:     "restoringUnstarted fails",
+			state:    restoringUnstarted,
+			directFS: true,
+			wantErr:  true,
+		},
+		{
+			name:     "restoreFailed fails",
+			state:    restoreFailed,
+			directFS: true,
+			wantErr:  true,
+		},
+		{
+			name:           "seccomp disabled with directfs widens to readwrite",
+			state:          started,
+			directFS:       true,
+			disableSeccomp: true,
+			hostFS:         filter.HostFSReadOnly,
+			want:           filter.HostFSReadWrite,
+		},
+		{
+			name:           "seccomp disabled without directfs stays none",
+			state:          started,
+			directFS:       false,
+			disableSeccomp: true,
+			hostFS:         filter.HostFSNone,
+			want:           filter.HostFSNone,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testConfig()
+			conf.DirectFS = tc.directFS
+			conf.DisableSeccomp = tc.disableSeccomp
+			l := &Loader{
+				root:   containerInfo{conf: conf},
+				state:  tc.state,
+				hostFS: tc.hostFS,
+			}
+			got, err := l.hostFSAccessForSave()
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("hostFSAccessForSave() = (%v, nil), want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("hostFSAccessForSave() unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("hostFSAccessForSave() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSavedHostFSAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		metadata      map[string]string
+		want          filter.HostFSAccess
+		wantErrSubstr string
+	}{
+		{
+			name:     "none",
+			metadata: map[string]string{hostFSKey: "none"},
+			want:     filter.HostFSNone,
+		},
+		{
+			name:     "readonly",
+			metadata: map[string]string{hostFSKey: "readonly"},
+			want:     filter.HostFSReadOnly,
+		},
+		{
+			name:     "readwriteexistingfiles",
+			metadata: map[string]string{hostFSKey: "readwriteexistingfiles"},
+			want:     filter.HostFSReadWriteExistingFiles,
+		},
+		{
+			name:     "readwrite",
+			metadata: map[string]string{hostFSKey: "readwrite"},
+			want:     filter.HostFSReadWrite,
+		},
+		{
+			name:          "missing key",
+			metadata:      map[string]string{},
+			wantErrSubstr: "missing",
+		},
+		{
+			name:          "nil metadata",
+			metadata:      nil,
+			wantErrSubstr: "missing",
+		},
+		{
+			name:          "empty value",
+			metadata:      map[string]string{hostFSKey: ""},
+			wantErrSubstr: "invalid",
+		},
+		{
+			name:          "unknown value",
+			metadata:      map[string]string{hostFSKey: "everything"},
+			wantErrSubstr: "invalid",
+		},
+		{
+			name:          "wrong case",
+			metadata:      map[string]string{hostFSKey: "ReadOnly"},
+			wantErrSubstr: "invalid",
+		},
+		{
+			name:          "numeric string",
+			metadata:      map[string]string{hostFSKey: "0"},
+			wantErrSubstr: "invalid",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := savedHostFSAccess(tc.metadata)
+			if tc.wantErrSubstr != "" {
+				if err == nil {
+					t.Errorf("savedHostFSAccess(%v) = (%v, nil), want error containing %q", tc.metadata, got, tc.wantErrSubstr)
+				} else if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+					t.Errorf("savedHostFSAccess(%v) error = %q, want substring %q", tc.metadata, err, tc.wantErrSubstr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("savedHostFSAccess(%v) unexpected error: %v", tc.metadata, err)
+			}
+			if got != tc.want {
+				t.Errorf("savedHostFSAccess(%v) = %v, want %v", tc.metadata, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRestoreHostFSAccess(t *testing.T) {
+	addUverbs := func(spec *specs.Spec) {
+		if spec.Linux == nil {
+			spec.Linux = &specs.Linux{}
+		}
+		spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{Path: "/dev/infiniband/uverbs0"})
+	}
+	specForConfs := func(confs []specutils.GoferMountConf) *specs.Spec {
+		spec := testSpec()
+		for i := 1; i < len(confs); i++ {
+			mntType := "bind"
+			if confs[i].ShouldUseErofs() {
+				mntType = "erofs"
+			}
+			path := fmt.Sprintf("/mnt%d", i)
+			spec.Mounts = append(spec.Mounts, specs.Mount{
+				Destination: path,
+				Type:        mntType,
+				Source:      path,
+			})
+		}
+		return spec
+	}
+	for _, tc := range []struct {
+		name string
+		// rootDirectFS and othersDirectFS are the directfs settings of the
+		// root container and of the other containers.
+		rootDirectFS    bool
+		othersDirectFS  bool
+		noRootContainer bool
+		rootHasDevGof   bool
+		otherHasDevGof  bool
+		mutateRoot      func(*config.Config, *specs.Spec)
+		mutateOther     func(*config.Config, *specs.Spec)
+		// rootConfs are the gofer mounts of the root container. Each element
+		// of otherConfs has the gofer mounts of another container.
+		rootConfs  []specutils.GoferMountConf
+		otherConfs [][]specutils.GoferMountConf
+		// saved is the access in the metadata of the checkpoint.
+		saved   string
+		want    filter.HostFSAccess
+		wantErr bool
+	}{
+		{
+			name:         "single container erofs with saved none",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{erofsConf},
+			saved:        "none",
+			want:         filter.HostFSNone,
+		},
+		{
+			name:         "single container overlaid with saved none",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{overlayDirConf},
+			saved:        "none",
+			want:         filter.HostFSReadOnly,
+		},
+		{
+			name:         "single container dir with saved none",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{dirConf},
+			saved:        "none",
+			want:         filter.HostFSReadWrite,
+		},
+		{
+			name:          "root with dev gofer widens to readwrite",
+			rootDirectFS:  true,
+			rootHasDevGof: true,
+			rootConfs:     []specutils.GoferMountConf{erofsConf},
+			saved:         "none",
+			want:          filter.HostFSReadWrite,
+		},
+		{
+			name:         "single container overlaid with saved readonly",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{overlayDirConf},
+			saved:        "readonly",
+			want:         filter.HostFSReadOnly,
+		},
+		{
+			name:         "single container erofs with saved readonly",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{erofsConf},
+			saved:        "readonly",
+			want:         filter.HostFSReadOnly,
+		},
+		{
+			name:         "single container overlaid with saved readwrite",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{overlayDirConf},
+			saved:        "readwrite",
+			want:         filter.HostFSReadWrite,
+		},
+		{
+			name:         "single container file mount",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{overlayDirConf, fileConf},
+			saved:        "readwriteexistingfiles",
+			want:         filter.HostFSReadWriteExistingFiles,
+		},
+		{
+			name:           "other container needs more access",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			rootConfs:      []specutils.GoferMountConf{overlayDirConf},
+			otherConfs:     [][]specutils.GoferMountConf{{overlayDirConf, fileConf}, {overlayDirConf, dirConf}},
+			saved:          "readonly",
+			want:           filter.HostFSReadWrite,
+		},
+		{
+			name:           "other container needs less access",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			rootConfs:      []specutils.GoferMountConf{overlayDirConf, fileConf},
+			otherConfs:     [][]specutils.GoferMountConf{{overlayDirConf}},
+			saved:          "none",
+			want:           filter.HostFSReadWriteExistingFiles,
+		},
+		{
+			name:           "no host mount in the root container",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			rootConfs:      []specutils.GoferMountConf{erofsConf, tmpfsConf},
+			otherConfs:     [][]specutils.GoferMountConf{{overlayDirConf, fileConf}},
+			saved:          "none",
+			want:           filter.HostFSReadWriteExistingFiles,
+		},
+		{
+			name:         "checkpointed sandbox had more access",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{overlayDirConf},
+			saved:        "readwriteexistingfiles",
+			want:         filter.HostFSReadWriteExistingFiles,
+		},
+		{
+			name:         "missing saved value fails",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{overlayDirConf},
+			wantErr:      true,
+		},
+		{
+			name:      "missing saved value fails even without directfs",
+			rootConfs: []specutils.GoferMountConf{overlayDirConf},
+			wantErr:   true,
+		},
+		{
+			name:         "invalid saved value fails",
+			rootDirectFS: true,
+			rootConfs:    []specutils.GoferMountConf{overlayDirConf},
+			saved:        "everything",
+			wantErr:      true,
+		},
+		{
+			name:      "invalid saved value fails even without directfs",
+			rootConfs: []specutils.GoferMountConf{overlayDirConf},
+			saved:     "everything",
+			wantErr:   true,
+		},
+		{
+			name:            "invalid saved value fails with no root container",
+			rootDirectFS:    true,
+			noRootContainer: true,
+			saved:           "everything",
+			wantErr:         true,
+		},
+		{
+			name:         "invalid saved value fails with pod sandbox",
+			rootDirectFS: true,
+			mutateRoot: func(_ *config.Config, spec *specs.Spec) {
+				spec.Annotations = map[string]string{
+					specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeSandbox,
+				}
+			},
+			rootConfs: []specutils.GoferMountConf{overlayDirConf},
+			saved:     "everything",
+			wantErr:   true,
+		},
+		{
+			name:           "no directfs in the root container",
+			othersDirectFS: true,
+			rootConfs:      []specutils.GoferMountConf{overlayDirConf},
+			otherConfs:     [][]specutils.GoferMountConf{{dirConf}},
+			saved:          "readwrite",
+			want:           filter.HostFSNone,
+		},
+		{
+			name:           "other container without directfs stays readonly",
+			rootDirectFS:   true,
+			othersDirectFS: false,
+			rootConfs:      []specutils.GoferMountConf{overlayDirConf},
+			otherConfs:     [][]specutils.GoferMountConf{{dirConf}},
+			saved:          "readonly",
+			want:           filter.HostFSReadOnly,
+		},
+		{
+			name:            "no root container keeps readwrite",
+			rootDirectFS:    true,
+			noRootContainer: true,
+			saved:           "none",
+			want:            filter.HostFSReadWrite,
+		},
+		{
+			name:         "pod sandbox keeps readwrite",
+			rootDirectFS: true,
+			mutateRoot: func(_ *config.Config, spec *specs.Spec) {
+				spec.Annotations = map[string]string{
+					specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeSandbox,
+				}
+			},
+			rootConfs: []specutils.GoferMountConf{overlayDirConf},
+			saved:     "readonly",
+			want:      filter.HostFSReadWrite,
+		},
+		{
+			name:           "other container with dev gofer widens to readwrite",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			otherHasDevGof: true,
+			rootConfs:      []specutils.GoferMountConf{overlayDirConf},
+			otherConfs:     [][]specutils.GoferMountConf{{erofsConf}},
+			saved:          "readonly",
+			want:           filter.HostFSReadWrite,
+		},
+		{
+			name:           "other container with empty mountConfs fails safe to readwrite",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			rootConfs:      []specutils.GoferMountConf{overlayDirConf},
+			otherConfs:     [][]specutils.GoferMountConf{nil},
+			saved:          "readonly",
+			want:           filter.HostFSReadWrite,
+		},
+		{
+			name:           "other container with suppressed directfs stays readonly",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			mutateRoot: func(_ *config.Config, spec *specs.Spec) {
+				spec.Annotations = map[string]string{
+					sentryapi.MountPrefix + "m1.source":   "/mnt1",
+					sentryapi.MountPrefix + "m1.type":     "bind",
+					sentryapi.MountPrefix + "m1.share":    "shared",
+					sentryapi.MountPrefix + "m1.directfs": "off",
+				}
+			},
+			rootConfs:  []specutils.GoferMountConf{overlayDirConf},
+			otherConfs: [][]specutils.GoferMountConf{{erofsConf, dirConf}},
+			saved:      "readonly",
+			want:       filter.HostFSReadOnly,
+		},
+		{
+			name:         "erofs with nvproxy and saved readonly widens to readwrite",
+			rootDirectFS: true,
+			mutateRoot:   func(conf *config.Config, _ *specs.Spec) { conf.NVProxy = true },
+			rootConfs:    []specutils.GoferMountConf{erofsConf},
+			saved:        "readonly",
+			want:         filter.HostFSReadWrite,
+		},
+		{
+			name:         "erofs with tpuproxy and saved readwriteexistingfiles widens to readwrite",
+			rootDirectFS: true,
+			mutateRoot:   func(conf *config.Config, _ *specs.Spec) { conf.TPUProxy = true },
+			rootConfs:    []specutils.GoferMountConf{erofsConf},
+			saved:        "readwriteexistingfiles",
+			want:         filter.HostFSReadWrite,
+		},
+		{
+			name:         "erofs with rdma proxy and uverbs and saved readonly widens to readwrite",
+			rootDirectFS: true,
+			mutateRoot: func(conf *config.Config, spec *specs.Spec) {
+				conf.RDMAProxy = true
+				addUverbs(spec)
+			},
+			rootConfs: []specutils.GoferMountConf{erofsConf},
+			saved:     "readonly",
+			want:      filter.HostFSReadWrite,
+		},
+		{
+			name:         "erofs with rdma proxy without uverbs and saved readonly stays readonly",
+			rootDirectFS: true,
+			mutateRoot:   func(conf *config.Config, _ *specs.Spec) { conf.RDMAProxy = true },
+			rootConfs:    []specutils.GoferMountConf{erofsConf},
+			saved:        "readonly",
+			want:         filter.HostFSReadOnly,
+		},
+		{
+			name:         "erofs with nvproxy and saved none stays none",
+			rootDirectFS: true,
+			mutateRoot:   func(conf *config.Config, _ *specs.Spec) { conf.NVProxy = true },
+			rootConfs:    []specutils.GoferMountConf{erofsConf},
+			saved:        "none",
+			want:         filter.HostFSNone,
+		},
+		{
+			name:           "erofs root with nvproxy and overlaid subcontainer widens to readwrite",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			mutateRoot:     func(conf *config.Config, _ *specs.Spec) { conf.NVProxy = true },
+			rootConfs:      []specutils.GoferMountConf{erofsConf},
+			otherConfs:     [][]specutils.GoferMountConf{{overlayDirConf}},
+			saved:          "none",
+			want:           filter.HostFSReadWrite,
+		},
+		{
+			name:           "erofs root with nvproxy and file subcontainer widens to readwrite",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			mutateRoot:     func(conf *config.Config, _ *specs.Spec) { conf.NVProxy = true },
+			rootConfs:      []specutils.GoferMountConf{erofsConf},
+			otherConfs:     [][]specutils.GoferMountConf{{overlayDirConf, fileConf}},
+			saved:          "none",
+			want:           filter.HostFSReadWrite,
+		},
+		{
+			name:           "subcontainer nvproxy without root device proxy stays readonly",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			mutateOther:    func(conf *config.Config, _ *specs.Spec) { conf.NVProxy = true },
+			rootConfs:      []specutils.GoferMountConf{overlayDirConf},
+			otherConfs:     [][]specutils.GoferMountConf{{overlayDirConf}},
+			saved:          "readonly",
+			want:           filter.HostFSReadOnly,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootConf := testConfig()
+			rootConf.DirectFS = tc.rootDirectFS
+			rootSpec := specForConfs(tc.rootConfs)
+			if tc.mutateRoot != nil {
+				tc.mutateRoot(rootConf, rootSpec)
+			}
+			mountHints, err := sentryapi.NewPodMountHints(rootSpec)
+			if err != nil {
+				t.Fatalf("NewPodMountHints() failed: %v", err)
+			}
+			var rootDevGoferFD *fd.FD
+			if tc.rootHasDevGof {
+				rootDevGoferFD = &fd.FD{}
+			}
+			l := &Loader{
+				root: containerInfo{
+					conf:            rootConf,
+					spec:            rootSpec,
+					goferMountConfs: tc.rootConfs,
+					devGoferFD:      rootDevGoferFD,
+				},
+				mountHints: mountHints,
+			}
+			l.noRootContainer.enabled = tc.noRootContainer
+			containers := []*containerInfo{&l.root}
+			for _, mountConfs := range tc.otherConfs {
+				conf := testConfig()
+				conf.DirectFS = tc.othersDirectFS
+				spec := specForConfs(mountConfs)
+				if tc.mutateOther != nil {
+					tc.mutateOther(conf, spec)
+				}
+				var devGoferFD *fd.FD
+				if tc.otherHasDevGof {
+					devGoferFD = &fd.FD{}
+				}
+				containers = append(containers, &containerInfo{
+					conf:            conf,
+					spec:            spec,
+					goferMountConfs: mountConfs,
+					devGoferFD:      devGoferFD,
+				})
+			}
+			metadata := make(map[string]string)
+			if tc.saved != "" {
+				metadata[hostFSKey] = tc.saved
+			}
+			got, err := l.restoreHostFSAccess(containers, metadata)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("restoreHostFSAccess() = (%v, nil), want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("restoreHostFSAccess() unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("restoreHostFSAccess() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
