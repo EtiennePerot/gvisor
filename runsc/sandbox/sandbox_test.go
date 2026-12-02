@@ -26,6 +26,8 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	controlserver "gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -689,5 +691,53 @@ func TestSentryGODEBUG(t *testing.T) {
 				t.Errorf("sentryGODEBUG() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error {
+	defer args.Close()
+	cm.mountFiles <- len(args.Files)
+	return nil
+}
+
+// TestMountDirectory checks that runsc sends a regular file to the sandbox
+// control server, and refuses to send a directory.
+func TestMountDirectory(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "control.sock")
+	server, err := controlserver.Create(socketPath)
+	if err != nil {
+		t.Fatalf("controlserver.Create(%q) failed: %v", socketPath, err)
+	}
+	t.Cleanup(func() { server.Stop(0) })
+	mountFiles := make(chan int, 2)
+	server.Register(&containerManager{mountFiles: mountFiles})
+	server.StartServing()
+	s := &Sandbox{ControlSocketPath: socketPath}
+
+	image := filepath.Join(t.TempDir(), "image")
+	if err := os.WriteFile(image, nil, 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", image, err)
+	}
+	if err := s.Mount("cid", "erofs", image, "/mnt"); err != nil {
+		t.Fatalf("Mount(%q) failed: %v", image, err)
+	}
+	select {
+	case n := <-mountFiles:
+		if n != 1 {
+			t.Errorf("control server got %d files for Mount(%q), want 1", n, image)
+		}
+	default:
+		t.Errorf("control server got no Mount call for %q", image)
+	}
+
+	dir := t.TempDir()
+	err = s.Mount("cid", "erofs", dir, "/mnt")
+	if want := "cannot pass directory"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Mount(%q) = %v, want an error containing %q", dir, err, want)
+	}
+	select {
+	case n := <-mountFiles:
+		t.Errorf("control server got a Mount call with %d files for directory %q, want none", n, dir)
+	default:
 	}
 }

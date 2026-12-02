@@ -27,11 +27,15 @@ import (
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 )
 
-// containerManager supplies distinct savings pairs to concurrent exports.
-// Its name matches the control RPC receiver in the sandbox process.
+// containerManager fakes the control RPC receiver in the sandbox process, and
+// its name matches it. It supplies distinct savings pairs to concurrent
+// exports.
 type containerManager struct {
 	entered chan<- struct{}
 	release <-chan struct{}
+
+	// mountFiles receives the number of files of each Mount call.
+	mountFiles chan<- int
 
 	// lateZero delays a zero-valued first reply until another export completes.
 	lateZero <-chan struct{}

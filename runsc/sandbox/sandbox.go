@@ -962,7 +962,7 @@ func (s *Sandbox) Execute(conf *config.Config, args *controlapi.ExecArgs) (int32
 	log.Debugf("Executing new process in container %q in sandbox %q", args.ContainerID, s.ID)
 
 	// Stdios are those files which have an FD <= 2 in the process. We do not
-	// want the ownership of other files to be changed by configureStdios.
+	// want the ownership of other files to be changed by chownStdios.
 	var stdios []*os.File
 	for i, fd := range args.GuestFDs {
 		if fd > 2 || i >= len(args.Files) {
@@ -971,13 +971,22 @@ func (s *Sandbox) Execute(conf *config.Config, args *controlapi.ExecArgs) (int32
 		stdios = append(stdios, args.Files[i])
 	}
 
-	if err := s.configureStdios(conf, stdios); err != nil {
+	if err := s.chownStdios(conf, stdios); err != nil {
 		return 0, err
 	}
 
-	// Send a message to the sandbox control server to start the container.
+	// Send a message to the sandbox control server to execute the process.
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	// Like --pass-fd at sandbox start, exec passes the files of the caller
+	// (stdio, --pass-fd and --exec-fd) to the sandbox as they are, even
+	// directories.
+	conn.CheckFiles = nil
 	var pid int32
-	if err := s.call(sentryapi.ContMgrExecuteAsync, args, &pid); err != nil {
+	if err := conn.Call(sentryapi.ContMgrExecuteAsync, args, &pid); err != nil {
 		return 0, fmt.Errorf("executing command %q in sandbox: %w", args, err)
 	}
 	return pid, nil
@@ -1040,6 +1049,8 @@ func (s *Sandbox) getControlSocketPath() string {
 	return ""
 }
 
+// sandboxConnect connects to the control server of the sandbox. The returned
+// client refuses to send a directory to the sandbox.
 func (s *Sandbox) sandboxConnect() (*urpc.Client, error) {
 	log.Debugf("Connecting to sandbox %q", s.ID)
 	path := s.getControlSocketPath()
@@ -1061,6 +1072,7 @@ func (s *Sandbox) sandboxConnect() (*urpc.Client, error) {
 	if err != nil {
 		return nil, s.connError(err)
 	}
+	conn.CheckFiles = checkNotDirectories
 	return conn, nil
 }
 
@@ -1076,6 +1088,24 @@ func (s *Sandbox) call(method string, arg, result any) error {
 
 func (s *Sandbox) connError(err error) error {
 	return fmt.Errorf("connecting to control server at PID %d: %v", s.Pid.Load(), err)
+}
+
+// checkNotDirectories returns an error if a non-nil file in files is a
+// directory.
+func checkNotDirectories(files []*os.File) error {
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("checking file %q (FD %d) before passing it to the sandbox: %w", f.Name(), f.Fd(), err)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("cannot pass directory %q (FD %d) to the sandbox", f.Name(), f.Fd())
+		}
+	}
+	return nil
 }
 
 type sandboxProcessEnvOptions struct {
@@ -1643,7 +1673,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	}
 
 	nextFD = donations.Transfer(cmd, nextFD)
+	if err := checkNotDirectories(cmd.ExtraFiles); err != nil {
+		return err
+	}
 
+	// Files passed with --pass-fd may be directories.
 	_ = donation.DonateAndTransferCustomFiles(cmd, nextFD, args.PassFiles)
 
 	// Add container ID as the last argument.
@@ -3172,9 +3206,18 @@ func (s *Sandbox) waitForStopped() error {
 	return specutils.WaitForNonChildExit(pid, s.PidIdentity, waitTimeout)
 }
 
-// configureStdios change stdios ownership to give access to the sandbox
-// process. This may be skipped depending on the configuration.
+// configureStdios checks that stdios are not directories, then changes their
+// owner to give the sandbox process access to them.
 func (s *Sandbox) configureStdios(conf *config.Config, stdios []*os.File) error {
+	if err := checkNotDirectories(stdios); err != nil {
+		return err
+	}
+	return s.chownStdios(conf, stdios)
+}
+
+// chownStdios changes the owner of stdios to give the sandbox process access to
+// them. This may be skipped depending on the configuration.
+func (s *Sandbox) chownStdios(conf *config.Config, stdios []*os.File) error {
 	if conf.Rootless || conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
 		// Cannot change ownership without CAP_CHOWN.
 		return nil
