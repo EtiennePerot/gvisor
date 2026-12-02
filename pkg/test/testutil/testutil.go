@@ -26,7 +26,6 @@ import (
 	"hash/fnv"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -42,6 +41,7 @@ import (
 	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/runsc/config"
@@ -870,13 +870,16 @@ func TestIndicesForShard(numTests int) ([]int, error) {
 	shardIndex = partitionSize*(*partition-1) + shardIndex
 
 	// Calculate!
+	offset := 0
+	if target, ok := os.LookupEnv("TEST_TARGET"); ok {
+		h := fnv.New32a()
+		h.Write([]byte(target))
+		offset = int(h.Sum32() % uint32(shardTotal))
+	}
+
 	var indices []int
-	numBlocks := int(math.Ceil(float64(numTests) / float64(shardTotal)))
-	for i := 0; i < numBlocks; i++ {
-		pick := i*shardTotal + shardIndex
-		if pick < numTests {
-			indices = append(indices, pick)
-		}
+	for i := (shardIndex - offset + shardTotal) % shardTotal; i < numTests; i += shardTotal {
+		indices = append(indices, i)
 	}
 	return indices, nil
 }

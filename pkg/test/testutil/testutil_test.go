@@ -15,7 +15,9 @@
 package testutil
 
 import (
+	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -76,5 +78,48 @@ func TestReadUntilCanceled(t *testing.T) {
 			for range result {
 			}
 		})
+	}
+}
+
+func TestTestIndicesForShard(t *testing.T) {
+	const (
+		partitions  = 3
+		bazelShards = 2
+	)
+	defer func(p, tp int) { *partition, *totalPartitions = p, tp }(*partition, *totalPartitions)
+	*totalPartitions = partitions
+	t.Setenv("TEST_TOTAL_SHARDS", strconv.Itoa(bazelShards))
+
+	// Shards that ran the first test of some target.
+	firstTestShards := make(map[int]struct{})
+	for target := 0; target < 20; target++ {
+		t.Setenv("TEST_TARGET", fmt.Sprintf("//test:target_%d", target))
+		for numTests := 0; numTests < 10; numTests++ {
+			runs := make([]int, numTests)
+			for p := 1; p <= partitions; p++ {
+				*partition = p
+				for s := 0; s < bazelShards; s++ {
+					t.Setenv("TEST_SHARD_INDEX", strconv.Itoa(s))
+					indices, err := TestIndicesForShard(numTests)
+					if err != nil {
+						t.Fatalf("TestIndicesForShard(%d) failed: %v", numTests, err)
+					}
+					for _, i := range indices {
+						runs[i]++
+						if i == 0 {
+							firstTestShards[(p-1)*bazelShards+s] = struct{}{}
+						}
+					}
+				}
+			}
+			for i, n := range runs {
+				if n != 1 {
+					t.Errorf("target %d with %d tests: test %d ran %d times, want 1", target, numTests, i, n)
+				}
+			}
+		}
+	}
+	if len(firstTestShards) == 1 {
+		t.Errorf("the first test of every target ran on the same shard")
 	}
 }
