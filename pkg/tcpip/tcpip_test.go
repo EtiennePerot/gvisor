@@ -376,3 +376,70 @@ func TestSaveStdClock(t *testing.T) {
 		}
 	}
 }
+
+func TestFullPrefix(t *testing.T) {
+	tests := []struct {
+		name string
+		addr Address
+		want AddressWithPrefix
+	}{
+		{
+			name: "IPv4",
+			addr: AddrFrom4([4]byte{192, 0, 2, 1}),
+			want: AddressWithPrefix{
+				Address:   AddrFrom4([4]byte{192, 0, 2, 1}),
+				PrefixLen: 32,
+			},
+		},
+		{
+			name: "IPv6",
+			addr: AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1}),
+			want: AddressWithPrefix{
+				Address:   AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 1}),
+				PrefixLen: 128,
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FullPrefix(tc.addr); got != tc.want {
+				t.Errorf("FullPrefix(%v) = %v, want %v", tc.addr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrefixFrom(t *testing.T) {
+	tests := []struct {
+		name      string
+		addr      Address
+		prefixLen int
+		want      AddressWithPrefix
+	}{
+		{
+			name:      "IPv4Loopback",
+			addr:      AddrFrom4([4]byte{127, 0, 0, 1}),
+			prefixLen: 8,
+			want: AddressWithPrefix{
+				Address:   AddrFrom4([4]byte{127, 0, 0, 1}),
+				PrefixLen: 8,
+			},
+		},
+		{
+			name:      "IPv6Prefix",
+			addr:      AddrFrom16([16]byte{0xfe, 0x80, 15: 1}),
+			prefixLen: 64,
+			want: AddressWithPrefix{
+				Address:   AddrFrom16([16]byte{0xfe, 0x80, 15: 1}),
+				PrefixLen: 64,
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PrefixFrom(tc.addr, tc.prefixLen); got != tc.want {
+				t.Errorf("PrefixFrom(%v, %d) = %v, want %v", tc.addr, tc.prefixLen, got, tc.want)
+			}
+		})
+	}
+}
