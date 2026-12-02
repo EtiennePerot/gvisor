@@ -16,9 +16,11 @@
 #include <libgen.h>
 #include <sched.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -27,6 +29,7 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -48,12 +51,14 @@
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -265,6 +270,37 @@ class UnorderedEventsAreMatcher
   return MakeMatcher(new UnorderedEventsAreMatcher(std::move(events)));
 }
 
+// Parses the inotify events in the first len bytes of buf.
+std::vector<Event> ParseEvents(const char* buf, size_t len) {
+  std::vector<Event> events;
+  const char* cursor = buf;
+  while (cursor < (buf + len)) {
+    const size_t remaining = buf + len - cursor;
+    TEST_CHECK(remaining >= sizeof(struct inotify_event));
+    struct inotify_event event = {};
+    memcpy(&event, cursor, sizeof(struct inotify_event));
+    TEST_CHECK(event.len <= remaining - sizeof(struct inotify_event));
+
+    Event ev;
+    ev.wd = event.wd;
+    ev.mask = event.mask;
+    ev.cookie = event.cookie;
+    ev.len = event.len;
+    if (event.len > 0) {
+      // The name is null-terminated and padded with null bytes up to
+      // event.len.
+      const char* const name = cursor + sizeof(struct inotify_event);
+      const size_t name_len = strnlen(name, event.len);
+      TEST_CHECK(name_len < event.len);
+      ev.name = std::string(name, name_len);
+    }
+
+    events.push_back(ev);
+    cursor += sizeof(struct inotify_event) + event.len;
+  }
+  return events;
+}
+
 // Reads events from an inotify fd until either EOF, or read returns EAGAIN.
 PosixErrorOr<std::vector<Event>> DrainEvents(int fd) {
   std::vector<Event> events;
@@ -306,31 +342,8 @@ PosixErrorOr<std::vector<Event>> DrainEvents(int fd) {
     }
 
     // Normal read.
-    const char* cursor = buf.data();
-    while (cursor < (buf.data() + readlen)) {
-      struct inotify_event event = {};
-      memcpy(&event, cursor, sizeof(struct inotify_event));
-
-      Event ev;
-      ev.wd = event.wd;
-      ev.mask = event.mask;
-      ev.cookie = event.cookie;
-      ev.len = event.len;
-      if (event.len > 0) {
-        TEST_CHECK(static_cast<int>(sizeof(struct inotify_event) + event.len) <=
-                   readlen);
-        ev.name = std::string(cursor +
-                              offsetof(struct inotify_event, name));  // NOLINT
-        // Name field should always be smaller than event.len, otherwise we have
-        // a buffer overflow. The two sizes aren't equal because the string
-        // constructor will stop at the first null byte, while event.name may be
-        // padded up to event.len using multiple null bytes.
-        TEST_CHECK(ev.name.size() <= event.len);
-      }
-
-      events.push_back(ev);
-      cursor += sizeof(struct inotify_event) + event.len;
-    }
+    const std::vector<Event> read_events = ParseEvents(buf.data(), readlen);
+    events.insert(events.end(), read_events.begin(), read_events.end());
   }
 }
 
@@ -1124,6 +1137,114 @@ TEST(Inotify, ReadWithTooSmallBufferFails) {
   // With the single event read, the queue should once again be empty.
   EXPECT_THAT(read(fd.get(), buf.data(), sizeof(struct inotify_event)),
               SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST(Inotify, ReadReturnsWholeEventsThatFit) {
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      root.path(), "some content", TempPath::kDefaultFileMode));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
+  const int wd = ASSERT_NO_ERRNO_AND_VALUE(
+      InotifyAddWatch(fd.get(), file.path(), IN_ALL_EVENTS));
+  // Queue IN_OPEN, IN_ACCESS and IN_CLOSE_NOWRITE.
+  ASSERT_NO_ERRNO(GetContents(file.path()));
+
+  // The buffer has space for two and a half events. The read returns the first
+  // two events, and the third event stays queued.
+  char buf[5 * sizeof(struct inotify_event) / 2];
+  ssize_t readlen;
+  ASSERT_THAT(readlen = read(fd.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(2 * sizeof(struct inotify_event)));
+  EXPECT_THAT(ParseEvents(buf, readlen),
+              Are({Event(IN_OPEN, wd), Event(IN_ACCESS, wd)}));
+
+  const std::vector<Event> events =
+      ASSERT_NO_ERRNO_AND_VALUE(DrainEvents(fd.get()));
+  EXPECT_THAT(events, Are({Event(IN_CLOSE_NOWRITE, wd)}));
+}
+
+TEST(Inotify, ReadFaultAfterCopyingEventsConsumesThem) {
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      root.path(), "some content", TempPath::kDefaultFileMode));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
+  const int wd = ASSERT_NO_ERRNO_AND_VALUE(
+      InotifyAddWatch(fd.get(), file.path(), IN_ALL_EVENTS));
+  // Queue IN_OPEN, IN_ACCESS and IN_CLOSE_NOWRITE.
+  ASSERT_NO_ERRNO(GetContents(file.path()));
+
+  // The buffer has space for three events, but only the space for the first
+  // event is in a writable page. The read copies the first event, cannot copy
+  // the second event, and removes both events from the queue.
+  const Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  char* const read_only_page = static_cast<char*>(m.ptr()) + kPageSize;
+  ASSERT_THAT(mprotect(read_only_page, kPageSize, PROT_READ),
+              SyscallSucceeds());
+  char* const buf = read_only_page - sizeof(struct inotify_event);
+  EXPECT_THAT(read(fd.get(), buf, 3 * sizeof(struct inotify_event)),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(ParseEvents(buf, sizeof(struct inotify_event)),
+              Are({Event(IN_OPEN, wd)}));
+  const std::vector<Event> events =
+      ASSERT_NO_ERRNO_AND_VALUE(DrainEvents(fd.get()));
+  EXPECT_THAT(events, Are({Event(IN_CLOSE_NOWRITE, wd)}));
+}
+
+TEST(Inotify, ConcurrentReadsReturnEachEventOnce) {
+  const DisableSave ds;  // Too many syscalls.
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
+  ASSERT_NO_ERRNO(InotifyAddWatch(fd.get(), root.path(), IN_CREATE));
+
+  // Queue one event for each new file. The file names sort in the same order
+  // as the events.
+  constexpr int kFiles = 500;
+  std::vector<std::string> names;
+  for (int i = 0; i < kFiles; i++) {
+    names.push_back(StrFormat("%04d", i));
+    ASSERT_NO_ERRNO(
+        Open(JoinPath(root.path(), names.back()), O_CREAT | O_RDONLY, 0644));
+  }
+
+  // Each thread reads a small number of events at a time, until the queue is
+  // empty.
+  constexpr int kThreads = 4;
+  std::vector<std::vector<std::string>> names_read(kThreads);
+  absl::Notification start;
+  {
+    std::list<ScopedThread> threads;
+    for (int t = 0; t < kThreads; t++) {
+      threads.emplace_back([&, t] {
+        start.WaitForNotification();
+        char buf[128];
+        while (true) {
+          const ssize_t readlen = read(fd.get(), buf, sizeof(buf));
+          if (readlen < 0) {
+            EXPECT_EQ(errno, EAGAIN);
+            return;
+          }
+          for (const Event& ev : ParseEvents(buf, readlen)) {
+            names_read[t].push_back(ev.name);
+          }
+        }
+      });
+    }
+    start.Notify();
+  }
+
+  // Each thread reads the events in queue order, and each event is read once.
+  std::vector<std::string> all_names_read;
+  for (const std::vector<std::string>& thread_names : names_read) {
+    EXPECT_TRUE(std::is_sorted(thread_names.begin(), thread_names.end()));
+    all_names_read.insert(all_names_read.end(), thread_names.begin(),
+                          thread_names.end());
+  }
+  std::sort(all_names_read.begin(), all_names_read.end());
+  EXPECT_EQ(all_names_read, names);
 }
 
 TEST(Inotify, BlockingReadOnInotifyFd) {

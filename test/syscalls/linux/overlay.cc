@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -58,6 +59,7 @@
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
@@ -1342,6 +1344,36 @@ TEST_F(OverlayFileTest, MmapDevZero) {
       Open(MergedPath("zero_lower"), O_RDONLY | O_CLOEXEC));
   Mapping const lower_map = ASSERT_NO_ERRNO_AND_VALUE(
       Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_SHARED, lower_fd.get(), 0));
+}
+
+// Regression test for https://github.com/gvisor/gvisor/issues/18122.
+TEST_F(OverlayFileTest, InotifyReadLockOrderWithProcMaps) {
+  const DisableSave ds;  // Lockdep does not keep lock orders across restore.
+  ASSERT_NO_ERRNO(CreateWithContents(LowerPath("file"), "data"));
+  ASSERT_NO_ERRNO(MountOverlay());
+  const std::string path = MergedPath("file");
+
+  // Read /proc/self/maps while an overlay file is mapped.
+  const FileDescriptor file = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+  const Mapping file_map = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, file.get(), 0));
+  ASSERT_NO_ERRNO(GetContents("/proc/self/maps"));
+
+  // Queue an IN_OPEN event for the overlay file.
+  int inotify_fd;
+  ASSERT_THAT(inotify_fd = inotify_init1(IN_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor inotify(inotify_fd);
+  ASSERT_THAT(inotify_add_watch(inotify.get(), o_.merged.c_str(), IN_OPEN),
+              SyscallSucceeds());
+  ASSERT_NO_ERRNO(Open(path, O_RDONLY));
+
+  // gVisor does not populate shared anonymous mappings when it creates them,
+  // so the read must fault in buf.
+  const Mapping buf = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+  // The event name "file" is padded to the size of struct inotify_event.
+  EXPECT_THAT(read(inotify.get(), buf.ptr(), buf.len()),
+              SyscallSucceedsWithValue(2 * sizeof(struct inotify_event)));
 }
 
 // Opening a lower file writably on a read-only overlay fails with EROFS and
