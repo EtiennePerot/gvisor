@@ -54,7 +54,6 @@ const (
 //
 // +stateify savable
 type Endpoint struct {
-	memmap.MappableNoTrackMappings
 	memmap.MappableNoHugepages
 
 	// mu protects specific fields within ringBuffer in addition to those marked
@@ -68,8 +67,8 @@ type Endpoint struct {
 	rxRingBuffer ringBuffer
 	txRingBuffer ringBuffer
 
-	mapped atomicbitops.Uint32
-
+	// +checklocks:mu
+	mappedBytes uint64
 	// +checklocks:mu
 	mode ringBufferMode
 	// +checklocks:mu
@@ -95,7 +94,7 @@ func (m *Endpoint) Init(ctx context.Context, opts stack.PacketMMapOpts) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.mapped.Load() != 0 {
+	if m.mappedBytes != 0 {
 		return linuxerr.EINVAL
 	}
 
@@ -166,7 +165,6 @@ func (m *Endpoint) Close() {
 	if m.mode&txRingBuffer != 0 {
 		m.txRingBuffer.destroy()
 	}
-	m.mapped.Store(0)
 }
 
 // Readiness implements stack.PacketMmapEndpoint.Readiness.
@@ -188,10 +186,6 @@ func (m *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 
 // HandlePacket implements stack.PacketMMapEndpoint.HandlePacket.
 func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) bool {
-	if !m.Mapped() {
-		return false
-	}
-
 	const minMacLen = 16
 	var (
 		status                           = uint32(linux.TP_STATUS_USER)
@@ -200,6 +194,11 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 	)
 
 	m.mu.Lock()
+	// Fall back to the regular receive queue if no RX ring is attached.
+	if m.mode&rxRingBuffer == 0 {
+		m.mu.Unlock()
+		return false
+	}
 	cooked := m.cooked
 	stats := m.stack.Stats()
 	hdrLen := m.headerLen
@@ -356,13 +355,39 @@ func (m *Endpoint) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) err
 	if size != opts.Length {
 		return linuxerr.EINVAL
 	}
-	m.mapped.Store(1)
 	return nil
 }
 
-// Mapped returns whether the endpoint has been mapped.
+// AddMapping implements memmap.Mappable.AddMapping.
+func (m *Endpoint) AddMapping(_ context.Context, _ memmap.MappingSpace, ar hostarch.AddrRange, _ uint64, _ bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mappedBytes += uint64(ar.Length())
+	return nil
+}
+
+// RemoveMapping implements memmap.Mappable.RemoveMapping.
+func (m *Endpoint) RemoveMapping(_ context.Context, _ memmap.MappingSpace, ar hostarch.AddrRange, _ uint64, _ bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.mappedBytes -= uint64(ar.Length())
+}
+
+// CopyMapping implements memmap.Mappable.CopyMapping.
+func (m *Endpoint) CopyMapping(ctx context.Context, ms memmap.MappingSpace, _, dstAR hostarch.AddrRange, offset uint64, writable bool) error {
+	return m.AddMapping(ctx, ms, dstAR, offset, writable)
+}
+
+// InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
+func (*Endpoint) InvalidateUnsavable(context.Context) error {
+	return nil
+}
+
+// Mapped returns whether the endpoint has active mappings.
 func (m *Endpoint) Mapped() bool {
-	return m.mapped.Load() != 0
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.mappedBytes != 0
 }
 
 // Stats implements stack.PacketMMapEndpoint.Stats.

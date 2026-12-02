@@ -716,6 +716,95 @@ TEST(PacketMmapTest, PacketStatistics) {
   EXPECT_EQ(stats.tp_packets, tp_frame_nr + expected_dropped);
 }
 
+tpacket_req MakeRingReq(uint32_t blocks) {
+  uint32_t block_size = kLargeFrameSize * 32;
+  return {
+      .tp_block_size = block_size,
+      .tp_block_nr = blocks,
+      .tp_frame_size = kLargeFrameSize,
+      .tp_frame_nr = (block_size * blocks) / kLargeFrameSize,
+  };
+}
+
+TEST(PacketMmapTest, SetRingAfterMapAndUnmap) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_DGRAM, ETH_P_IP)));
+  sockaddr_ll bind_addr = {
+      .sll_family = AF_PACKET,
+      .sll_protocol = htons(ETH_P_IP),
+      .sll_ifindex = ASSERT_NO_ERRNO_AND_VALUE(GetLoopbackIndex()),
+      .sll_halen = ETH_ALEN,
+  };
+  FileDescriptor mmap_sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_DGRAM, 0));
+  auto set_opt = [&](int opt, const auto& val) {
+    return setsockopt(mmap_sock.get(), SOL_PACKET, opt, &val, sizeof(val));
+  };
+  const std::string kMessage = "123abc";
+  auto send_and_wait = [&] {
+    ASSERT_THAT(sendto(mmap_sock.get(), kMessage.c_str(), kMessage.size(),
+                       0 /* flags */, reinterpret_cast<sockaddr*>(&bind_addr),
+                       sizeof(bind_addr)),
+                SyscallSucceeds());
+    pollfd pollset = {
+        .fd = mmap_sock.get(),
+        .events = POLLIN | POLLRDNORM | POLLERR,
+    };
+    ASSERT_THAT(poll(&pollset, 1 /* nfds */, 5000 /* timeout_ms */),
+                SyscallSucceedsWithValue(1));
+  };
+
+  tpacket_req req = MakeRingReq(2 /* blocks */);
+  tpacket_req zero_req = {};
+  tpacket_req bad_zero_req = {.tp_frame_nr = 1};
+  ASSERT_THAT(set_opt(PACKET_RX_RING, req), SyscallSucceeds());
+  ASSERT_THAT(bind(mmap_sock.get(), reinterpret_cast<sockaddr*>(&bind_addr),
+                   sizeof(bind_addr)),
+              SyscallSucceeds());
+
+  // Packet arriving before mmap must land in the ring, not the socket queue.
+  send_and_wait();
+
+  // Setup ring.
+  size_t ring_size = static_cast<size_t>(req.tp_block_size) * req.tp_block_nr;
+  void* ring = mmap(nullptr, ring_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                    mmap_sock.get(), 0 /* offset */);
+  ASSERT_NE(ring, MAP_FAILED) << "errno=" << errno;
+  char* mapped_start = static_cast<char*>(ring);
+  size_t mapped_len = ring_size;
+  auto ring_cleanup = Cleanup([&] {
+    if (mapped_len > 0) {
+      ASSERT_THAT(munmap(mapped_start, mapped_len), SyscallSucceeds());
+    }
+  });
+  tpacket_hdr* hdr = reinterpret_cast<tpacket_hdr*>(ring);
+  EXPECT_EQ(hdr->tp_status & TP_STATUS_USER, TP_STATUS_USER);
+  EXPECT_EQ(hdr->tp_len, kMessage.size());
+  EXPECT_STREQ(reinterpret_cast<const char*>(hdr) + hdr->tp_net,
+               kMessage.c_str());
+  hdr->tp_status = TP_STATUS_KERNEL;
+
+  // Mapped (and partially unmapped) rings reject requests with EBUSY.
+  EXPECT_THAT(set_opt(PACKET_RX_RING, bad_zero_req),
+              SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(set_opt(PACKET_RX_RING, zero_req), SyscallFailsWithErrno(EBUSY));
+  ASSERT_THAT(munmap(mapped_start, req.tp_block_size), SyscallSucceeds());
+  mapped_start += req.tp_block_size;
+  mapped_len -= req.tp_block_size;
+  EXPECT_THAT(set_opt(PACKET_RX_RING, bad_zero_req),
+              SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(set_opt(PACKET_RX_RING, zero_req), SyscallFailsWithErrno(EBUSY));
+
+  // Unmapping clears the mapped state; packets arriving now must not trigger
+  // EAGAIN on subsequent PACKET_RX_RING requests.
+  ASSERT_THAT(munmap(mapped_start, mapped_len), SyscallSucceeds());
+  mapped_len = 0;
+  send_and_wait();
+  EXPECT_THAT(set_opt(PACKET_RX_RING, bad_zero_req),
+              SyscallFailsWithErrno(EINVAL));
+  ASSERT_THAT(set_opt(PACKET_RX_RING, zero_req), SyscallSucceeds());
+}
+
 }  // namespace
 }  // namespace testing
 }  // namespace gvisor
