@@ -70,6 +70,8 @@ type Endpoint struct {
 	// +checklocks:mu
 	mappedBytes uint64
 	// +checklocks:mu
+	closing bool
+	// +checklocks:mu
 	mode ringBufferMode
 	// +checklocks:mu
 	cooked bool
@@ -155,6 +157,17 @@ func (m *Endpoint) Init(ctx context.Context, opts stack.PacketMMapOpts) error {
 	return nil
 }
 
+// TryMarkClosing marks the endpoint as closing if it has no active mappings.
+func (m *Endpoint) TryMarkClosing() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mappedBytes != 0 {
+		return false
+	}
+	m.closing = true
+	return true
+}
+
 // Close implements stack.PacketMMapEndpoint.Close.
 func (m *Endpoint) Close() {
 	m.mu.Lock()
@@ -165,6 +178,8 @@ func (m *Endpoint) Close() {
 	if m.mode&txRingBuffer != 0 {
 		m.txRingBuffer.destroy()
 	}
+	m.mode = 0
+	m.closing = true
 }
 
 // Readiness implements stack.PacketMmapEndpoint.Readiness.
@@ -362,6 +377,10 @@ func (m *Endpoint) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) err
 func (m *Endpoint) AddMapping(_ context.Context, _ memmap.MappingSpace, ar hostarch.AddrRange, _ uint64, _ bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Reject mappings if tearing down.
+	if m.mode == 0 || m.closing {
+		return linuxerr.EINVAL
+	}
 	m.mappedBytes += uint64(ar.Length())
 	return nil
 }

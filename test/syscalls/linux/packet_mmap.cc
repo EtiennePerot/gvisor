@@ -18,16 +18,21 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -726,6 +731,65 @@ tpacket_req MakeRingReq(uint32_t blocks) {
   };
 }
 
+// RunWithBarrier runs fns in parallel after synchronizing their start.
+void RunWithBarrier(const std::vector<std::function<void()>>& fns) {
+  const int count = static_cast<int>(fns.size());
+  std::atomic<int> ready{0};
+  std::deque<ScopedThread> threads;
+  for (const auto& fn : fns) {
+    threads.emplace_back([&ready, count, &fn] {
+      ready.fetch_add(1);
+      while (ready.load() < count) {
+        sched_yield();
+      }
+      fn();
+    });
+  }
+  for (auto& t : threads) {
+    t.Join();
+  }
+}
+
+// ExpectUnmappedRingAttached verifies an attached, unmapped ring rejects
+// reconfiguration and invalid teardown without disturbing the ring.
+void ExpectUnmappedRingAttached(int fd, const tpacket_req& req) {
+  auto set_opt = [&](int opt, const auto& val) {
+    return setsockopt(fd, SOL_PACKET, opt, &val, sizeof(val));
+  };
+  tpacket_req bad_zero_req = {.tp_frame_nr = 1};
+  int version = TPACKET_V2;
+  int reserve = 4;
+
+  EXPECT_THAT(set_opt(PACKET_RX_RING, req), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(set_opt(PACKET_VERSION, version), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(set_opt(PACKET_RESERVE, reserve), SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(set_opt(PACKET_RX_RING, bad_zero_req),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(set_opt(PACKET_VERSION, version), SyscallFailsWithErrno(EBUSY));
+}
+
+TEST(PacketMmapTest, SetRingTwiceAndResetBeforeMmap) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_DGRAM, ETH_P_IP)));
+  FileDescriptor mmap_sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_DGRAM, 0));
+  auto set_opt = [&](int opt, const auto& val) {
+    return setsockopt(mmap_sock.get(), SOL_PACKET, opt, &val, sizeof(val));
+  };
+
+  tpacket_req req = MakeRingReq(1 /* blocks */);
+  tpacket_req zero_req = {};
+  int version = TPACKET_V2;
+
+  ASSERT_THAT(set_opt(PACKET_RX_RING, req), SyscallSucceeds());
+  ExpectUnmappedRingAttached(mmap_sock.get(), req);
+
+  // A zeroed request tears down the unmapped ring so it can be reconfigured.
+  ASSERT_THAT(set_opt(PACKET_RX_RING, zero_req), SyscallSucceeds());
+  ASSERT_THAT(set_opt(PACKET_VERSION, version), SyscallSucceeds());
+  ASSERT_THAT(set_opt(PACKET_RX_RING, req), SyscallSucceeds());
+}
+
 TEST(PacketMmapTest, SetRingAfterMapAndUnmap) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
       HavePacketSocketCapability(SOCK_DGRAM, ETH_P_IP)));
@@ -757,6 +821,14 @@ TEST(PacketMmapTest, SetRingAfterMapAndUnmap) {
   tpacket_req req = MakeRingReq(2 /* blocks */);
   tpacket_req zero_req = {};
   tpacket_req bad_zero_req = {.tp_frame_nr = 1};
+  size_t ring_size = static_cast<size_t>(req.tp_block_size) * req.tp_block_nr;
+
+  // Mapping a packet socket without a configured ring fails with EINVAL.
+  EXPECT_EQ(mmap(nullptr, ring_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                 mmap_sock.get(), 0 /* offset */),
+            MAP_FAILED);
+  EXPECT_EQ(errno, EINVAL);
+
   ASSERT_THAT(set_opt(PACKET_RX_RING, req), SyscallSucceeds());
   ASSERT_THAT(bind(mmap_sock.get(), reinterpret_cast<sockaddr*>(&bind_addr),
                    sizeof(bind_addr)),
@@ -766,7 +838,6 @@ TEST(PacketMmapTest, SetRingAfterMapAndUnmap) {
   send_and_wait();
 
   // Setup ring.
-  size_t ring_size = static_cast<size_t>(req.tp_block_size) * req.tp_block_nr;
   void* ring = mmap(nullptr, ring_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                     mmap_sock.get(), 0 /* offset */);
   ASSERT_NE(ring, MAP_FAILED) << "errno=" << errno;
@@ -801,9 +872,116 @@ TEST(PacketMmapTest, SetRingAfterMapAndUnmap) {
   ASSERT_THAT(munmap(mapped_start, mapped_len), SyscallSucceeds());
   mapped_len = 0;
   send_and_wait();
-  EXPECT_THAT(set_opt(PACKET_RX_RING, bad_zero_req),
-              SyscallFailsWithErrno(EINVAL));
+  ExpectUnmappedRingAttached(mmap_sock.get(), req);
+
+  // Teardown now succeeds and allows reconfiguring and remapping the ring.
+  int version = TPACKET_V2;
+  int reserve = 4;
   ASSERT_THAT(set_opt(PACKET_RX_RING, zero_req), SyscallSucceeds());
+  ASSERT_THAT(set_opt(PACKET_VERSION, version), SyscallSucceeds());
+  ASSERT_THAT(set_opt(PACKET_RESERVE, reserve), SyscallSucceeds());
+
+  tpacket_req new_req = MakeRingReq(1 /* blocks */);
+  ASSERT_THAT(set_opt(PACKET_RX_RING, new_req), SyscallSucceeds());
+  size_t new_size =
+      static_cast<size_t>(new_req.tp_block_size) * new_req.tp_block_nr;
+  void* new_ring = mmap(nullptr, new_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                        mmap_sock.get(), 0 /* offset */);
+  ASSERT_NE(new_ring, MAP_FAILED) << "errno=" << errno;
+  ASSERT_THAT(munmap(new_ring, new_size), SyscallSucceeds());
+}
+
+TEST(PacketMmapTest, ConcurrentSetRing) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_DGRAM, ETH_P_IP)));
+
+  tpacket_req req = MakeRingReq(1 /* blocks */);
+  tpacket_req zero_req = {};
+  constexpr int kThreads = 4;
+  for (int iter = 0; iter < 20; ++iter) {
+    FileDescriptor mmap_sock =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_DGRAM, 0));
+    std::atomic<int> successes{0};
+    std::atomic<int> busy_errors{0};
+    auto set_ring = [&] {
+      if (setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_RX_RING, &req,
+                     sizeof(req)) == 0) {
+        successes.fetch_add(1);
+      } else if (errno == EBUSY) {
+        busy_errors.fetch_add(1);
+      }
+    };
+    RunWithBarrier(std::vector<std::function<void()>>(kThreads, set_ring));
+    EXPECT_EQ(successes.load(), 1);
+    EXPECT_EQ(busy_errors.load(), kThreads - 1);
+    ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_RX_RING,
+                           &zero_req, sizeof(zero_req)),
+                SyscallSucceeds());
+  }
+}
+
+TEST(PacketMmapTest, ConcurrentTeardownAndMmap) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_DGRAM, ETH_P_IP)));
+
+  tpacket_req req = MakeRingReq(1 /* blocks */);
+  tpacket_req zero_req = {};
+  size_t ring_size = static_cast<size_t>(req.tp_block_size) * req.tp_block_nr;
+
+  for (int iter = 0; iter < 20; ++iter) {
+    FileDescriptor mmap_sock =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_DGRAM, 0));
+    ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_RX_RING, &req,
+                           sizeof(req)),
+                SyscallSucceeds());
+    bool mapped = false;
+    bool torndown = false;
+    RunWithBarrier({
+        // Tear down the ring.
+        [&] {
+          if (setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_RX_RING, &zero_req,
+                         sizeof(zero_req)) == 0) {
+            torndown = true;
+          } else {
+            EXPECT_EQ(errno, EBUSY);
+          }
+        },
+        // Map and unmap the ring.
+        [&] {
+          void* addr = mmap(nullptr, ring_size, PROT_READ | PROT_WRITE,
+                            MAP_SHARED, mmap_sock.get(), 0 /* offset */);
+          if (addr != MAP_FAILED) {
+            mapped = true;
+            EXPECT_THAT(munmap(addr, ring_size), SyscallSucceeds());
+          } else {
+            EXPECT_EQ(errno, EINVAL);
+          }
+        },
+        // Read packet ring stats.
+        [&] {
+          tpacket_stats stats = {};
+          socklen_t len = sizeof(stats);
+          EXPECT_THAT(getsockopt(mmap_sock.get(), SOL_PACKET, PACKET_STATISTICS,
+                                 &stats, &len),
+                      SyscallSucceeds());
+        },
+    });
+    // At least one of teardown or mmap must succeed; both cannot fail.
+    EXPECT_TRUE(torndown || mapped);
+    // After all threads join, no mapping remains so teardown and option updates
+    // must succeed.
+    ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_RX_RING,
+                           &zero_req, sizeof(zero_req)),
+                SyscallSucceeds());
+    int version = TPACKET_V2;
+    int reserve = 4;
+    ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_VERSION,
+                           &version, sizeof(version)),
+                SyscallSucceeds());
+    ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_RESERVE,
+                           &reserve, sizeof(reserve)),
+                SyscallSucceeds());
+  }
 }
 
 }  // namespace
