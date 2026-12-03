@@ -12,3 +12,12 @@ updates:
     # Check the for updates once a week
     schedule:
       interval: "weekly"
+    # All github/codeql-action steps in a workflow must use the same version.
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
+      codeql-action-security:
+        applies-to: security-updates
+        patterns:
+          - "github/codeql-action*"
