@@ -22,6 +22,7 @@ import (
 	"sort"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/fd"
@@ -248,6 +249,8 @@ type Context interface {
 	//		concurrent call to Switch().
 	//
 	//	- ErrContextCPUPreempted: See the definition of that error for details.
+	//
+	// Preconditions: The caller must be running on the task goroutine.
 	Switch(ctx context.Context, mm MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, hostarch.AccessType, error)
 
 	// PullFullState() pulls a full state of the application thread.
