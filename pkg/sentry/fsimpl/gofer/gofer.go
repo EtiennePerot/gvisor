@@ -945,7 +945,8 @@ type inode struct {
 
 	// rdevMajor and rdevMinor are the device numbers reported by the
 	// filesystem for device special files. They are only used to dispatch
-	// opens of device special files to the sentry's device registry. Immutable.
+	// opens of device special files to the sentry's device registry, and to
+	// recognize whiteouts in Landlock checks. Immutable.
 	rdevMajor uint32
 	rdevMinor uint32
 
@@ -1480,6 +1481,12 @@ func (i *inode) updateMetadata(ctx context.Context) error {
 
 func (i *inode) fileType() uint32 {
 	return i.mode.Load() & linux.S_IFMT
+}
+
+// landlockFileType returns i's file type for Landlock checks; see
+// vfs.LandlockFileType.
+func (i *inode) landlockFileType() linux.FileMode {
+	return vfs.LandlockFileType(linux.FileMode(i.mode.Load()), i.rdevMajor, i.rdevMinor)
 }
 
 func (d *dentry) statTo(stat *linux.Statx) {

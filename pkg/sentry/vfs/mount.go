@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
@@ -502,15 +503,32 @@ func (vfs *VirtualFilesystem) ConnectMountAt(ctx context.Context, creds *auth.Cr
 // MoveMountAt connects source's mount at the path represented by target, possibly first disconnecting source's mnt.
 // The target's mountpoint may or may not be connected.
 // The path lookups for source and target checks traversal permissions against creds.
+// MoveMountAt looks up target before source, as Linux does, so that an error
+// from target's lookup comes first. If creds has a Landlock domain,
+// MoveMountAt returns EPERM once both paths resolve.
 //
 // Roughly analogous to Linux fs/namespace.c:do_move_mount().
 func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Credentials, taskMountNs *MountNamespace, source *PathOperation, target *PathOperation) error {
+	// Lookup the target path
+	targetVd, err := vfs.GetDentryAt(ctx, creds, target, &GetDentryOptions{})
+	if err != nil {
+		return err
+	}
+	targetCleanup := cleanup.Make(func() {
+		targetVd.DecRef(ctx)
+	})
+	defer targetCleanup.Clean()
+
 	// Lookup the source path
 	sourceVd, err := vfs.GetDentryAt(ctx, creds, source, &GetDentryOptions{})
 	if err != nil {
 		return err
 	}
 	defer sourceVd.DecRef(ctx)
+
+	if err := LandlockDomainOf(creds).CheckMountChange(); err != nil {
+		return err
+	}
 
 	// The source path must be the root of its mount.
 	sourceMnt := sourceVd.mount
@@ -528,16 +546,6 @@ func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Crede
 	if err != nil {
 		return err
 	}
-
-	// Lookup the target path
-	targetVd, err := vfs.GetDentryAt(ctx, creds, target, &GetDentryOptions{})
-	if err != nil {
-		return err
-	}
-	targetCleanup := cleanup.Make(func() {
-		targetVd.DecRef(ctx)
-	})
-	defer targetCleanup.Clean()
 
 	// Fetch target stat info
 	targetStat, err := vfs.StatAt(ctx, creds, &PathOperation{
@@ -1028,7 +1036,9 @@ func (vfs *VirtualFilesystem) mountHidesContent(mnt *Mount) bool {
 	return false
 }
 
-// UmountAt removes the Mount at the given path.
+// UmountAt removes the Mount at the given path. If creds has a Landlock
+// domain, UmountAt returns EPERM once the path resolves to an unlocked mount
+// point in the caller's mount namespace.
 func (vfs *VirtualFilesystem) UmountAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *UmountOptions) error {
 	if opts.Flags&^(linux.MNT_FORCE|linux.MNT_DETACH) != 0 {
 		return linuxerr.EINVAL
@@ -1054,6 +1064,9 @@ func (vfs *VirtualFilesystem) UmountAt(ctx context.Context, creds *auth.Credenti
 	}
 	if !vfs.validInMountNS(ctx, vd.mount) {
 		return linuxerr.EINVAL
+	}
+	if err := LandlockDomainOf(creds).CheckMountChange(); err != nil {
+		return err
 	}
 	if vd.mount == vd.mount.ns.root {
 		return linuxerr.EINVAL
@@ -1494,6 +1507,80 @@ func (vfs *VirtualFilesystem) getMountpoint(ctx context.Context, creds *auth.Cre
 	return vd, nil
 }
 
+// FollowUp returns the mount point of mnt: the dentry that mnt is mounted on,
+// reached through the parent mount. It takes references on the returned
+// VirtualDentry. If mnt has no parent, FollowUp returns (VirtualDentry{},
+// false).
+//
+// FollowUp is analogous to Linux's fs/namei.c:follow_up().
+//
+// Preconditions: The caller holds a reference on mnt.
+func (vfs *VirtualFilesystem) FollowUp(ctx context.Context, mnt *Mount) (VirtualDentry, bool) {
+retry:
+	epoch := vfs.mounts.seq.BeginRead()
+	parent, point := mnt.parent(), mnt.point()
+	if !vfs.mounts.seq.ReadOk(epoch) {
+		goto retry
+	}
+	if parent == nil {
+		return VirtualDentry{}, false
+	}
+	if !parent.tryIncMountedRef() {
+		// Raced with umount.
+		goto retry
+	}
+	if !point.TryIncRef() {
+		// Since Mount holds a reference on Mount.key.point, this can only
+		// happen due to a racing change to Mount.key.
+		parent.DecRef(ctx)
+		goto retry
+	}
+	if !vfs.mounts.seq.ReadOk(epoch) {
+		point.DecRef(ctx)
+		parent.DecRef(ctx)
+		goto retry
+	}
+	return VirtualDentry{mount: parent, dentry: point}, true
+}
+
+// PathPts returns the file named "pts" in the directory that contains the
+// file at vd, reached through vd.Mount(), after following any mounts stacked
+// on it. It takes references on the returned VirtualDentry. It does not follow
+// a symbolic link at "pts". If vd is the root of its mount, PathPts returns
+// ENOENT.
+//
+// PathPts is analogous to Linux's fs/namei.c:path_pts().
+//
+// Preconditions: The caller holds references on vd.
+func (vfs *VirtualFilesystem) PathPts(ctx context.Context, creds *auth.Credentials, vd VirtualDentry) (VirtualDentry, error) {
+	if vd.dentry == vd.mount.root {
+		return VirtualDentry{}, linuxerr.ENOENT
+	}
+	var parent *Dentry
+	first := true
+	vd.mount.fs.impl.WalkAncestors(vd.dentry, func(d *Dentry) bool {
+		if first {
+			first = false
+			return true
+		}
+		if d.TryIncRef() {
+			parent = d
+		}
+		return false
+	})
+	if parent == nil {
+		return VirtualDentry{}, linuxerr.ENOENT
+	}
+	vd.mount.IncRef()
+	dir := VirtualDentry{mount: vd.mount, dentry: parent}
+	defer dir.DecRef(ctx)
+	return vfs.GetDentryAt(ctx, creds, &PathOperation{
+		Root:  dir,
+		Start: dir,
+		Path:  fspath.Parse("pts"),
+	}, &GetDentryOptions{})
+}
+
 // getMountpointAt returns the mount point for the stack of Mounts including
 // mnt. It takes a reference on the returned VirtualDentry. If no such mount
 // point exists (i.e. mnt is a root mount), getMountpointAt returns (nil, nil).
@@ -1575,8 +1662,20 @@ retryFirst:
 // PivotRoot makes location pointed to by newRootPop the root of the current
 // namespace, and moves the current root to the location pointed to by
 // putOldPop. If the operation is successful, it returns virtual dentries for
-// the new root and the old root with an extra reference taken.
+// the new root and the old root with an extra reference taken. If creds has a
+// Landlock domain, PivotRoot returns EPERM once both paths resolve to
+// directories.
 func (vfs *VirtualFilesystem) PivotRoot(ctx context.Context, creds *auth.Credentials, newRootPop *PathOperation, putOldPop *PathOperation) (newRoot, oldRoot VirtualDentry, err error) {
+	if LandlockDomainOf(creds) != nil {
+		// Resolve both paths as directories, as Linux does with
+		// LOOKUP_DIRECTORY. Unlike the lookups below, this does not check
+		// search permission on the directories themselves.
+		newRootDir, putOldDir := *newRootPop, *putOldPop
+		newRootDir.Path.Dir = true
+		putOldDir.Path.Dir = true
+		err = vfs.CheckLandlockMountChangeAt(ctx, creds, &newRootDir, &putOldDir)
+		return
+	}
 	newRoot, err = vfs.GetDentryAt(ctx, creds, newRootPop, &GetDentryOptions{CheckSearchable: true})
 	if err != nil {
 		return
@@ -1696,6 +1795,18 @@ func (mnt *Mount) CheckBeginWrite() error {
 // call to CheckBeginWrite has finished.
 func (mnt *Mount) EndWrite() {
 	mnt.writers.Add(-1)
+}
+
+// checkWritable returns EROFS if mnt is read-only, and nil otherwise. Unlike
+// CheckBeginWrite, it does not keep mnt writable after it returns. A
+// concurrent change of mnt to read-only fails with EBUSY if it observes the
+// check, as it does for any writer.
+func (mnt *Mount) checkWritable() error {
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	mnt.EndWrite()
+	return nil
 }
 
 // Preconditions: VirtualFilesystem.mountMu must be locked.

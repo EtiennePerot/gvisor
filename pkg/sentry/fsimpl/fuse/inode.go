@@ -119,6 +119,12 @@ type inode struct {
 
 	// +checklocks:attrMu
 	blockSize atomicbitops.Uint32 // 0 if unknown.
+
+	// rdev is the device number of a device file, as encoded by
+	// linux.MakeDeviceID.
+	//
+	// +checklocks:attrMu
+	rdev atomicbitops.Uint32
 }
 
 func (i *inode) Mode() linux.FileMode {
@@ -142,6 +148,16 @@ func (i *inode) GID() auth.KGID {
 // +checklocks:i.attrMu
 func (i *inode) filemode() linux.FileMode {
 	return linux.FileMode(i.mode.Load())
+}
+
+var _ kernfs.InodeLandlockFileTyper = (*inode)(nil)
+
+// LandlockFileType implements kernfs.InodeLandlockFileTyper.LandlockFileType.
+func (i *inode) LandlockFileType() linux.FileMode {
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	major, minor := linux.DecodeDeviceID(i.rdev.Load())
+	return vfs.LandlockFileType(i.filemode(), uint32(major), minor)
 }
 
 // touchCMTime updates the ctime and mtime attributes to be the current time.
@@ -308,6 +324,7 @@ func (i *inode) getFUSEAttr() linux.FUSEAttr {
 		MtimeNsec: uint32(i.mtime.Load() % ns),
 		CtimeNsec: uint32(i.ctime.Load() % ns),
 		Nlink:     i.nlink.Load(),
+		Rdev:      i.rdev.Load(),
 	}
 }
 
@@ -482,6 +499,7 @@ func (i *inode) updateAttrs(attr linux.FUSEAttr, validSec, validNSec int64) {
 	i.size.Store(attr.Size)
 	i.blocks.Store(attr.Blocks)
 	i.nlink.Store(attr.Nlink)
+	i.rdev.Store(attr.Rdev)
 
 	if !i.fs.opts.defaultPermissions {
 		i.mode.Store(i.mode.Load() & ^uint32(linux.S_ISVTX))
