@@ -788,8 +788,9 @@ TEST(PacketMmapTest, SetRingAfterMapAndUnmap) {
   EXPECT_THAT(set_opt(PACKET_RX_RING, bad_zero_req),
               SyscallFailsWithErrno(EBUSY));
   EXPECT_THAT(set_opt(PACKET_RX_RING, zero_req), SyscallFailsWithErrno(EBUSY));
+  char* next_start = mapped_start + req.tp_block_size;
   ASSERT_THAT(munmap(mapped_start, req.tp_block_size), SyscallSucceeds());
-  mapped_start += req.tp_block_size;
+  mapped_start = next_start;
   mapped_len -= req.tp_block_size;
   EXPECT_THAT(set_opt(PACKET_RX_RING, bad_zero_req),
               SyscallFailsWithErrno(EBUSY));
