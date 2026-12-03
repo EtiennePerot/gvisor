@@ -512,12 +512,10 @@ func TestRunPasstModeBadFrameLength(t *testing.T) {
 	}
 }
 
-// waitForStartupGoroutines waits until goroutines that some test binaries
-// start at process startup have finished. For example, google3 test binaries
-// run toollog.SyslogOnStart, which calls getuid(2). The netgofer seccomp
-// filter does not allow getuid, so the child would be killed if that goroutine
-// ran after the filter is installed. A goroutine that has not run yet shows
-// only its wrapper (toollog.Init.gowrap1), so match on the package name.
+// waitForStartupGoroutines waits until certain Google-internal test setup goroutines
+// have finished, since their syscalls can conflict with netgofer's seccomp filters.
+//
+// TODO(gvisor.dev/issue/18157): clean this up
 func waitForStartupGoroutines() {
 	buf := make([]byte, 1<<20)
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
