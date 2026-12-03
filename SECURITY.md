@@ -22,8 +22,7 @@ Since gVisor is a container security platform, its main security focus is on
 preventing a user workload from "getting out of the box", relative to issues
 that remain within the proverbial box. Therefore, security issues that remain
 contained to a single sandbox are generally not considered critical and are not
-given CVE numbers by default. If you would still like to get a CVE number
-issued, you may report it to [BugHunter](https://g.co/vulnz).
+given CVE numbers by default.
 
 ### Security issues in gVisor-the-project vs issues in production deployments using gVisor
 
