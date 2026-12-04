@@ -212,8 +212,7 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 		// No job currently available for this agent.
 
 		// Set an idle timeout so it doesn't sit there doing nothing when the build finishes.
-		_, err = s.tc.RegisterTimeout(r.Context(), id, idleTimeout, ShortenTimeout)
-		if err != nil {
+		if _, err := s.tc.RegisterTimeout(r.Context(), id, idleTimeout, ShortenTimeout, nil); err != nil {
 			log.Printf("Failed to register idle timeout for %v: %v", id, err)
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
@@ -260,6 +259,7 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 	timeout = min(timeout, jobTimeout)
 
 	var unaccountCleanup *cleanup.Cleanup
+	var onEnd func(context.Context)
 	if !s.pool.trusted(jobAssignment.metadata) {
 		// Account for the job for this author.
 		author := jobAssignment.metadata.author
@@ -297,6 +297,14 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 		})
 		defer c.Clean()
 		unaccountCleanup = &c
+		onEnd = func(ctx context.Context) {
+			unused := toMinutes(timeout) - toMinutes(time.Since(now))
+			if unused > 0 {
+				if err := s.rc.UnaccountForTime(ctx, author, now, time.Duration(unused)*time.Minute); err != nil {
+					log.Printf("Warning: failed to refund %d unused compute-minutes for author %v: %v", unused, author, err)
+				}
+			}
+		}
 	}
 
 	// Get a token for the agent to upload artifacts with.
@@ -318,22 +326,17 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Before assigning the job: register a job timeout to kill the agent if it's
-	// not done.
-	_, err = s.tc.RegisterTimeout(r.Context(), id, timeout, ReplaceTimeout)
-	if err != nil {
+	// Register the timeout before handing out the job.
+	if _, err := s.tc.RegisterTimeout(r.Context(), id, timeout, ReplaceTimeout, onEnd); err != nil {
+		// Recording the expiry may have succeeded despite the error.
+		if _, ok := errors.AsType[*timeoutUpdateError](err); ok && unaccountCleanup != nil {
+			unaccountCleanup.Release()
+		}
 		log.Printf("Failed to register timeout for %v: %v", id, err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-
-	// Ideally, if any of the below steps fail, we would undo the per-author job
-	// accounting we did since the job didn't run successfully.
-	//
-	// Unfortunately, we can't because once the timeout is reset, the author gets
-	// access to another timeout worth of compute time regardless of the failure.
-	//
-	// So we account for a job even when the below steps fail. Oh well.
+	// The instance can now run for the accounted time even if the response fails.
 	if unaccountCleanup != nil {
 		unaccountCleanup.Release()
 	}

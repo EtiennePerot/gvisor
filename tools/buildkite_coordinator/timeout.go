@@ -77,11 +77,18 @@ type pendingTimer struct {
 	// refs is the number of currently running operations on this timer slot.
 	// refs is protected by TimeoutController.mu.
 	refs uint64
+
+	// onEnd is called once when the timeout is replaced or deletion is confirmed.
+	// It is not restored after a restart.
+	// +checklocks:mu
+	onEnd func(context.Context)
 }
 
 // TimeoutController deletes instances whose jobs exceed the specified timeout.
 // Each instance's expiry is recorded in its metadata, so timers survive a
 // coordinator restart.
+//
+// Callbacks are not restored after a coordinator restart.
 //
 // Safe for concurrent use.
 type TimeoutController struct {
@@ -138,14 +145,22 @@ const (
 	IfNoTimeout
 )
 
+// timeoutUpdateError indicates that recording the expiry failed. The metadata
+// update may have taken effect despite the error.
+type timeoutUpdateError struct{ error }
+
+func (e *timeoutUpdateError) Unwrap() error { return e.error }
+
 // RegisterTimeout schedules the instance to be deleted after the specified
 // job timeout. If the instance already has a timeout, policy determines whether
 // RegisterTimeout replaces it. RegisterTimeout returns whether it applied the
-// new timeout.
+// new timeout. onEnd is called at most once when ReplaceTimeout replaces this
+// timeout or when instance deletion is confirmed. ShortenTimeout retains the
+// existing callback until deletion is confirmed.
 //
-// If RegisterTimeout returns an error, it is guaranteed that the previous timeout
-// was NOT cleared.
-func (tc *TimeoutController) RegisterTimeout(ctx context.Context, id instanceIdentity, timeout time.Duration, policy TimeoutPolicy) (bool, error) {
+// If RegisterTimeout returns an error, the previous local timeout is not cleared.
+// A timeoutUpdateError means the expiry metadata may nevertheless have changed.
+func (tc *TimeoutController) RegisterTimeout(ctx context.Context, id instanceIdentity, timeout time.Duration, policy TimeoutPolicy, onEnd func(context.Context)) (bool, error) {
 	tc.mu.Lock()
 	pt := tc.pendingTimers[id]
 	if pt == nil {
@@ -179,7 +194,8 @@ func (tc *TimeoutController) RegisterTimeout(ctx context.Context, id instanceIde
 		return false, fmt.Errorf("%v was deleted by timeout expiry", id)
 	}
 
-	expiry := time.Now().Add(timeout)
+	now := time.Now()
+	expiry := now.Add(timeout)
 
 	if pt.timer != nil {
 		switch policy {
@@ -196,8 +212,13 @@ func (tc *TimeoutController) RegisterTimeout(ctx context.Context, id instanceIde
 	// Record the timeout in the instance metadata so we can restore it
 	// upon coordinator restart
 	if err := id.setExpiryTime(ctx, tc.svc, expiry); err != nil {
-		return false, fmt.Errorf("failed to record expiry for %v: %w", id, err)
+		return false, &timeoutUpdateError{fmt.Errorf("failed to record expiry for %v: %w", id, err)}
 	}
+	if policy == ReplaceTimeout {
+		pt.endTimeout(context.WithoutCancel(ctx))
+		pt.onEnd = onEnd
+	}
+
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	if pt.timer != nil {
@@ -233,7 +254,7 @@ func (tc *TimeoutController) DeleteUntimedInstances(ctx context.Context, project
 			continue
 		}
 		// Delete the instance right away (unless it got a timeout since we last looked).
-		scheduled, err := tc.RegisterTimeout(ctx, id, 0, IfNoTimeout)
+		scheduled, err := tc.RegisterTimeout(ctx, id, 0, IfNoTimeout, nil)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -271,6 +292,11 @@ func (tc *TimeoutController) registerTimeoutLocked(id instanceIdentity, expiry t
 		defer cancel()
 		err := id.forceDelete(ctx, tc.svc)
 
+		if err == nil {
+			// forceDelete waits for the exact instance to disappear, not merely
+			// for the managed group's deletion request to be accepted.
+			pt.endTimeout(ctx)
+		}
 		tc.mu.Lock()
 		defer tc.mu.Unlock()
 		if err != nil {
@@ -283,4 +309,14 @@ func (tc *TimeoutController) registerTimeoutLocked(id instanceIdentity, expiry t
 	})
 	tc.pendingTimers[id].timer = timer
 	tc.pendingTimers[id].expiry = expiry
+}
+
+// endTimeout calls and clears the callback for the current timeout.
+// Clear it first because a failed callback may already have taken effect.
+// +checklocks:pt.mu
+func (pt *pendingTimer) endTimeout(ctx context.Context) {
+	if onEnd := pt.onEnd; onEnd != nil {
+		pt.onEnd = nil
+		onEnd(ctx)
+	}
 }

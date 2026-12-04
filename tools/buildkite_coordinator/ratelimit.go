@@ -170,11 +170,12 @@ func (r *RateLimitController) AccountForTime(ctx context.Context, author authorI
 	return allowed, exceededDays, exceededQuota, nil
 }
 
-// UnaccountForTime reverses an accounting of the given duration for the
-// given author.
+// UnaccountForTime reverses all or part of a successful AccountForTime call.
+// The author and now must match that call. The total rounded minutes reversed
+// must not exceed the rounded duration originally accounted for.
 //
-// UnaccountForTime may only be called after AccountForTime was called
-// with the same parameters and returned true.
+// An error may follow a committed update. Callers must not retry an ambiguous
+// result.
 func (r *RateLimitController) UnaccountForTime(ctx context.Context, author authorID, now time.Time, duration time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, firestoreTimeout)
 	defer cancel()
