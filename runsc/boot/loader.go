@@ -229,8 +229,7 @@ type Loader struct {
 	startupTimer *timing.Timer
 
 	// PreSeccompCallback is called right before installing seccomp filters.
-	// procSelfFD is the open /proc/self/fd descriptor, or -1 if none is open.
-	PreSeccompCallback func(procSelfFD int)
+	PreSeccompCallback func()
 
 	// PostStartCallback, if set, is called once Run has successfully started
 	// the sandbox, right before the result is reported to the controller (and
@@ -1462,74 +1461,28 @@ func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []s
 	if len(mountConfs) == 0 {
 		return filter.HostFSNone, fmt.Errorf("missing root gofer mount config")
 	}
+	if err := checkRootfsConf(mountConfs[0]); err != nil {
+		return filter.HostFSNone, err
+	}
 	if hasDevGofer {
 		return filter.HostFSReadWrite, nil
 	}
-	need := filter.HostFSNone
-	if mountConfs[0].ShouldUseLisafs() {
-		var suppressDirectFS bool
-		if spec != nil {
-			rootfsHint, err := sentryapi.NewRootfsHint(spec)
-			if err != nil {
-				return filter.HostFSNone, fmt.Errorf("parsing rootfs hint: %w", err)
-			}
-			suppressDirectFS = rootfsHint != nil && rootfsHint.SuppressDirectFS
-		}
-		if !suppressDirectFS {
-			if mountConfs[0].ShouldUseOverlayfs() {
-				need = max(need, filter.HostFSReadOnly)
-			} else {
-				return filter.HostFSReadWrite, nil
-			}
-		}
+	rootfsHint, err := sentryapi.NewRootfsHint(spec)
+	if err != nil {
+		return filter.HostFSNone, fmt.Errorf("parsing rootfs hint: %w", err)
 	}
-	mountIdx := 1 // First mount config is the root.
-	if spec != nil {
-		for _, m := range spec.Mounts {
-			isErofs := specutils.IsErofsMount(m)
-			if !isErofs {
-				specutils.MaybeConvertToBindMount(&m)
-			}
-			if !specutils.HasMountConfig(m) {
-				continue
-			}
-			if mountIdx >= len(mountConfs) {
-				return filter.HostFSNone, fmt.Errorf("missing gofer mount config for mount %q (dest: %q)", m.Source, m.Destination)
-			}
-			mc := mountConfs[mountIdx]
-			mountIdx++
-			if !mc.ShouldUseTmpfs() && mc.ShouldUseErofs() != isErofs {
-				return filter.HostFSNone, fmt.Errorf("mount %q (dest: %q, type: %q) does not match gofer mount config %v", m.Source, m.Destination, m.Type, mc)
-			}
-			if !mc.ShouldUseLisafs() {
-				continue
-			}
-			var hint *sentryapi.MountHint
-			if mountHints != nil {
-				hint = mountHints.FindMount(m.Source)
-			}
-			if hint != nil && hint.SuppressDirectFS {
-				continue
-			}
-			if mc.ShouldUseOverlayfs() && (hint == nil || !hint.ShouldShareMount()) {
-				need = max(need, filter.HostFSReadOnly)
-			} else if mc.NonDir {
-				need = max(need, filter.HostFSReadWriteExistingFiles)
-			} else {
-				return filter.HostFSReadWrite, nil
-			}
-		}
+	need := hostFSAccess(conf, mountConfs[0], rootfsHint != nil && rootfsHint.SuppressDirectFS, mountConfs[0].ShouldUseOverlayfs())
+	if need == filter.HostFSReadWrite {
+		return need, nil
 	}
-	for ; mountIdx < len(mountConfs); mountIdx++ {
-		if mountConfs[mountIdx].ShouldUseLisafs() {
-			if mountConfs[mountIdx].ShouldUseOverlayfs() {
-				need = max(need, filter.HostFSReadOnly)
-			} else if mountConfs[mountIdx].NonDir {
-				need = max(need, filter.HostFSReadWriteExistingFiles)
-			} else {
-				return filter.HostFSReadWrite, nil
-			}
-		}
+	mounts, err := mountInfos(compileMounts(spec, conf), mountConfs, mountHints)
+	if err != nil {
+		return filter.HostFSNone, err
+	}
+	for i := range mounts {
+		m := &mounts[i]
+		// Shared master mounts have no overlay.
+		need = max(need, m.hostFSAccess(conf, m.goferMountConf.ShouldUseOverlayfs() && !m.shared()))
 	}
 	return need, nil
 }
@@ -1562,22 +1515,19 @@ func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
 	if l.procSelfFD == 0 {
 		return fmt.Errorf("invalid procSelfFD: 0")
 	}
-	if !l.root.conf.DisableSeccomp {
-		if hostFS == filter.HostFSNone {
-			if l.procSelfFD > 0 {
-				gofer.SetProcSelfFD(-1)
-				if err := unix.Close(l.procSelfFD); err != nil {
-					return fmt.Errorf("closing procSelfFD: %w", err)
-				}
-				l.procSelfFD = -1
-			}
-		} else if l.procSelfFD < 0 {
-			return fmt.Errorf("host filesystem access level %v requires procSelfFD", hostFS)
-		}
+	if !l.root.conf.DisableSeccomp && hostFS != filter.HostFSNone && l.procSelfFD < 0 {
+		return fmt.Errorf("host filesystem access level %v requires procSelfFD", hostFS)
 	}
 	if l.PreSeccompCallback != nil {
-		l.PreSeccompCallback(l.procSelfFD)
+		l.PreSeccompCallback()
 		l.startupTimer.Reached("pre-seccomp callback done")
+	}
+	if !l.root.conf.DisableSeccomp && hostFS == filter.HostFSNone && l.procSelfFD > 0 {
+		gofer.SetProcSelfFD(-1)
+		if err := unix.Close(l.procSelfFD); err != nil {
+			return fmt.Errorf("closing procSelfFD: %w", err)
+		}
+		l.procSelfFD = -1
 	}
 	return nil
 }
