@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	ktime "gvisor.dev/gvisor/pkg/sentry/time"
 )
@@ -408,15 +409,32 @@ func (c *vCPU) getOneRegister(reg *kvmOneReg) unix.Errno {
 		uintptr(unsafe.Pointer(reg)))
 }
 
-// SwitchToUser unpacks architectural-details.
-func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
-	// Check for canonical addresses.
-	if regs := switchOpts.Registers; !ring0.IsCanonical(regs.Pc) {
-		return nonCanonical(regs.Pc, int32(unix.SIGSEGV), info)
-	} else if !ring0.IsCanonical(regs.Sp) {
-		return nonCanonical(regs.Sp, int32(unix.SIGSEGV), info)
+// checkUserRegs reports whether user control registers are canonical, filling
+// info for the first one that is not.
+//
+// +checkescape:hard
+func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
+	switch {
+	case !ring0.IsCanonical(regs.Pc):
+		nonCanonical(regs.Pc, int32(unix.SIGSEGV), info)
+	case !ring0.IsCanonical(regs.Sp):
+		nonCanonical(regs.Sp, int32(unix.SIGSEGV), info)
+	default:
+		return true
 	}
+	return false
+}
 
+// SwitchToUser checks user registers, then switches to user mode.
+func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+	if !checkUserRegs(switchOpts.Registers, info) {
+		return hostarch.NoAccess, platform.ErrContextSignal
+	}
+	return c.switchToUser(switchOpts, info)
+}
+
+// switchToUser switches to user mode. User registers must pass checkUserRegs.
+func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?

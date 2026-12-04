@@ -487,3 +487,35 @@ func TestApplicationSigbus(t *testing.T) {
 		return false
 	})
 }
+
+type testMemoryManager struct {
+	platform.MemoryManager
+	as platform.AddressSpace
+}
+
+func (m *testMemoryManager) AddressSpace() platform.AddressSpace {
+	return m.as
+}
+
+func TestNonCanonicalSwitchPreservesTLBFlush(t *testing.T) {
+	kvmTest(t, func(k *KVM) {
+		rawAS, err := k.NewAddressSpace(platform.AddressSpaceOptions{})
+		if err != nil {
+			t.Fatalf("NewAddressSpace failed: %v", err)
+		}
+		defer rawAS.Release()
+		// A new address space has a pending flush on every vCPU.
+		as := rawAS.(*addressSpace)
+
+		ac := arch.New(arch.AMD64)
+		ac.StateData().Regs.Rip = 0xcccc000000000000
+		if _, _, err := k.NewContext(nil).Switch(nil, &testMemoryManager{as: as}, ac, -1); err != platform.ErrContextSignal {
+			t.Fatalf("Switch got %v, want %v", err, platform.ErrContextSignal)
+		}
+		for _, c := range k.machine.vCPUsByID {
+			if c != nil && !as.Touch(c) {
+				t.Errorf("vCPU %d: pending TLB flush consumed by rejected Switch", c.id)
+			}
+		}
+	}, func(*vCPU) bool { return false })
+}

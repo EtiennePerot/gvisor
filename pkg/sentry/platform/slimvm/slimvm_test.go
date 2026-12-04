@@ -18,6 +18,7 @@ import (
 	"math/rand"
 	"os"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -528,6 +529,49 @@ func BenchmarkWorldSwitchToUserRoundtrip(b *testing.B) {
 	if a != 0 {
 		b.Logf("ErrContextInterrupt occurred %d times (in %d iterations).", a, a+i)
 	}
+}
+
+type testMemoryManager struct {
+	platform.MemoryManager
+	as platform.AddressSpace
+}
+
+func (m *testMemoryManager) AddressSpace() platform.AddressSpace {
+	return m.as
+}
+
+// TestNonCanonicalSwitchPreservesState checks that Switch rejects non-canonical
+// registers before consuming a pending TLB flush or cpu.FullRestore.
+func TestNonCanonicalSwitchPreservesState(t *testing.T) {
+	slimvmTest(t, func(k *SlimVM) {
+		// Keep Switch on the vCPU checked below.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		rawAS, err := k.NewAddressSpace(platform.AddressSpaceOptions{})
+		if err != nil {
+			t.Fatalf("NewAddressSpace failed: %v", err)
+		}
+		defer rawAS.Release()
+		// A new address space has a pending flush on every vCPU.
+		as := rawAS.(*addressSpace)
+
+		c := k.machine.Get()
+		c.FullRestore = true
+		k.machine.Put(c)
+
+		ac := arch.New(arch.AMD64)
+		ac.StateData().Regs.Rip = 0xcccc000000000000
+		if _, _, err := k.NewContext(nil).Switch(nil, &testMemoryManager{as: as}, ac, -1); err != platform.ErrContextSignal {
+			t.Fatalf("Switch got %v, want %v", err, platform.ErrContextSignal)
+		}
+		if !as.Touch(c) {
+			t.Errorf("pending TLB flush consumed by rejected Switch")
+		}
+		if !c.FullRestore {
+			t.Errorf("cpu.FullRestore cleared by rejected Switch")
+		}
+	}, func(*vCPU) bool { return false })
 }
 
 func TestMain(m *testing.M) {

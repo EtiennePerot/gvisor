@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	ktime "gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -297,16 +298,15 @@ func (c *vCPU) setSystemTime() error {
 	}
 }
 
-// nonCanonical generates a canonical address return.
+// nonCanonical fills info for a fault on non-canonical address addr.
 //
-//go:nosplit
-func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
+// +checkescape:hard
+func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) {
 	*info = linux.SignalInfo{
 		Signo: signal,
 		Code:  linux.SI_KERNEL,
 	}
-	info.SetAddr(addr) // Include address.
-	return hostarch.NoAccess, platform.ErrContextSignal
+	info.SetAddr(addr)
 }
 
 // fault generates an appropriate fault return.
@@ -369,19 +369,36 @@ func readAndResetDR6() uint64 {
 	return dr6
 }
 
-// SwitchToUser unpacks architectural-details.
-func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
-	// Check for canonical addresses.
-	if regs := switchOpts.Registers; !ring0.IsCanonical(regs.Rip) {
-		return nonCanonical(regs.Rip, int32(unix.SIGSEGV), info)
-	} else if !ring0.IsCanonical(regs.Rsp) {
-		return nonCanonical(regs.Rsp, int32(unix.SIGBUS), info)
-	} else if !ring0.IsCanonical(regs.Fs_base) {
-		return nonCanonical(regs.Fs_base, int32(unix.SIGBUS), info)
-	} else if !ring0.IsCanonical(regs.Gs_base) {
-		return nonCanonical(regs.Gs_base, int32(unix.SIGBUS), info)
+// checkUserRegs reports whether user control and segment-base registers are
+// canonical, filling info for the first one that is not.
+//
+// +checkescape:hard
+func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
+	switch {
+	case !ring0.IsCanonical(regs.Rip):
+		nonCanonical(regs.Rip, int32(unix.SIGSEGV), info)
+	case !ring0.IsCanonical(regs.Rsp):
+		nonCanonical(regs.Rsp, int32(unix.SIGBUS), info)
+	case !ring0.IsCanonical(regs.Fs_base):
+		nonCanonical(regs.Fs_base, int32(unix.SIGBUS), info)
+	case !ring0.IsCanonical(regs.Gs_base):
+		nonCanonical(regs.Gs_base, int32(unix.SIGBUS), info)
+	default:
+		return true
 	}
+	return false
+}
 
+// SwitchToUser checks user registers, then switches to user mode.
+func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+	if !checkUserRegs(switchOpts.Registers, info) {
+		return hostarch.NoAccess, platform.ErrContextSignal
+	}
+	return c.switchToUser(switchOpts, info)
+}
+
+// switchToUser switches to user mode. User registers must pass checkUserRegs.
+func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?
