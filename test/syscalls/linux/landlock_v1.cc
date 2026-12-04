@@ -45,12 +45,12 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/landlock_util.h"
-#include "test/util/capability_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
@@ -1664,8 +1664,7 @@ TEST(LandlockV1Test, FsconfigReconfigureDeniedWhenDomainActive) {
 
 bool InInitUserNamespace() {
   auto uid_map = GetContents("/proc/self/uid_map");
-  return uid_map.ok() &&
-         uid_map.ValueOrDie().find("4294967295") != std::string::npos;
+  return uid_map.ok() && absl::StrContains(uid_map.ValueOrDie(), "4294967295");
 }
 
 TEST(LandlockV1Test, FsconfigCreateDevtmpfsIgnoresDomain) {
