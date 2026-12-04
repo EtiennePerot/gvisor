@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -32,6 +33,7 @@ import (
 	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -147,6 +149,9 @@ func TestMultiContainerNoRootContainer(t *testing.T) {
 	}
 	if !sandboxRunning(t, sb) {
 		t.Fatalf("sandbox is not running after start")
+	}
+	if pids, err := sb.HostPIDs(); err != nil || !slices.Equal(pids, []int{sb.SandboxPid()}) {
+		t.Errorf("HostPIDs() of the sandbox: got %v, %v, want %v", pids, err, []int{sb.SandboxPid()})
 	}
 
 	// startSub adds a subcontainer running sleepCmd to the sandbox.
@@ -1219,6 +1224,29 @@ func TestMultiContainerSanity(t *testing.T) {
 			if err := waitForProcessList(containers[1], expectedPL); err != nil {
 				t.Errorf("failed to wait for sleep to start: %v", err)
 			}
+
+			for _, c := range containers {
+				pids, err := c.HostPIDs()
+				if err != nil {
+					t.Errorf("error getting host PIDs of container %q: %v", c.ID, err)
+				}
+				if want := []int{containers[0].SandboxPid()}; !slices.Equal(pids, want) {
+					t.Errorf("host PIDs of container %q: got %v, want %v", c.ID, pids, want)
+				}
+			}
+			// Another process may have the PID.
+			sb := containers[0].Sandbox
+			identity := sb.PidIdentity
+			sb.PidIdentity = math.MaxUint64
+			if pids, err := containers[0].HostPIDs(); err == nil {
+				t.Errorf("HostPIDs() with another process identity: got %v, want an error", pids)
+			}
+			// No identity: the answer of the Sentry is enough.
+			sb.PidIdentity = 0
+			if pids, err := containers[0].HostPIDs(); err != nil || !slices.Equal(pids, []int{sb.Getpid()}) {
+				t.Errorf("HostPIDs() with no process identity: got %v, %v, want %v", pids, err, []int{sb.Getpid()})
+			}
+			sb.PidIdentity = identity
 		})
 	}
 }
@@ -1645,6 +1673,14 @@ func TestMultiContainerWait(t *testing.T) {
 	}
 	defer cleanup()
 
+	stale, err := Load(rootDir, FullID{ContainerID: ids[1]}, LoadOpts{SkipCheck: true, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("error loading container: %v", err)
+	}
+	if stale.Status != Running {
+		t.Fatalf("loaded container status: got %v, want %v", stale.Status, Running)
+	}
+
 	// Check that we can wait for the sub-container.
 	c := containers[1]
 	if ws, err := c.Wait(); err != nil {
@@ -1654,6 +1690,13 @@ func TestMultiContainerWait(t *testing.T) {
 	}
 	if _, err := c.Wait(); err != nil {
 		t.Errorf("wait for stopped container %s shouldn't fail: %v", c.Spec.Process.Args, err)
+	}
+	// The sandbox still runs, but not this container.
+	if pids, err := stale.HostPIDs(); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("container %q is not running", ids[1])) {
+		t.Errorf("HostPIDs() of a stopped container: got %v, %v, want an error that it is not running", pids, err)
+	}
+	if pids, err := containers[0].HostPIDs(); err != nil || !slices.Equal(pids, []int{containers[0].SandboxPid()}) {
+		t.Errorf("HostPIDs() of the root container: got %v, %v, want %v", pids, err, []int{containers[0].SandboxPid()})
 	}
 
 	// After Wait returns, ensure that the root container is running and

@@ -263,13 +263,13 @@ func TestListUnresponsiveSandbox(t *testing.T) {
 	}
 }
 
-// startFakeSandbox writes the state of a created container with a sandbox
-// process that has no control socket.
+// startFakeSandbox writes the state of a container with the given status and
+// with a sandbox process that has no control socket.
 // It returns the container ID, and a channel closed when the sandbox process
 // exits.
 // `reusedPID` makes the state contain a different process identity under the
 // same PID.
-func startFakeSandbox(t *testing.T, rootDir string, reusedPID bool) (string, <-chan struct{}) {
+func startFakeSandbox(t *testing.T, rootDir string, status container.Status, reusedPID bool) (string, <-chan struct{}) {
 	t.Helper()
 	pid, exited := startSandboxProcess(t)
 	identity, err := specutils.ProcessIdentity(pid)
@@ -282,7 +282,7 @@ func startFakeSandbox(t *testing.T, rootDir string, reusedPID bool) (string, <-c
 	const id = "booting"
 	c := &container.Container{
 		ID:     id,
-		Status: container.Created,
+		Status: status,
 		Spec:   &specs.Spec{},
 		Saver: container.StateFile{
 			RootDir: rootDir,
@@ -311,7 +311,7 @@ func startFakeSandbox(t *testing.T, rootDir string, reusedPID bool) (string, <-c
 // cannot be destroyed.
 func TestReadOnlyContainerIsNotWritable(t *testing.T) {
 	rootDir := t.TempDir()
-	id, _ := startFakeSandbox(t, rootDir, false)
+	id, _ := startFakeSandbox(t, rootDir, container.Created, false)
 	c, err := container.Load(rootDir, container.FullID{ContainerID: id}, container.LoadOpts{SkipCheck: true, ReadOnly: true})
 	if err != nil {
 		t.Fatalf("error loading container: %v", err)
@@ -328,7 +328,7 @@ func TestReadOnlyContainerIsNotWritable(t *testing.T) {
 // that reused its sandbox's PID.
 func TestDeleteReusedPID(t *testing.T) {
 	rootDir := t.TempDir()
-	id, exited := startFakeSandbox(t, rootDir, true)
+	id, exited := startFakeSandbox(t, rootDir, container.Created, true)
 	f := flag.NewFlagSet("test", flag.ContinueOnError)
 	f.Parse([]string{id})
 	d := Delete{}

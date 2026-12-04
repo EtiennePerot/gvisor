@@ -103,7 +103,7 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 					func(ctx context.Context) error { return p.Delete(ctx) },
 					func(ctx context.Context) error { return c.Pause(ctx, &task.PauseRequest{ID: "test"}) },
 					func(ctx context.Context) error { return c.Resume(ctx, &task.ResumeRequest{ID: "test"}) },
-					func(ctx context.Context) error { _, err := s.getContainerPids(ctx, c); return err },
+					func(ctx context.Context) error { _, err := s.getSandboxPid(ctx, c); return err },
 					func(ctx context.Context) error { _, err := g.State(ctx, &pb.StateRequest{Id: "test"}); return err },
 				}
 				for i, call := range calls {
@@ -681,5 +681,57 @@ func TestCreateDoesNotBlockOtherContainers(t *testing.T) {
 
 	if _, err := s.getContainer("creating"); err != nil {
 		t.Errorf("getContainer(creating) after Create: %v", err)
+	}
+}
+
+// TestPids checks that Pids returns the sandbox PID that runsc gave at
+// creation and not the PIDs that `runsc ps` prints, and that it fails when
+// `runsc ps` fails or when there is no sandbox PID.
+func TestPids(t *testing.T) {
+	const sandboxPID = 4242
+	for _, tc := range []struct {
+		name string
+		// ps is what the fake runsc runs for the `ps` command.
+		ps      string
+		create  bool
+		wantErr bool
+	}{
+		{name: "PIDs from inside the sandbox", ps: "echo '[1,2,17]'", create: true},
+		{name: "ps fails", ps: "echo 'sandbox is not running' >&2; exit 1", create: true, wantErr: true},
+		{name: "no sandbox PID", ps: "echo '[1,2,17]'", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := t.TempDir()
+			command := filepath.Join(t.TempDir(), "fake-runsc")
+			script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = ps ]; then\n%s\nelse\nprintf '%d' >%q\nfi\n", tc.ps, sandboxPID, filepath.Join(bundle, "init.pid"))
+			if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+				t.Fatalf("WriteFile(fake-runsc): %v", err)
+			}
+			init := proc.New("container", &runsccmd.Runsc{Command: command}, stdio.Stdio{})
+			init.Bundle = bundle
+			if tc.create {
+				if err := init.Create(t.Context(), &proc.CreateConfig{ID: "container", Bundle: bundle}); err != nil {
+					t.Fatalf("Create failed: %v", err)
+				}
+			}
+			s := &runscService{
+				containers: map[string]*Container{
+					"container": {ID: "container", task: init},
+				},
+			}
+			resp, err := s.Pids(t.Context(), &task.PidsRequest{ID: "container"})
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("Pids returned %+v, want an error", resp.GetProcesses())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Pids failed: %v", err)
+			}
+			if len(resp.Processes) != 1 || resp.Processes[0].Pid != sandboxPID {
+				t.Errorf("Pids returned %+v, want only PID %d", resp.Processes, sandboxPID)
+			}
+		})
 	}
 }

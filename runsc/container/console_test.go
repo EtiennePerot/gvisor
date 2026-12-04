@@ -750,7 +750,7 @@ func TestConsoleInDevpts(t *testing.T) {
 			t.Errorf("exec %d: got %s nodes in /dev/pts, want 2", i, m[2])
 		}
 		if got, want := processTTY(t, c, pid), "pts/"+m[1]; got != want {
-			t.Errorf("exec %d: runsc ps TTY: got %q, want %q", i, got, want)
+			t.Errorf("exec %d: process list TTY: got %q, want %q", i, got, want)
 		}
 		finish()
 	}
@@ -790,7 +790,7 @@ func TestConsoleNotExposed(t *testing.T) {
 		t.Errorf("exec output: got %q, want %q", out, want)
 	}
 	if got := processTTY(t, c, pid); got != "?" {
-		t.Errorf("runsc ps TTY: got %q, want %q", got, "?")
+		t.Errorf("process list TTY: got %q, want %q", got, "?")
 	}
 }
 
@@ -838,8 +838,8 @@ func startPTYExec(t *testing.T, conf *config.Config, c *Container, script string
 	return pid, out.String(), finish
 }
 
-// processTTY returns the TTY field of process pid in c, as runsc ps reports
-// it.
+// processTTY returns the TTY field that the sandbox reports for process pid in
+// c.
 func processTTY(t *testing.T, c *Container, pid int32) string {
 	t.Helper()
 	procs, err := c.Processes()
