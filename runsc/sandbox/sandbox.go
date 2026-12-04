@@ -3529,6 +3529,7 @@ func (s *Sandbox) Mount(cid, fstype, src, dest string) error {
 		FsType:      fstype,
 		FilePayload: urpc.FilePayload{Files: files},
 	}
+	defer args.FilePayload.Close()
 	return s.call(sentryapi.ContMgrMount, &args, nil)
 }
 
