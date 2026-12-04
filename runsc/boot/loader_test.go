@@ -1030,6 +1030,7 @@ var (
 	overlayDirConf   = specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay}
 	overlayFileConf  = specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.MemoryOverlay, NonDir: true}
 	dirConf          = specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.NoOverlay}
+	noDirectFSConf   = specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.NoOverlay, SuppressDirectFS: true}
 	fileConf         = specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.NoOverlay, NonDir: true}
 	tmpfsConf        = specutils.GoferMountConf{Lower: specutils.NoneLower, Upper: specutils.MemoryOverlay}
 	erofsConf        = specutils.GoferMountConf{Lower: specutils.Erofs, Upper: specutils.NoOverlay}
@@ -1075,24 +1076,9 @@ func TestContainerHostFSAccess(t *testing.T) {
 			wantErr:    "is for a non-directory",
 		},
 		{
-			name: "root with directfs suppressed",
-			annotations: map[string]string{
-				sentryapi.RootfsPrefix + "source":   "/root",
-				sentryapi.RootfsPrefix + "type":     "bind",
-				sentryapi.RootfsPrefix + "directfs": "off",
-			},
-			mountConfs: []specutils.GoferMountConf{dirConf},
+			name:       "root with directfs suppressed",
+			mountConfs: []specutils.GoferMountConf{noDirectFSConf},
 			want:       filter.HostFSNone,
-		},
-		{
-			name: "root with directfs=default",
-			annotations: map[string]string{
-				sentryapi.RootfsPrefix + "source":   "/root",
-				sentryapi.RootfsPrefix + "type":     "bind",
-				sentryapi.RootfsPrefix + "directfs": "default",
-			},
-			mountConfs: []specutils.GoferMountConf{dirConf},
-			want:       filter.HostFSReadWrite,
 		},
 		{
 			name: "mounts that do not use lisafs",
@@ -1163,33 +1149,21 @@ func TestContainerHostFSAccess(t *testing.T) {
 		},
 		{
 			name: "bind mount with directfs suppressed",
-			annotations: map[string]string{
-				sentryapi.MountPrefix + "m1.source":   "/data",
-				sentryapi.MountPrefix + "m1.type":     "bind",
-				sentryapi.MountPrefix + "m1.share":    "container",
-				sentryapi.MountPrefix + "m1.directfs": "off",
-			},
 			mounts: []specs.Mount{
 				{Destination: "/proc", Type: "tmpfs"},
 				{Destination: "/empty", Type: "bind", Source: ""},
 				{Destination: "/data", Type: "none", Source: "/data", Options: []string{"bind"}},
 			},
-			mountConfs: []specutils.GoferMountConf{erofsConf, dirConf},
+			mountConfs: []specutils.GoferMountConf{erofsConf, noDirectFSConf},
 			want:       filter.HostFSNone,
 		},
 		{
 			name: "directfs suppressed for one of two bind mounts",
-			annotations: map[string]string{
-				sentryapi.MountPrefix + "m1.source":   "/data",
-				sentryapi.MountPrefix + "m1.type":     "bind",
-				sentryapi.MountPrefix + "m1.share":    "container",
-				sentryapi.MountPrefix + "m1.directfs": "off",
-			},
 			mounts: []specs.Mount{
 				{Destination: "/data", Type: "bind", Source: "/data"},
 				{Destination: "/file", Type: "bind", Source: "/file"},
 			},
-			mountConfs: []specutils.GoferMountConf{erofsConf, dirConf, fileConf},
+			mountConfs: []specutils.GoferMountConf{erofsConf, noDirectFSConf, fileConf},
 			want:       filter.HostFSReadWriteExistingFiles,
 		},
 		{
@@ -1365,6 +1339,13 @@ func TestMountHostFSAccess(t *testing.T) {
 			lessErr:       `root mount "/"`,
 		},
 		{
+			name:          "root without overlay with directfs suppressed",
+			source:        dir,
+			rootNoOverlay: true,
+			rootSuppress:  true,
+			want:          filter.HostFSReadWrite,
+		},
+		{
 			name:          "directfs suppressed",
 			source:        dir,
 			rootSuppress:  true,
@@ -1437,18 +1418,6 @@ func TestMountHostFSAccess(t *testing.T) {
 					{Destination: "/proc", Type: "tmpfs"},
 					{Destination: "/mnt", Type: "bind", Source: tc.source},
 				}
-				spec.Annotations = map[string]string{}
-				if tc.rootSuppress {
-					spec.Annotations[sentryapi.RootfsPrefix+"source"] = root
-					spec.Annotations[sentryapi.RootfsPrefix+"type"] = "bind"
-					spec.Annotations[sentryapi.RootfsPrefix+"directfs"] = "off"
-				}
-				if tc.mountSuppress {
-					spec.Annotations[sentryapi.MountPrefix+"m1.source"] = tc.source
-					spec.Annotations[sentryapi.MountPrefix+"m1.type"] = "bind"
-					spec.Annotations[sentryapi.MountPrefix+"m1.share"] = "container"
-					spec.Annotations[sentryapi.MountPrefix+"m1.directfs"] = "off"
-				}
 				conf := testConfig()
 				conf.DirectFS = !tc.noDirectFS
 				conf.DisableSeccomp = tc.disableSeccomp
@@ -1468,7 +1437,9 @@ func TestMountHostFSAccess(t *testing.T) {
 				if tc.overlay {
 					l.root.goferMountConfs[1].Upper = specutils.MemoryOverlay
 				}
+				l.root.goferMountConfs[0].SuppressDirectFS = tc.rootSuppress
 				l.root.goferMountConfs[1].NonDir = tc.nonDir
+				l.root.goferMountConfs[1].SuppressDirectFS = tc.mountSuppress
 				if tc.devGofer {
 					devEnd, stopDevGofer, err := startGofer(dir, conf)
 					if err != nil {
@@ -1495,7 +1466,39 @@ func TestMountHostFSAccess(t *testing.T) {
 					}
 					return need, err
 				}
-				mns.DecRef(ctx)
+				defer mns.DecRef(ctx)
+
+				// Check the directfs mount option of the gofer mounts. Skip
+				// overlays, because their mount options do not show those of
+				// the gofer mount below them.
+				rootVD := mns.Root(ctx)
+				defer rootVD.DecRef(ctx)
+				for _, m := range []struct {
+					path     string
+					overlaid bool
+					suppress bool
+				}{
+					{path: "/", overlaid: !tc.rootNoOverlay, suppress: tc.rootSuppress},
+					{path: "/mnt", overlaid: tc.overlay, suppress: tc.mountSuppress},
+				} {
+					if m.overlaid {
+						continue
+					}
+					vd, err := l.k.VFS().GetDentryAt(ctx, creds, &vfs.PathOperation{
+						Root:  rootVD,
+						Start: rootVD,
+						Path:  fspath.Parse(m.path),
+					}, &vfs.GetDentryOptions{})
+					if err != nil {
+						t.Fatalf("GetDentryAt(%q) failed: %v", m.path, err)
+					}
+					opts := vd.Mount().Filesystem().Impl().MountOptions()
+					vd.DecRef(ctx)
+					want := conf.DirectFS && !m.suppress
+					if _, got := vfs.GenericParseMountOptions(opts)["directfs"]; got != want {
+						t.Errorf("mount %q has options %q, want directfs = %t", m.path, opts, want)
+					}
+				}
 				return need, nil
 			}
 
@@ -1664,15 +1667,10 @@ func TestMountSharedMasterHostFSAccess(t *testing.T) {
 			if tc.overlay {
 				upper = specutils.MemoryOverlay
 			}
-			directFS := "default"
-			if tc.suppressDirectFS {
-				directFS = "off"
-			}
 			hints, err := sentryapi.NewPodMountHints(&specs.Spec{Annotations: map[string]string{
-				sentryapi.MountPrefix + "shared.source":   tc.source,
-				sentryapi.MountPrefix + "shared.type":     "tmpfs",
-				sentryapi.MountPrefix + "shared.share":    "pod",
-				sentryapi.MountPrefix + "shared.directfs": directFS,
+				sentryapi.MountPrefix + "shared.source": tc.source,
+				sentryapi.MountPrefix + "shared.type":   "tmpfs",
+				sentryapi.MountPrefix + "shared.share":  "pod",
 			}})
 			if err != nil {
 				t.Fatalf("NewPodMountHints() failed: %v", err)
@@ -1680,7 +1678,7 @@ func TestMountSharedMasterHostFSAccess(t *testing.T) {
 			mntInfo := &mountInfo{
 				mount:          &mnt,
 				goferFD:        goferFD,
-				goferMountConf: specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: upper, NonDir: tc.nonDir},
+				goferMountConf: specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: upper, NonDir: tc.nonDir, SuppressDirectFS: tc.suppressDirectFS},
 				hint:           hints.FindMount(tc.source),
 			}
 			ctx := l.k.SupervisorContext()
@@ -1695,6 +1693,11 @@ func TestMountSharedMasterHostFSAccess(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Errorf("mountSharedMaster() failed: %v", err)
+			} else {
+				opts := sharedMnt.Filesystem().Impl().MountOptions()
+				if _, got := vfs.GenericParseMountOptions(opts)["directfs"]; got == tc.suppressDirectFS {
+					t.Errorf("shared master has options %q, want directfs = %t", opts, !tc.suppressDirectFS)
+				}
 			}
 		})
 	}
@@ -1862,20 +1865,14 @@ func TestRootHostFSAccess(t *testing.T) {
 			want:        filter.HostFSReadWrite,
 		},
 		{
-			name:     "single container with suppressed submount hint",
+			name:     "single container with directfs suppressed for its submount",
 			directFS: true,
 			mutate: func(_ *config.Config, spec *specs.Spec) {
-				spec.Annotations = map[string]string{
-					sentryapi.MountPrefix + "m1.source":   "/data",
-					sentryapi.MountPrefix + "m1.type":     "bind",
-					sentryapi.MountPrefix + "m1.share":    "shared",
-					sentryapi.MountPrefix + "m1.directfs": "off",
-				}
 				spec.Mounts = []specs.Mount{
 					{Destination: "/data", Type: "bind", Source: "/data"},
 				}
 			},
-			mountConfs: []specutils.GoferMountConf{erofsConf, dirConf},
+			mountConfs: []specutils.GoferMountConf{erofsConf, noDirectFSConf},
 			want:       filter.HostFSNone,
 		},
 		{
@@ -2587,18 +2584,10 @@ func TestRestoreHostFSAccess(t *testing.T) {
 			name:           "other container with suppressed directfs stays readonly",
 			rootDirectFS:   true,
 			othersDirectFS: true,
-			mutateRoot: func(_ *config.Config, spec *specs.Spec) {
-				spec.Annotations = map[string]string{
-					sentryapi.MountPrefix + "m1.source":   "/mnt1",
-					sentryapi.MountPrefix + "m1.type":     "bind",
-					sentryapi.MountPrefix + "m1.share":    "shared",
-					sentryapi.MountPrefix + "m1.directfs": "off",
-				}
-			},
-			rootConfs:  []specutils.GoferMountConf{overlayDirConf},
-			otherConfs: [][]specutils.GoferMountConf{{erofsConf, dirConf}},
-			saved:      "readonly",
-			want:       filter.HostFSReadOnly,
+			rootConfs:      []specutils.GoferMountConf{overlayDirConf},
+			otherConfs:     [][]specutils.GoferMountConf{{erofsConf, noDirectFSConf}},
+			saved:          "readonly",
+			want:           filter.HostFSReadOnly,
 		},
 		{
 			name:         "erofs with nvproxy and saved readonly widens to readwrite",

@@ -1467,11 +1467,7 @@ func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []s
 	if hasDevGofer {
 		return filter.HostFSReadWrite, nil
 	}
-	rootfsHint, err := sentryapi.NewRootfsHint(spec)
-	if err != nil {
-		return filter.HostFSNone, fmt.Errorf("parsing rootfs hint: %w", err)
-	}
-	need := hostFSAccess(conf, mountConfs[0], rootfsHint != nil && rootfsHint.SuppressDirectFS, mountConfs[0].ShouldUseOverlayfs())
+	need := hostFSAccess(conf, mountConfs[0], mountConfs[0].ShouldUseOverlayfs())
 	if need == filter.HostFSReadWrite {
 		return need, nil
 	}
@@ -1482,7 +1478,7 @@ func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []s
 	for i := range mounts {
 		m := &mounts[i]
 		// Shared master mounts have no overlay.
-		need = max(need, m.hostFSAccess(conf, m.goferMountConf.ShouldUseOverlayfs() && !m.shared()))
+		need = max(need, hostFSAccess(conf, m.goferMountConf, m.goferMountConf.ShouldUseOverlayfs() && !m.shared()))
 	}
 	return need, nil
 }

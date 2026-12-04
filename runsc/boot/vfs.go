@@ -388,8 +388,9 @@ func compileMounts(spec *specs.Spec, conf *config.Config) []specs.Mount {
 	return mounts
 }
 
-// goferMountData creates a slice of gofer mount data.
-func goferMountData(fd int, fa config.FileAccessType, conf *config.Config, suppressDirectFS bool) []string {
+// goferMountData creates a slice of gofer mount data for a mount with gofer
+// mount config mc.
+func goferMountData(fd int, fa config.FileAccessType, conf *config.Config, mc specutils.GoferMountConf) []string {
 	opts := []string{
 		"trans=fd",
 		"rfdno=" + strconv.Itoa(fd),
@@ -398,7 +399,7 @@ func goferMountData(fd int, fa config.FileAccessType, conf *config.Config, suppr
 	if fa == config.FileAccessShared {
 		opts = append(opts, "cache=remote_revalidating")
 	}
-	if conf.DirectFS && !suppressDirectFS {
+	if usesDirectFS(conf, mc) {
 		opts = append(opts, "directfs")
 	}
 	if !conf.HostFifo.AllowOpen() {
@@ -560,7 +561,7 @@ func getMountAccessType(conf *config.Config, hint *sentryapi.MountHint) config.F
 func (c *containerMounter) mountAll(rootCtx context.Context, rootCreds *auth.Credentials, spec *specs.Spec, conf *config.Config, rootProcArgs *kernel.CreateProcessArgs) (*vfs.MountNamespace, error) {
 	log.Infof("Configuring container's file system")
 
-	mns, err := c.createMountNamespace(rootCtx, spec, conf, rootCreds)
+	mns, err := c.createMountNamespace(rootCtx, conf, rootCreds)
 	if err != nil {
 		return nil, fmt.Errorf("creating mount namespace: %w", err)
 	}
@@ -598,19 +599,13 @@ func (c *containerMounter) mountAll(rootCtx context.Context, rootCreds *auth.Cre
 }
 
 // createMountNamespace creates the container's root mount and namespace.
-func (c *containerMounter) createMountNamespace(ctx context.Context, spec *specs.Spec, conf *config.Config, creds *auth.Credentials) (*vfs.MountNamespace, error) {
+func (c *containerMounter) createMountNamespace(ctx context.Context, conf *config.Config, creds *auth.Credentials) (*vfs.MountNamespace, error) {
 	rootfsConf := c.goferMountConfs[0]
 	if err := checkRootfsConf(rootfsConf); err != nil {
 		return nil, err
 	}
 
-	rootfsHint, err := sentryapi.NewRootfsHint(spec)
-	if err != nil {
-		return nil, fmt.Errorf("parsing rootfs hint: %w", err)
-	}
-	suppressDirectFS := rootfsHint != nil && rootfsHint.SuppressDirectFS
-
-	need := hostFSAccess(conf, rootfsConf, suppressDirectFS, rootfsConf.ShouldUseOverlayfs())
+	need := hostFSAccess(conf, rootfsConf, rootfsConf.ShouldUseOverlayfs())
 	if err := c.checkHostFSAccess(need, "root mount", "/"); err != nil {
 		return nil, err
 	}
@@ -625,7 +620,7 @@ func (c *containerMounter) createMountNamespace(ctx context.Context, spec *specs
 	case rootfsConf.ShouldUseLisafs():
 		fsName = gofer.Name
 
-		data := goferMountData(ioFD, conf.FileAccess, conf, suppressDirectFS)
+		data := goferMountData(ioFD, conf.FileAccess, conf, rootfsConf)
 
 		// We can't check for overlayfs here because sandbox is chroot'ed and gofer
 		// can only send mount options for specs.Mounts (specs.Root is missing
@@ -978,12 +973,6 @@ func (m *mountInfo) shared() bool {
 	return m.hint != nil && m.hint.ShouldShareMount()
 }
 
-// hostFSAccess returns the access to the host filesystem that the Sentry needs
-// to mount m, with an overlay on top if overlaid.
-func (m *mountInfo) hostFSAccess(conf *config.Config, overlaid bool) filter.HostFSAccess {
-	return hostFSAccess(conf, m.goferMountConf, m.hint != nil && m.hint.SuppressDirectFS, overlaid)
-}
-
 // checkRootfsConf returns an error if mc, the gofer mount config of the root of
 // a container, is for a non-directory.
 func checkRootfsConf(mc specutils.GoferMountConf) error {
@@ -993,11 +982,17 @@ func checkRootfsConf(mc specutils.GoferMountConf) error {
 	return nil
 }
 
+// usesDirectFS returns true if the Sentry uses directfs for a mount with gofer
+// mount config mc.
+func usesDirectFS(conf *config.Config, mc specutils.GoferMountConf) bool {
+	return conf.DirectFS && !mc.SuppressDirectFS && mc.ShouldUseLisafs()
+}
+
 // hostFSAccess returns the access to the host filesystem that the Sentry needs
 // for a mount with gofer mount config mc, with an overlay on top if overlaid.
-func hostFSAccess(conf *config.Config, mc specutils.GoferMountConf, suppressDirectFS, overlaid bool) filter.HostFSAccess {
+func hostFSAccess(conf *config.Config, mc specutils.GoferMountConf, overlaid bool) filter.HostFSAccess {
 	switch {
-	case !conf.DirectFS || suppressDirectFS || !mc.ShouldUseLisafs():
+	case !usesDirectFS(conf, mc):
 		return filter.HostFSNone
 	case overlaid:
 		return filter.HostFSReadOnly
@@ -1135,7 +1130,7 @@ func (c *containerMounter) getPathMode(ctx context.Context, creds *auth.Credenti
 }
 
 func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, conf *config.Config, mns *vfs.MountNamespace, creds *auth.Credentials, submount *mountInfo) (*vfs.Mount, error) {
-	need := submount.hostFSAccess(conf, submount.goferMountConf.ShouldUseOverlayfs())
+	need := hostFSAccess(conf, submount.goferMountConf, submount.goferMountConf.ShouldUseOverlayfs())
 	if err := c.checkHostFSAccess(need, "mount", submount.mount.Destination); err != nil {
 		return nil, err
 	}
@@ -1287,7 +1282,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		if err != nil {
 			return "", nil, err
 		}
-		data = append(data, goferMountData(m.goferFD.Release(), getMountAccessType(conf, m.hint), conf, m.hint != nil && m.hint.SuppressDirectFS)...)
+		data = append(data, goferMountData(m.goferFD.Release(), getMountAccessType(conf, m.hint), conf, m.goferMountConf)...)
 		internalData = gofer.InternalFilesystemOptions{
 			UniqueID: checkpoint.ResourceID{
 				ContainerName: containerName,
@@ -1804,7 +1799,7 @@ func (c *containerMounter) mountCgroupSubmounts(ctx context.Context, spec *specs
 // mountSharedMaster mounts the master of a volume that is shared among
 // containers in a pod.
 func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Spec, conf *config.Config, mntInfo *mountInfo, creds *auth.Credentials) (*vfs.Mount, error) {
-	need := mntInfo.hostFSAccess(conf, false /* overlaid */)
+	need := hostFSAccess(conf, mntInfo.goferMountConf, false /* overlaid */)
 	if err := c.checkHostFSAccess(need, "mount", mntInfo.mount.Destination); err != nil {
 		return nil, err
 	}
