@@ -9,6 +9,7 @@ go_library(
     name = "testutil",
     testonly = 1,
     srcs = [
+        "perf.go",
         "sh.go",
         "testutil.go",
         "testutil_runfiles.go",
@@ -32,6 +33,13 @@ go_library(
 go_test(
     name = "testutil_test",
     size = "small",
-    srcs = ["testutil_test.go"],
+    srcs = [
+        "perf_test.go",
+        "testutil_test.go",
+    ],
     embed = [":testutil"],
+    deps = [
+        "//pkg/sync",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
