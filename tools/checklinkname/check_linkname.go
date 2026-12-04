@@ -439,8 +439,8 @@ func simplifyType(t types.Type, maxDepth int) (string, int) {
 func makeStructSignature(str *types.Struct, maxDepth int) (string, int) {
 	parts := make([]string, 0, str.NumFields())
 	minDepth := maxDepth
-	for i := 0; i < len(parts); i++ {
-		s, localMinDepth := simplifyType(str.Field(i).Type(), maxDepth)
+	for field := range str.Fields() {
+		s, localMinDepth := simplifyType(field.Type(), maxDepth)
 		parts = append(parts, s)
 		minDepth = min(localMinDepth, minDepth)
 	}
@@ -451,8 +451,8 @@ func makeStructSignature(str *types.Struct, maxDepth int) (string, int) {
 func makeInterfaceSignature(iface *types.Interface, maxDepth int) (string, int) {
 	parts := make([]string, 0, iface.NumMethods())
 	minDepth := maxDepth
-	for i := 0; i < len(parts); i++ {
-		s, localMinDepth := makeSignature(iface.Method(i).Type().(*types.Signature), maxDepth)
+	for method := range iface.Methods() {
+		s, localMinDepth := makeSignature(method.Signature(), maxDepth)
 		parts = append(parts, s)
 		minDepth = min(localMinDepth, minDepth)
 	}
@@ -466,11 +466,6 @@ func makeSignature(sig *types.Signature, maxDepth int) (string, int) {
 	params := make([]string, 0)
 	results := make([]string, 0)
 	minDepth := maxDepth
-	if r := sig.Recv(); r != nil {
-		s, localMinDepth := simplifyType(r.Type(), maxDepth)
-		params = append(params, s)
-		minDepth = min(localMinDepth, minDepth)
-	}
 	if p := sig.Params(); p != nil {
 		for i := 0; i < p.Len(); i++ {
 			s, localMinDepth := simplifyType(p.At(i).Type(), maxDepth)
