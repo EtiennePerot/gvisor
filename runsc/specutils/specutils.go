@@ -857,6 +857,14 @@ func OpenDebugLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
 	return log.OpenFile(logPattern, os.O_WRONLY|os.O_CREATE|os.O_APPEND, opts)
 }
 
+// OpenTruncatedLogFile expands logPattern with opts, creates missing parent
+// directories, and opens a regular file for writing and truncation. It rejects
+// trailing symlinks and non-regular files to avoid overwriting unexpected
+// targets or blocking on special files.
+func OpenTruncatedLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
+	return log.OpenFileWith(logPattern, opts, OpenAndTruncateRegularFile)
+}
+
 // LogFileOpts implements log.FileOpts for runsc log files.
 // It builds the log file path based using the following variables:
 //   - %TIMESTAMP%: is replaced with Timestamp using the following format:
