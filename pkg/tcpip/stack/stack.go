@@ -1342,7 +1342,7 @@ func (s *Stack) SetNICName(id tcpip.NICID, name string) tcpip.Error {
 	if !ok {
 		return &tcpip.ErrUnknownNICID{}
 	}
-	nic.name = name
+	nic.setName(name)
 	return nil
 }
 
@@ -1443,7 +1443,7 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 	}
 
 	info := NICInfo{
-		Name:                nic.name,
+		Name:                nic.Name(),
 		LinkAddress:         nic.NetworkLinkEndpoint.LinkAddress(),
 		ProtocolAddresses:   nic.primaryAddresses(),
 		Flags:               flags,

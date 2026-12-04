@@ -254,3 +254,11 @@ func TestMultiCounterStatsInitialization(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// TestZeroValueNICName verifies Name handles an uninitialized nic safely.
+func TestZeroValueNICName(t *testing.T) {
+	var n nic
+	if got := n.Name(); got != "" {
+		t.Errorf("(&nic{}).Name() = %q, want %q", got, "")
+	}
+}

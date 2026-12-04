@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -42,9 +43,10 @@ var _ NetworkDispatcher = (*nic)(nil)
 type nic struct {
 	NetworkLinkEndpoint
 
-	stack   *Stack
-	id      tcpip.NICID
-	name    string
+	stack *Stack
+	id    tcpip.NICID
+	// name is stored atomically for lock free reads during packet delivery.
+	name    atomic.Pointer[string] `state:".(string)"`
 	kind    string
 	context NICContext
 
@@ -211,7 +213,6 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		NetworkLinkEndpoint:              ep,
 		stack:                            stack,
 		id:                               id,
-		name:                             opts.Name,
 		context:                          opts.Context,
 		stats:                            makeNICStats(stack.Stats().NICs),
 		networkEndpoints:                 make(map[tcpip.NetworkProtocolNumber]NetworkEndpoint),
@@ -228,6 +229,7 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		multicast:                        opts.Multicast,
 		adminDown:                        atomicbitops.FromBool(opts.Disabled),
 	}
+	nic.setName(opts.Name)
 	nic.linkResQueue.init(nic)
 
 	resolutionRequired := ep.Capabilities()&CapabilityResolutionRequired != 0
@@ -1085,7 +1087,15 @@ func (n *nic) ID() tcpip.NICID {
 
 // Name implements NetworkInterface.
 func (n *nic) Name() string {
-	return n.name
+	if name := n.name.Load(); name != nil {
+		return *name
+	}
+	return ""
+}
+
+// setName atomically updates the NIC name.
+func (n *nic) setName(name string) {
+	n.name.Store(&name)
 }
 
 // nudConfigs gets the NUD configurations for n.

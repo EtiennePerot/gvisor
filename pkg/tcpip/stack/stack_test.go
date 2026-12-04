@@ -19,6 +19,7 @@ package stack_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"net"
@@ -31,6 +32,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
@@ -6168,4 +6170,145 @@ func TestNetworkProtocolEnabled(t *testing.T) {
 		t.Fatalf("SetNICNetworkProtocolEnabled(%d, ipv6, true): %s", nicID1, err)
 	}
 	checkState(false /* wantGlobal */, false /* wantDefault */, map[tcpip.NICID]bool{nicID1: true, nicID2: false})
+}
+
+// TestSetNICNameConcurrentPacketDelivery verifies SetNICName does not race
+// with concurrent inbound packet delivery and NIC name lookups.
+func TestSetNICNameConcurrentPacketDelivery(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+	})
+	defer s.Destroy()
+
+	const (
+		nicID     = 1
+		iters     = 500
+		finalName = "final0"
+	)
+	ep := channel.New(0 /* size */, defaultMTU, "" /* linkAddr */)
+	if err := s.CreateNICWithOptions(nicID, ep, stack.NICOptions{Name: "eth0"}); err != nil {
+		t.Fatalf("CreateNICWithOptions(%d): %s", nicID, err)
+	}
+
+	// Build minimal valid IPv4/IPv6 packets to exercise inbound nic.Name() reads.
+	rawV4Pkt := make([]byte, header.IPv4MinimumSize)
+	ip4 := header.IPv4(rawV4Pkt)
+	ip4.Encode(&header.IPv4Fields{
+		TotalLength: header.IPv4MinimumSize,
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     testutil.MustParse4("10.0.0.1"),
+		DstAddr:     testutil.MustParse4("10.0.0.2"),
+	})
+	ip4.SetChecksum(^ip4.CalculateChecksum())
+
+	rawV6Pkt := make([]byte, header.IPv6MinimumSize)
+	header.IPv6(rawV6Pkt).Encode(&header.IPv6Fields{
+		TransportProtocol: header.UDPProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           testutil.MustParse6("fe80::1"),
+		DstAddr:           testutil.MustParse6("fe80::2"),
+	})
+
+	names := []string{"eth0", "renamed-eth0"}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(3)
+	// Rename the NIC repeatedly, ending on finalName.
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < iters; i++ {
+			if err := s.SetNICName(nicID, names[i%len(names)]); err != nil {
+				t.Errorf("SetNICName: %s", err)
+				return
+			}
+		}
+		if err := s.SetNICName(nicID, finalName); err != nil {
+			t.Errorf("SetNICName(final): %s", err)
+		}
+	}()
+	// Deliver inbound IPv4 and IPv6 packets concurrently.
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < iters; i++ {
+			v4Pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(rawV4Pkt)})
+			ep.InjectInbound(ipv4.ProtocolNumber, v4Pkt)
+			v4Pkt.DecRef()
+			v6Pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(rawV6Pkt)})
+			ep.InjectInbound(ipv6.ProtocolNumber, v6Pkt)
+			v6Pkt.DecRef()
+		}
+	}()
+	// Read NIC name and info concurrently.
+	go func() {
+		defer wg.Done()
+		<-start
+		isValid := func(name string) bool {
+			return name == names[0] || name == names[1] || name == finalName
+		}
+		for i := 0; i < iters; i++ {
+			if got := s.FindNICNameFromID(nicID); !isValid(got) {
+				t.Errorf("FindNICNameFromID(%d) = %q, want one of %v or %q", nicID, got, names, finalName)
+				return
+			}
+			if info, ok := s.SingleNICInfo(nicID); !ok || !isValid(info.Name) {
+				t.Errorf("SingleNICInfo(%d) = (%v, %t), want valid name", nicID, info, ok)
+				return
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+
+	// Verify the final name after all goroutines finish.
+	if got := s.FindNICNameFromID(nicID); got != finalName {
+		t.Errorf("FindNICNameFromID(%d) = %q, want %q", nicID, got, finalName)
+	}
+	if info, ok := s.SingleNICInfo(nicID); !ok {
+		t.Fatalf("SingleNICInfo(%d) returned ok=false, want true", nicID)
+	} else if info.Name != finalName {
+		t.Errorf("SingleNICInfo(%d).Name = %q, want %q", nicID, info.Name, finalName)
+	}
+}
+
+// TestSetNICNameSaveRestore verifies a renamed preserved NIC keeps its name
+// across save and restore.
+func TestSetNICNameSaveRestore(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+	})
+	defer s.Destroy()
+
+	const (
+		nicID       = 1
+		renamedName = "tun-renamed"
+	)
+	// Create and rename a preserved tun NIC.
+	ep := channel.New(0 /* size */, defaultMTU, "" /* linkAddr */)
+	ep.LinkEPCapabilities |= stack.CapabilitySaveRestore
+	if err := s.CreateNICWithOptions(nicID, ep, stack.NICOptions{Name: "tun0", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions(%d): %s", nicID, err)
+	}
+	if err := s.SetNICName(nicID, renamedName); err != nil {
+		t.Fatalf("SetNICName(%d, %q): %s", nicID, renamedName, err)
+	}
+
+	// Save and restore the stack.
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, s); err != nil {
+		t.Fatalf("state.Save: %s", err)
+	}
+	restored := stack.New(stack.Options{})
+	defer restored.Destroy()
+	if _, err := state.Load(context.Background(), &buf, restored); err != nil {
+		t.Fatalf("state.Load: %s", err)
+	}
+	restored.Restore()
+
+	// Verify the restored NIC kept the updated name.
+	if got := restored.FindNICNameFromID(nicID); got != renamedName {
+		t.Errorf("restored FindNICNameFromID(%d) = %q, want %q", nicID, got, renamedName)
+	}
 }
