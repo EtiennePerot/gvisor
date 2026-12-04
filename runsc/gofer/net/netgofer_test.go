@@ -551,6 +551,7 @@ func TestRunProxyModeWithSeccomp(t *testing.T) {
 	if os.Getenv("NETGOFER_SECCOMP_CHILD") == "1" {
 		log.SetLevel(log.Info)
 		waitForStartupGoroutines()
+		beforeSeccompChild()
 		n := &Netgofer{
 			udsFD:          3,
 			mtu:            DefaultMTU,

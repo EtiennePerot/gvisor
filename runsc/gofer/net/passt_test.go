@@ -526,6 +526,13 @@ func waitForStartupGoroutines() {
 	}
 }
 
+// beforeSeccompChild runs in the child processes of the seccomp tests before
+// they install seccomp filters. A test file for a specific build environment
+// can set it to wait for startup work that makes syscalls that the filters do
+// not allow. Keep this variable even if it is not reassigned in this
+// repository.
+var beforeSeccompChild = func() {}
+
 // seccompChildEnv is set in the child processes of the seccomp tests. Its
 // value selects what the child does.
 const seccompChildEnv = "NETGOFER_TEST_CHILD_ROLE"
@@ -558,6 +565,7 @@ func TestMain(m *testing.M) {
 func runSeccompChild(role string) {
 	log.SetLevel(log.Info)
 	waitForStartupGoroutines()
+	beforeSeccompChild()
 	switch role {
 	case seccompChildPasstForward:
 		n := &Netgofer{
