@@ -2071,32 +2071,43 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 		log.Warningf("could not find a suitable gofer FD to monitor")
 		return
 	}
-	go func() {
-		log.Debugf("Monitoring gofer health for container %q", info.cid)
-		events := []unix.PollFd{
-			{
-				Fd:     int32(goferFD),
-				Events: unix.POLLHUP | unix.POLLRDHUP,
-			},
-		}
-		_, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
-			// Use ppoll instead of poll because it's already allowed in seccomp.
-			n, err := unix.Ppoll(events, nil, nil)
-			return uintptr(n), 0, err
-		})
-		if err != nil {
-			panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
-		}
+	go l.monitorGofer(info.cid, goferFD)
+}
 
-		tg, _ := l.threadGroupFromID(execID{cid: info.cid})
-		if tg == nil {
-			return
-		}
-		log.Infof("Gofer socket disconnected, killing container %q", info.cid)
-		if err := l.signalAllProcesses(info.cid, int32(linux.SIGKILL)); err != nil {
-			log.Warningf("Error killing container %q after gofer stopped: %s", info.cid, err)
-		}
-	}()
+// monitorGofer waits for goferFD to disconnect and kills cid's processes if
+// any task in cid has not yet begun exiting. It returns true if SIGKILL was
+// sent (for testing).
+func (l *Loader) monitorGofer(cid string, goferFD int) bool {
+	log.Debugf("Monitoring gofer health for container %q", cid)
+	events := []unix.PollFd{
+		{
+			Fd:     int32(goferFD),
+			Events: unix.POLLHUP | unix.POLLRDHUP,
+		},
+	}
+	_, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
+		// Use ppoll instead of poll because it's already allowed in seccomp.
+		n, err := unix.Ppoll(events, nil, nil)
+		return uintptr(n), 0, err
+	})
+	if err != nil {
+		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
+	}
+
+	tg, err := l.threadGroupFromID(execID{cid: cid})
+	if tg == nil {
+		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
+		return false
+	}
+	if !l.k.HasNonExitingContainerTasks(cid) {
+		log.Debugf("Gofer socket disconnected for container %q, but all tasks are exiting; skipping SIGKILL", cid)
+		return false
+	}
+	log.Infof("Gofer socket disconnected, killing container %q", cid)
+	if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
+		log.Warningf("Error killing container %q after gofer stopped: %s", cid, err)
+	}
+	return true
 }
 
 // destroySubcontainer stops a container if it is still running and cleans up
@@ -2706,6 +2717,10 @@ func (l *Loader) signalAllProcesses(cid string, signo int32) error {
 	// Pause the kernel to prevent new processes from being created while
 	// the signal is delivered. This prevents process leaks when SIGKILL is
 	// sent to the entire container.
+	//
+	// TODO(gvisor.dev/issue/18121): Prevent racing forks without a sandbox-wide
+	// Kernel.Pause(), which can wedge if an exiting task is blocked in an
+	// uninterruptible FUSE flush against an in-sandbox FUSE server.
 	l.k.Pause()
 	defer l.k.Unpause()
 	return l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: signo})

@@ -2727,3 +2727,103 @@ func TestRestoreHostFSAccess(t *testing.T) {
 		})
 	}
 }
+
+// TestGoferMonitorSkipsExitedContainer verifies monitorGofer's skip path after
+// the container has exited (WaitExit has already reaped the task; the mid-exit
+// TaskExitInitiated state is covered directly in kernel.TestHasNonExitingContainerTasks).
+func TestGoferMonitorSkipsExitedContainer(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		<-l.ctrl.manager.startResultChan
+		wg.Done()
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run: %v", err)
+	}
+	wg.Wait()
+
+	if status := l.WaitExit(); !status.Exited() || status.ExitStatus() != 0 {
+		t.Fatalf("application exited with %s, want exit status 0", status)
+	}
+	if l.k.HasNonExitingContainerTasks("foo") {
+		t.Fatal(`HasNonExitingContainerTasks("foo") = true after exit, want false`)
+	}
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	defer unix.Close(fds[0])
+
+	killed := make(chan bool, 1)
+	go func() {
+		killed <- l.monitorGofer("foo", fds[0])
+	}()
+	if err := unix.Close(fds[1]); err != nil {
+		t.Fatalf("Close peer: %v", err)
+	}
+
+	select {
+	case got := <-killed:
+		if got {
+			t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("monitorGofer did not return after peer close")
+	}
+}
+
+func TestGoferMonitorKillsRunningContainer(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, stopGofer, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(stopGofer) }
+	defer stop()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		<-l.ctrl.manager.startResultChan
+		wg.Done()
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run: %v", err)
+	}
+	wg.Wait()
+
+	if !l.k.HasNonExitingContainerTasks("foo") {
+		t.Fatal(`HasNonExitingContainerTasks("foo") = false while running, want true`)
+	}
+	if l.k.HasNonExitingContainerTasks("unknown") {
+		t.Fatal(`HasNonExitingContainerTasks("unknown") = true, want false`)
+	}
+
+	// Closing the gofer socket while the container is running must still kill it.
+	stop()
+
+	done := make(chan linux.WaitStatus, 1)
+	go func() {
+		done <- l.WaitExit()
+	}()
+	select {
+	case status := <-done:
+		if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+			t.Fatalf("WaitExit() = %s, want SIGKILL", status)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("running container did not exit after gofer disconnect")
+	}
+}

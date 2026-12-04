@@ -132,3 +132,53 @@ func TestPIDNamespaceLastTID(t *testing.T) {
 		t.Errorf("ns.LastTID() = %d, want %d", got, tid)
 	}
 }
+
+func TestHasNonExitingContainerTasks(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	k := &Kernel{tasks: ts}
+
+	if k.HasNonExitingContainerTasks("c1") {
+		t.Fatal(`HasNonExitingContainerTasks("c1") = true on empty kernel, want false`)
+	}
+
+	// Container c1 has a task still registered in Root.tgids that has already
+	// entered TaskExitInitiated (e.g., mid-teardown in MountNamespace.Destroy).
+	c1Leader := &Task{containerID: "c1"}
+	c1Leader.exitState.Store(uint32(TaskExitInitiated))
+	c1TG := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ts.Root, leader: c1Leader}}
+	c1Leader.tg = c1TG
+
+	// Container c2 has an exiting leader plus a non-exiting worker thread.
+	c2Leader := &Task{containerID: "c2"}
+	c2Leader.exitState.Store(uint32(TaskExitInitiated))
+	c2Worker := &Task{containerID: "c2"}
+	c2TG := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: ts.Root, leader: c2Leader}}
+	c2Leader.tg = c2TG
+	c2Worker.tg = c2TG
+
+	ts.mu.Lock()
+	c1TG.tasks.PushBack(c1Leader)
+	c2TG.tasks.PushBack(c2Leader)
+	c2TG.tasks.PushBack(c2Worker)
+	ts.Root.tgids[c1TG] = 1
+	ts.Root.tgids[c2TG] = 2
+	ts.mu.Unlock()
+
+	if k.HasNonExitingContainerTasks("c1") {
+		t.Fatal(`HasNonExitingContainerTasks("c1") = true with only TaskExitInitiated task, want false`)
+	}
+	if !k.HasNonExitingContainerTasks("c2") {
+		t.Fatal(`HasNonExitingContainerTasks("c2") = false with a non-exiting worker thread, want true`)
+	}
+	if k.HasNonExitingContainerTasks("other") {
+		t.Fatal(`HasNonExitingContainerTasks("other") = true for unknown container, want false`)
+	}
+
+	ts.mu.Lock()
+	c2Worker.exitState.Store(uint32(TaskExitInitiated))
+	ts.mu.Unlock()
+
+	if k.HasNonExitingContainerTasks("c2") {
+		t.Fatal(`HasNonExitingContainerTasks("c2") = true after all tasks initiated exit, want false`)
+	}
+}
