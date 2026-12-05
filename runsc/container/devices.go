@@ -34,6 +34,12 @@ import (
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
+// Overridden in tests.
+var (
+	cpuIdleStateCapEnabled = sandboxsetup.CPUIdleStateCapEnabled
+	hostDeviceRule         = deviceRuleForPath
+)
+
 // sandboxDeviceRules returns the device cgroup rules for the host devices that
 // runsc, the sentry and the gofer open on behalf of a container with the given
 // spec.
@@ -51,7 +57,7 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 	// A device that does not exist is left to whatever opens it later, which
 	// reports the error.
 	add := func(path, access string) error {
-		r, err := deviceRuleForPath(path, access)
+		r, err := hostDeviceRule(path, access)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -61,9 +67,12 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 		rules = append(rules, r)
 		return nil
 	}
-	// The sentry holds /dev/cpu_dma_latency open to cap host CPU idle states.
-	if err := add("/dev/cpu_dma_latency", "w"); err != nil {
-		return nil, err
+	// The sentry may hold /dev/cpu_dma_latency open to cap host CPU idle
+	// states. It decides this at boot from the root container's spec.
+	if specutils.IsRootContainer(spec) && cpuIdleStateCapEnabled(spec, conf) {
+		if err := add("/dev/cpu_dma_latency", "w"); err != nil {
+			return nil, err
+		}
 	}
 	// runsc opens the platform's device and donates it to the sentry.
 	p, err := platformdesc.Lookup(conf.Platform)
@@ -127,6 +136,10 @@ type specDeviceFilter struct {
 	// nvproxy, tpuproxy and rdmaproxy are true if the device proxy is
 	// enabled.
 	nvproxy, tpuproxy, rdmaproxy bool
+
+	// devGofer is true if the container has a dev gofer.
+	// A spec with no root filesystem starts no gofer.
+	devGofer bool
 }
 
 func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter {
@@ -136,6 +149,7 @@ func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter
 		nvproxy:     specutils.NVProxyEnabled(spec, conf),
 		tpuproxy:    specutils.TPUProxyEnabled(spec, conf),
 		rdmaproxy:   specutils.RDMAEnabled(spec, conf),
+		devGofer:    spec.Root != nil && shouldCreateDeviceGofer(spec, conf),
 	}
 }
 
@@ -149,7 +163,7 @@ func (f *specDeviceFilter) needsHostAccess(dev *specs.LinuxDevice) bool {
 		return true
 	}
 	// Device proxies use the devices that the gofer mounts for the dev gofer.
-	return sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy)
+	return f.devGofer && sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy)
 }
 
 // errNotDevice is wrapped by errors for paths that are not devices.
