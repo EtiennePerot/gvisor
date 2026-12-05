@@ -1121,15 +1121,6 @@ func RetryEintr(f func() (uintptr, uintptr, error)) (uintptr, uintptr, error) {
 	}
 }
 
-// GetOOMScoreAdj reads the given process' oom_score_adj
-func GetOOMScoreAdj(pid int) (int, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid))
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(strings.TrimSpace(string(data)))
-}
-
 // EnvVar looks for a variable value in the env slice assuming the following
 // format: "NAME=VALUE". If a variable is defined multiple times, the last
 // value is used.

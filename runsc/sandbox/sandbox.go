@@ -47,6 +47,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/log"
 	metricpb "gvisor.dev/gvisor/pkg/metric/metric_go_proto"
+	"gvisor.dev/gvisor/pkg/oomscore"
 	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/prometheus"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
@@ -141,6 +142,10 @@ func (p *Pid) UnmarshalJSON(b []byte) error {
 func (p *Pid) MarshalJSON() ([]byte, error) {
 	return json.Marshal(p.Load())
 }
+
+// OnLargeMessage is the `urpc.Client.OnLargeMessage` of calls to a sandbox.
+// Must be set before the first call to a sandbox.
+var OnLargeMessage func()
 
 // Sandbox wraps a sandbox process.
 //
@@ -1073,6 +1078,7 @@ func (s *Sandbox) sandboxConnect() (*urpc.Client, error) {
 		return nil, s.connError(err)
 	}
 	conn.CheckFiles = checkNotDirectories
+	conn.OnLargeMessage = OnLargeMessage
 	return conn, nil
 }
 
@@ -1720,7 +1726,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		}
 		return err
 	}
-	s.OriginalOOMScoreAdj, err = specutils.GetOOMScoreAdj(cmd.Process.Pid)
+	s.OriginalOOMScoreAdj, err = oomscore.Get(cmd.Process.Pid)
 	if err != nil {
 		return err
 	}

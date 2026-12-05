@@ -101,3 +101,27 @@ func BenchmarkGoogleLogging(b *testing.B) {
 		bl.Debugf("hello %d, %d, %d", 1, 2, 3)
 	}
 }
+
+func TestStacksUpTo(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		maxBytes int
+		wantCut  bool
+	}{
+		{name: "below default size", maxBytes: 100, wantCut: true},
+		{name: "fits", maxBytes: maxStackSize, wantCut: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := StacksUpTo(false, tc.maxBytes)
+			if cut := strings.HasSuffix(string(got), stacksTruncatedNote); cut != tc.wantCut {
+				t.Fatalf("got truncated %t, want %t", cut, tc.wantCut)
+			}
+			if tc.wantCut && len(got) != tc.maxBytes+len(stacksTruncatedNote) {
+				t.Errorf("got %d bytes, want %d", len(got), tc.maxBytes+len(stacksTruncatedNote))
+			}
+			if !strings.HasPrefix(string(got), "goroutine ") {
+				t.Errorf("got stacks that start with %q, want %q", got[:min(len(got), 20)], "goroutine ")
+			}
+		})
+	}
+}

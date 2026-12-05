@@ -16,14 +16,18 @@ package boot
 
 import (
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/urpc"
 )
+
+// maxStacksBytes leaves room in `urpc.MaxMessageBytes` for the JSON encoding of
+// the stacks, which makes them about 5% larger.
+const maxStacksBytes = urpc.MaxMessageBytes - urpc.MaxMessageBytes/16
 
 type debug struct {
 }
 
 // Stacks collects all sandbox stacks and copies them to 'stacks'.
 func (*debug) Stacks(_ *struct{}, stacks *string) error {
-	buf := log.Stacks(true)
-	*stacks = string(buf)
+	*stacks = string(log.StacksUpTo(true, maxStacksBytes))
 	return nil
 }
