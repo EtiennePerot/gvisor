@@ -202,6 +202,10 @@ type filesystem struct {
 	// if the filesystem of any layer detaches the LandlockObjects of deleted
 	// files before a checkpoint. landlockDetachDeleted is immutable.
 	landlockDetachDeleted bool
+
+	// restoredDentries holds live dentries decoded during state.Load until
+	// CompleteRestore drains it.
+	restoredDentries []*dentry `state:"nosave"`
 }
 
 func layerStackDepth(vd vfs.VirtualDentry) int {
@@ -849,7 +853,7 @@ type dentry struct {
 	// dirMu.
 	dirMu    dirMutex `state:"nosave"`
 	children map[string]*dentry
-	dirents  []vfs.Dirent
+	dirents  []vfs.Dirent `state:"nosave"`
 
 	// upperVD and lowerVDs are the files from the overlay filesystem's layers
 	// that comprise the file on the overlay filesystem.

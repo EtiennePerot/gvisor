@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1438,6 +1439,157 @@ func TestCheckpointRestoreInodeNumbers(t *testing.T) {
 	}
 	if !bytes.Equal(before, after) {
 		t.Errorf("device and inode numbers changed across restore: before %q, after %q", before, after)
+	}
+}
+
+// TestCheckpointRestoreOverlayInodeNumbers checks that restored overlay
+// dentries refresh cached layer identities and re-key dirInoCache when host
+// file and directory inodes shift between checkpoint and restore.
+func TestCheckpointRestoreOverlayInodeNumbers(t *testing.T) {
+	dir := makeTempDir(t, "checkpoint-overlay-ino")
+	src := filepath.Join(dir, "src")
+	hostA := filepath.Join(src, "a")
+	hostB := filepath.Join(src, "b")
+	hostDirA := filepath.Join(src, "dirA")
+	hostDirSub := filepath.Join(src, "dirA", "sub")
+	hostDirTmp := filepath.Join(src, "dirTmp")
+	for _, d := range []string{src, hostDirA, hostDirTmp} {
+		if err := os.Mkdir(d, 0777); err != nil {
+			t.Fatalf("os.Mkdir(%q) failed: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(hostA, []byte("aa\n"), 0666); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", hostA, err)
+	}
+	if err := os.WriteFile(hostB, []byte("bb\n"), 0666); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", hostB, err)
+	}
+
+	hostIno := func(p string) uint64 {
+		t.Helper()
+		var st unix.Stat_t
+		if err := unix.Stat(p, &st); err != nil {
+			t.Fatalf("unix.Stat(%q) failed: %v", p, err)
+		}
+		return st.Ino
+	}
+	rename := func(oldPath, newPath string) {
+		t.Helper()
+		if err := os.Rename(oldPath, newPath); err != nil {
+			t.Fatalf("os.Rename(%q, %q) failed: %v", oldPath, newPath, err)
+		}
+	}
+	oldHostInoA := hostIno(hostA)
+	oldHostInoB := hostIno(hostB)
+	oldHostInoDirA := hostIno(hostDirA)
+
+	dst := filepath.Join(dir, "mnt")
+	ready := filepath.Join(testutil.TmpDir(), "overlay-ino-ready")
+	guestA := filepath.Join(dst, "a")
+	guestB := filepath.Join(dst, "b")
+	guestDirA := filepath.Join(dst, "dirA")
+	guestDirSub := filepath.Join(dst, "dirA", "sub")
+
+	spec, conf := sleepSpecConf(t)
+	conf.InodeNumbers = config.InodeNumbersPassthrough
+	if err := conf.Overlay2.Set("all:memory"); err != nil {
+		t.Fatalf("Overlay2.Set failed: %v", err)
+	}
+	// Keep both a lower regular file and a lower directory open across
+	// checkpoint, and write a non-empty ready file once the FDs are open.
+	spec.Process.Args = []string{"/bin/sh", "-c", fmt.Sprintf("exec 3<%q; exec 4<%q; echo ok > %q; exec sleep 1000", guestA, guestDirA, ready)}
+	spec.Mounts = append(spec.Mounts, specs.Mount{Destination: dst, Source: src, Type: "bind"})
+
+	bundleDir := setupBundle(t, conf, spec)
+	cont := startContainer(t, conf, spec, bundleDir, nil)
+	waitForGuestFiles(t, conf, cont, ready)
+	statGuest := func(c *Container, args ...string) string {
+		t.Helper()
+		out, err := executeCombinedOutput(conf, c, nil, "/usr/bin/stat", args...)
+		if err != nil {
+			t.Fatalf("stat %v failed: %v (out=%q)", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	beforeDirA := statGuest(cont, "-c", "%i", guestDirA)
+	// Enumerate guestDirA before checkpoint to prime overlay.dentry.dirents so
+	// post-restore find verifies cached dirents are not preserved across S/R.
+	if out, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/find", guestDirA); err != nil {
+		t.Fatalf("find %q before checkpoint failed: %v (out=%q)", guestDirA, err, out)
+	}
+
+	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+		t.Fatalf("error checkpointing container: %v", err)
+	}
+	cont.Destroy()
+
+	// Swap hostA <-> hostB (so hostB takes hostA's exact old host inode) and
+	// move the old hostDirA to hostDirA/sub while giving hostDirA a fresh
+	// directory (so hostDirA/sub takes hostDirA's exact old host inode, causing
+	// `find` to report a filesystem loop if overlay.dirInoCache is stale).
+	tmpSwap := filepath.Join(src, ".swap")
+	rename(hostA, tmpSwap)
+	rename(hostB, hostA)
+	rename(tmpSwap, hostB)
+	if got := hostIno(hostA); got != oldHostInoB {
+		t.Fatalf("swapped hostA ino = %d, want %d", got, oldHostInoB)
+	}
+	if got := hostIno(hostB); got != oldHostInoA {
+		t.Fatalf("swapped hostB ino = %d, want %d", got, oldHostInoA)
+	}
+	rename(hostDirA, tmpSwap)
+	rename(hostDirTmp, hostDirA)
+	rename(tmpSwap, hostDirSub)
+	if got := hostIno(hostDirSub); got != oldHostInoDirA {
+		t.Fatalf("moved hostDirA/sub ino = %d, want %d", got, oldHostInoDirA)
+	}
+
+	cont2 := newContainer(t, conf, spec, bundleDir, func(args *Args) { args.ID = cont.ID })
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring container: %v", err)
+	}
+
+	wantInoA := strconv.FormatUint(oldHostInoB, 10)
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "stat", path: guestA},
+		{name: "fstat", path: "/proc/1/fd/3"},
+	} {
+		if got := statGuest(cont2, "-L", "-c", "%i", tc.path); got != wantInoA {
+			t.Errorf("%s(%q) after restore = %q, want new host ino %q (old was %d)", tc.name, tc.path, got, wantInoA, oldHostInoA)
+		}
+	}
+
+	wantInoB := strconv.FormatUint(oldHostInoA, 10)
+	if got := statGuest(cont2, "-c", "%i", guestB); got != wantInoB {
+		t.Errorf("stat(%q) after restore = %q, want %q", guestB, got, wantInoB)
+	}
+	devA := statGuest(cont2, "-c", "%d", guestA)
+	devB := statGuest(cont2, "-c", "%d", guestB)
+	if devA != devB {
+		t.Errorf("stat(%q) dev = %q != stat(%q) dev = %q", guestA, devA, guestB, devB)
+	}
+
+	afterDirA := statGuest(cont2, "-c", "%i", guestDirA)
+	afterDirAFD := statGuest(cont2, "-L", "-c", "%i", "/proc/1/fd/4")
+	afterDirSub := statGuest(cont2, "-c", "%i", guestDirSub)
+	if afterDirA != beforeDirA {
+		t.Errorf("open overlay dirA inode changed across restore: got %q, want %q", afterDirA, beforeDirA)
+	}
+	if afterDirAFD != beforeDirA {
+		t.Errorf("fstat(dirA) after restore = %q, want %q", afterDirAFD, beforeDirA)
+	}
+	if afterDirSub == afterDirA {
+		t.Errorf("overlay dirA/sub collided with dirA inode %q", afterDirA)
+	}
+
+	findOutput, err := executeCombinedOutput(conf, cont2, nil, "/usr/bin/find", dst)
+	if err != nil {
+		t.Errorf("find %q after restore failed: %v (out=%q)", dst, err, findOutput)
+	} else if !slices.Contains(strings.Split(strings.TrimSpace(string(findOutput)), "\n"), guestDirSub) {
+		t.Errorf("find %q after restore did not list %q (out=%q)", dst, guestDirSub, findOutput)
 	}
 }
 

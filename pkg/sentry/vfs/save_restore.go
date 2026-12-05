@@ -15,8 +15,10 @@
 package vfs
 
 import (
+	"cmp"
 	goContext "context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -95,6 +97,15 @@ type LandlockDetachingFilesystemImpl interface {
 	LandlockStackDepth() int
 }
 
+// FilesystemImplStackDepth is an optional extension to FilesystemImpl for
+// stacked filesystems layered over other filesystems.
+type FilesystemImplStackDepth interface {
+	// StackDepth returns the stacking depth of this filesystem: 0 for
+	// unstacked filesystems, and strictly greater than the StackDepth of each
+	// underlying filesystem for stacked filesystems.
+	StackDepth() int
+}
+
 // PrepareSave prepares all filesystems for serialization.
 func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
 	fss := vfs.GetFilesystems()
@@ -166,6 +177,13 @@ func (vfs *VirtualFilesystem) BeforeResume(ctx context.Context) {
 	}
 }
 
+func filesystemStackDepth(fs *Filesystem) int {
+	if sd, ok := fs.impl.(FilesystemImplStackDepth); ok {
+		return sd.StackDepth()
+	}
+	return 0
+}
+
 // CompleteRestore completes restoration from checkpoint for all filesystems
 // after deserialization.
 func (vfs *VirtualFilesystem) CompleteRestore(ctx context.Context, opts *CompleteRestoreOptions) error {
@@ -175,6 +193,12 @@ func (vfs *VirtualFilesystem) CompleteRestore(ctx context.Context, opts *Complet
 			fs.DecRef(ctx)
 		}
 	}()
+	// Restore filesystems in ascending stacking depth so lower-layer
+	// filesystems complete restore before stacked filesystems (such as
+	// overlayfs) layered over them.
+	slices.SortFunc(fss, func(a, b *Filesystem) int {
+		return cmp.Compare(filesystemStackDepth(a), filesystemStackDepth(b))
+	})
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.CompleteRestore(ctx, *opts); err != nil {
