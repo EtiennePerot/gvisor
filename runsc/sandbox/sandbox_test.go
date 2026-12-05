@@ -27,6 +27,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	controlserver "gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
@@ -732,8 +733,20 @@ func TestMountDirectory(t *testing.T) {
 
 	dir := t.TempDir()
 	err = s.Mount("cid", "erofs", dir, "/mnt")
-	if want := "cannot pass directory"; err == nil || !strings.Contains(err.Error(), want) {
+	if want := "not a regular file"; err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("Mount(%q) = %v, want an error containing %q", dir, err, want)
+	}
+	// Mount refuses the directory before the control client does, so send
+	// one to the control client directly.
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		t.Fatalf("os.Open(%q) failed: %v", dir, err)
+	}
+	defer dirFile.Close()
+	args := sentryapi.MountArgs{ContainerID: "cid", Source: dir, Destination: "/mnt", FsType: "erofs", FilePayload: urpc.FilePayload{Files: []*os.File{dirFile}}}
+	err = s.call(sentryapi.ContMgrMount, &args, nil)
+	if want := "cannot pass directory"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("control call with directory %q = %v, want an error containing %q", dir, err, want)
 	}
 	select {
 	case n := <-mountFiles:

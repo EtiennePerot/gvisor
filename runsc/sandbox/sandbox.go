@@ -3512,7 +3512,7 @@ func (s *Sandbox) Mount(cid, fstype, src, dest string) error {
 	var files []*os.File
 	switch fstype {
 	case "erofs":
-		if imageFile, err := os.Open(src); err != nil {
+		if imageFile, err := specutils.OpenRegularFile(src); err != nil {
 			return fmt.Errorf("opening %s: %v", src, err)
 		} else {
 			files = append(files, imageFile)

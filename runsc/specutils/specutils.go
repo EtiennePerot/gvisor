@@ -19,6 +19,7 @@ package specutils
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -649,6 +650,33 @@ func IsGoferMount(m specs.Mount) bool {
 // IsErofsMount returns true if the given mount can be mounted as EROFS.
 func IsErofsMount(m specs.Mount) bool {
 	return m.Type == "erofs"
+}
+
+// OpenRegularFile opens the regular file at path for reading. It checks the
+// file's type through an O_PATH FD first, so a FIFO can't block the open and a
+// device node's driver never runs.
+func OpenRegularFile(path string) (*os.File, error) {
+	p, err := os.OpenFile(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer p.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(p.Fd()), &st); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	// Check the type bits themselves, because Linux reports none for pidfds
+	// and other anonymous inodes, and os.FileMode.IsRegular accepts that.
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode: %#o)", st.Mode)}
+	}
+	// Reopening through the O_PATH FD opens the file that was checked, even if
+	// path now names another file.
+	f, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", p.Fd()))
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: errors.Unwrap(err)}
+	}
+	return f, nil
 }
 
 // HasMountConfig returns true if the given mount has an associated GoferMountConf.

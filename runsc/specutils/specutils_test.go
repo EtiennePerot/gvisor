@@ -1796,3 +1796,63 @@ func TestApplyResolvedMounts(t *testing.T) {
 		})
 	}
 }
+
+// TestOpenRegularFile checks that OpenRegularFile opens only regular files, and
+// fails on other types without blocking.
+func TestOpenRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "image.erofs")
+	if err := os.WriteFile(file, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := unix.Mkfifo(fifo, 0644); err != nil {
+		t.Fatal(err)
+	}
+	pidfd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(pidfd)
+	eventfd, err := unix.Eventfd(0, unix.EFD_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(eventfd)
+	for _, tc := range []struct {
+		name string
+		path string
+		ok   bool
+	}{
+		{name: "regular file", path: file, ok: true},
+		{name: "symlink to regular file", path: link, ok: true},
+		{name: "directory", path: dir},
+		// Opening a FIFO for reading blocks until a writer opens it.
+		{name: "FIFO", path: fifo},
+		{name: "character device", path: os.DevNull},
+		// Linux reports no file type for anonymous inodes.
+		{name: "pidfd", path: fmt.Sprintf("/proc/self/fd/%d", pidfd)},
+		{name: "eventfd", path: fmt.Sprintf("/proc/self/fd/%d", eventfd)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := OpenRegularFile(tc.path)
+			if !tc.ok {
+				if want := "open " + tc.path + ": not a regular file"; err == nil || !strings.HasPrefix(err.Error(), want) {
+					t.Fatalf("OpenRegularFile(%q): %v, want an error starting with %q", tc.path, err, want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("OpenRegularFile(%q): %v", tc.path, err)
+			}
+			defer f.Close()
+			if got, err := io.ReadAll(f); err != nil || string(got) != "data" {
+				t.Errorf("reading OpenRegularFile(%q) = %q, %v, want %q", tc.path, got, err, "data")
+			}
+		})
+	}
+}
