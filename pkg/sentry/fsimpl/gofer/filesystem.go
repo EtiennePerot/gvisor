@@ -2069,6 +2069,18 @@ func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool)
 	genericWalkAncestors(fs, d.Impl().(*dentry), visit)
 }
 
+// CachedChild implements vfs.FilesystemImpl.CachedChild.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	parent := d.Impl().(*dentry)
+	parent.childrenMu.Lock()
+	defer parent.childrenMu.Unlock()
+	child := parent.children[name]
+	if child == nil || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
+}
+
 type mopt struct {
 	key   string
 	value any

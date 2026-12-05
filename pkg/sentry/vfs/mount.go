@@ -1546,34 +1546,65 @@ retry:
 // PathPts returns the file named "pts" in the directory that contains the
 // file at vd, reached through vd.Mount(), after following any mounts stacked
 // on it. It takes references on the returned VirtualDentry. It does not follow
-// a symbolic link at "pts". If vd is the root of its mount, PathPts returns
-// ENOENT.
+// a symbolic link at "pts". If vd is the root of its mount, or if the
+// directory is not reachable from the root of vd.Mount() (because the file was
+// moved out of a bind mount's subtree), PathPts returns ENOENT.
+//
+// If a filesystem is mounted on "pts", PathPts finds it through the dentry
+// that the directory's filesystem holds for "pts", without looking "pts" up,
+// so it checks no permissions and sends no request to a filesystem server:
+// the caller need not be able to search the directory. Otherwise, PathPts
+// looks "pts" up with creds.
 //
 // PathPts is analogous to Linux's fs/namei.c:path_pts().
 //
 // Preconditions: The caller holds references on vd.
 func (vfs *VirtualFilesystem) PathPts(ctx context.Context, creds *auth.Credentials, vd VirtualDentry) (VirtualDentry, error) {
-	if vd.dentry == vd.mount.root {
+	root := vd.mount.root
+	if vd.dentry == root {
 		return VirtualDentry{}, linuxerr.ENOENT
 	}
 	var parent *Dentry
+	reachable := false
 	first := true
 	vd.mount.fs.impl.WalkAncestors(vd.dentry, func(d *Dentry) bool {
 		if first {
 			first = false
 			return true
 		}
-		if d.TryIncRef() {
+		if parent == nil {
+			if !d.TryIncRef() {
+				return false
+			}
 			parent = d
 		}
-		return false
+		if d == root {
+			reachable = true
+			return false
+		}
+		return true
 	})
 	if parent == nil {
+		return VirtualDentry{}, linuxerr.ENOENT
+	}
+	if !reachable {
+		parent.DecRef(ctx)
 		return VirtualDentry{}, linuxerr.ENOENT
 	}
 	vd.mount.IncRef()
 	dir := VirtualDentry{mount: vd.mount, dentry: parent}
 	defer dir.DecRef(ctx)
+	if pts := vd.mount.fs.impl.CachedChild(parent, "pts"); pts != nil {
+		var mnt *Mount
+		if pts.isMounted() {
+			mnt = vfs.getMountAt(ctx, vd.mount, pts)
+		}
+		pts.DecRef(ctx)
+		if mnt != nil {
+			mnt.root.IncRef()
+			return VirtualDentry{mount: mnt, dentry: mnt.root}, nil
+		}
+	}
 	return vfs.GetDentryAt(ctx, creds, &PathOperation{
 		Root:  dir,
 		Start: dir,

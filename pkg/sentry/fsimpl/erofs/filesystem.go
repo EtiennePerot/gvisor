@@ -528,6 +528,18 @@ func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool)
 	genericWalkAncestors(fs, d.Impl().(*dentry), visit)
 }
 
+// CachedChild implements vfs.FilesystemImpl.CachedChild.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	parent := d.Impl().(*dentry)
+	parent.dirMu.RLock()
+	defer parent.dirMu.RUnlock()
+	child := parent.childMap[name]
+	if child == nil || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
+}
+
 // MountOptions implements vfs.FilesystemImpl.MountOptions.
 func (fs *filesystem) MountOptions() string {
 	return fs.mopts

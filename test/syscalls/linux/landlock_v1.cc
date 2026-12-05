@@ -4035,6 +4035,47 @@ TEST(LandlockV1Test, FailedOverlayCreationLeavesNoWorkDirectory) {
       << "exit status " << status;
 }
 
+TEST(LandlockV1Test, TiocgptpeerViaBindMountedPtmxNeedsNoSearchOnParent) {
+  // This needs no domain: TIOCGPTPEER finds "pts" beside the ptmx it was
+  // opened through without checking search permission on their directory.
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) == 0);
+    const std::string dir = JoinPath(root.path(), "dir");
+    const std::string pts = JoinPath(dir, "pts");
+    const std::string ptmx = JoinPath(dir, "ptmx");
+    TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0);
+    TEST_PCHECK(mkdir(pts.c_str(), 0755) == 0);
+    TEST_PCHECK(mount("devpts", pts.c_str(), "devpts", 0,
+                      "newinstance,ptmxmode=0666") == 0);
+    int fd = open(ptmx.c_str(), O_CREAT | O_WRONLY, 0666);
+    TEST_PCHECK(fd >= 0);
+    close(fd);
+    TEST_PCHECK(mount(JoinPath(pts, "ptmx").c_str(), ptmx.c_str(), nullptr,
+                      MS_BIND, nullptr) == 0);
+    int master = open(ptmx.c_str(), O_RDWR | O_NOCTTY);
+    TEST_PCHECK(master >= 0);
+    int unlock = 0;
+    TEST_PCHECK(ioctl(master, TIOCSPTLCK, &unlock) == 0);
+    // The caller may not search the directory that holds ptmx and pts.
+    TEST_PCHECK(chmod(dir.c_str(), 0) == 0);
+    TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+    TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_READ_SEARCH, false));
+    struct stat st;
+    TEST_PCHECK(stat(pts.c_str(), &st) != 0 && errno == EACCES);
+    int replica = ioctl(master, TIOCGPTPEER, O_RDWR | O_NOCTTY);
+    _exit(ClassifyErrno(replica < 0 ? -1 : 0));
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrOk)
+      << "exit status " << status;
+}
+
 }  // namespace
 }  // namespace testing
 

@@ -326,6 +326,11 @@ func (fs *anonFilesystem) WalkAncestors(d *Dentry, visit func(*Dentry) bool) {
 	visit(d)
 }
 
+// CachedChild implements FilesystemImpl.CachedChild.
+func (fs *anonFilesystem) CachedChild(d *Dentry, name string) *Dentry {
+	return nil
+}
+
 // LandlockCheckedOps implements LandlockCheckingFilesystemImpl.LandlockCheckedOps.
 // anonfs performs none of the path operations that Landlock checks, so it
 // declares all of them.

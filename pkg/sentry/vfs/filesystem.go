@@ -577,6 +577,15 @@ type FilesystemImpl interface {
 	// Preconditions: d is a dentry of this filesystem.
 	WalkAncestors(d *Dentry, visit func(*Dentry) bool)
 
+	// CachedChild returns the child named name of the directory d if this
+	// filesystem holds a dentry for it in memory, and takes a reference on
+	// it. Otherwise, it returns nil. CachedChild checks no permissions,
+	// performs no I/O, and does not revalidate the child. A dentry that a
+	// Mount uses as its mount point is always held in memory.
+	//
+	// Preconditions: d is a dentry of this filesystem.
+	CachedChild(d *Dentry, name string) *Dentry
+
 	// MountOptions returns mount options for the current filesystem. This
 	// should only return options specific to the filesystem (i.e. don't return
 	// "ro", "rw", etc). Options should be returned as a comma-separated string,

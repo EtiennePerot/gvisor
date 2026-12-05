@@ -16,11 +16,15 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/fuse.h>
+#include <linux/prctl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -40,6 +44,7 @@
 #include "test/util/cleanup.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -456,6 +461,79 @@ TEST(LandlockV1FuseTest, RenameLookupEexistReturnsEexist) {
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrExist)
         << "exit status " << status;
   }
+}
+
+TEST(LandlockV1FuseTest, TiocgptpeerViaBindMountedPtmxOnFuseOwnedByCaller) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // The FUSE server below is a process of this test.
+  SKIP_IF(IsRunningWithSaveRestore());
+  // Without allow_other, only tasks whose IDs match the mount's owner may use
+  // a FUSE mount. The mount below is owned by a group other than root's, and
+  // the test runs as that group.
+  constexpr gid_t kGid = 65534;
+  const int mapped = ASSERT_NO_ERRNO_AND_VALUE(
+      InForkedProcess([] { _exit(setresgid(kGid, kGid, kGid) == 0 ? 0 : 1); }));
+  SKIP_IF(!WIFEXITED(mapped) || WEXITSTATUS(mapped) != 0);
+  const TempPath mnt = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(setresgid(kGid, kGid, kGid) == 0);
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    const int fuse_fd = open("/dev/fuse", O_RDWR | O_CLOEXEC);
+    TEST_PCHECK(fuse_fd >= 0);
+    const std::string opts = absl::StrCat(
+        "fd=", fuse_fd, ",user_id=0,group_id=", kGid, ",rootmode=40000");
+    TEST_PCHECK(mount("fuse", mnt.path().c_str(), "fuse", MS_NODEV | MS_NOSUID,
+                      opts.c_str()) == 0);
+    // The server exits when this process does, even if a check below fails.
+    const pid_t self = getpid();
+    const pid_t server = fork();
+    if (server == 0) {
+      TEST_PCHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0);
+      if (getppid() != self) {
+        _exit(0);
+      }
+      ServeFuse(
+          fuse_fd,
+          [](uint64_t parent, const char* name, fuse_entry_out* out) -> int {
+            uint64_t node = 0;
+            mode_t mode = S_IFDIR | 0755;
+            if (parent == 1 && strcmp(name, "dir") == 0) {
+              node = 2;
+            } else if (parent == 2 && strcmp(name, "pts") == 0) {
+              node = 3;
+            } else if (parent == 2 && strcmp(name, "ptmx") == 0) {
+              node = 4;
+              mode = S_IFREG | 0666;
+            } else {
+              return ENOENT;
+            }
+            *out = {.nodeid = node, .entry_valid = 60, .attr_valid = 60};
+            out->attr = {.ino = node, .mode = mode, .nlink = 1};
+            return 0;
+          });
+    }
+    TEST_PCHECK(server >= 0);
+    close(fuse_fd);
+    const std::string pts = JoinPath(mnt.path(), "dir/pts");
+    const std::string ptmx = JoinPath(mnt.path(), "dir/ptmx");
+    TEST_PCHECK(mount("devpts", pts.c_str(), "devpts", 0,
+                      "newinstance,ptmxmode=0666") == 0);
+    TEST_PCHECK(mount(JoinPath(pts, "ptmx").c_str(), ptmx.c_str(), nullptr,
+                      MS_BIND, nullptr) == 0);
+    int master = open(ptmx.c_str(), O_RDWR | O_NOCTTY);
+    TEST_PCHECK(master >= 0);
+    int unlock = 0;
+    TEST_PCHECK(ioctl(master, TIOCSPTLCK, &unlock) == 0);
+    const int rc = ClassifyErrno(ioctl(master, TIOCGPTPEER, O_RDWR | O_NOCTTY));
+    kill(server, SIGKILL);
+    TEST_PCHECK(waitpid(server, nullptr, 0) == server);
+    _exit(rc);
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrOk)
+      << "exit status " << status;
 }
 
 }  // namespace
