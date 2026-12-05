@@ -269,3 +269,39 @@ func TestRulesExtraRules(t *testing.T) {
 		t.Fatalf("Rules().Has(%d) = false, want true", extraSyscall)
 	}
 }
+
+func TestRulesProxyModeExtraFilters(t *testing.T) {
+	const extraSyscall = uintptr(123456)
+	saved := proxyModeExtraFilters
+	t.Cleanup(func() { proxyModeExtraFilters = saved })
+
+	for _, test := range []struct {
+		name      string
+		extra     func() seccomp.SyscallRules
+		wantProxy bool
+	}{
+		{
+			// Checks that rules() works when the hook is unset.
+			name: "nil",
+		},
+		{
+			name: "set",
+			extra: func() seccomp.SyscallRules {
+				return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+					extraSyscall: seccomp.MatchAll{},
+				})
+			},
+			wantProxy: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			proxyModeExtraFilters = test.extra
+			if rules, _ := Rules(Options{Mode: ProxyMode}); rules.Has(extraSyscall) != test.wantProxy {
+				t.Errorf("Rules(Mode: ProxyMode).Has(%d) = %t, want %t", extraSyscall, !test.wantProxy, test.wantProxy)
+			}
+			if rules, _ := Rules(Options{Mode: PasstMode}); rules.Has(extraSyscall) {
+				t.Errorf("Rules(Mode: PasstMode).Has(%d) = true, want false", extraSyscall)
+			}
+		})
+	}
+}
