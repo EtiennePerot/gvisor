@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <signal.h>
+#include <stdio.h>
 
 #include <cstddef>
 #include <initializer_list>
@@ -26,48 +28,59 @@ namespace gvisor {
 namespace testing {
 namespace {
 
-constexpr struct {
+struct Allocator {
   void* (*allocate)(size_t);
   void (*deallocate)(void*) noexcept;
   const char* name;
-} kAllocators[] = {
+};
+
+constexpr Allocator kAllocators[] = {
     {::operator new, ::operator delete, "scalar"},
     {::operator new[], ::operator delete[], "array"},
 };
 
+constexpr Allocator kNothrowAllocators[] = {
+    {[](size_t size) { return ::operator new(size, std::nothrow); },
+     ::operator delete, "nothrow scalar"},
+    {[](size_t size) { return ::operator new[](size, std::nothrow); },
+     ::operator delete[], "nothrow array"},
+};
+
 TEST(ErrnoSafeAllocatorTest, PreservesErrno) {
-  for (const auto& allocator : kAllocators) {
-    SCOPED_TRACE(allocator.name);
-    for (const size_t size : {0, 1}) {
-      SCOPED_TRACE(size);
-      errno = EBUSY;
-      void* ptr = allocator.allocate(size);
-      const int allocation_errno = errno;
-      ASSERT_NE(ptr, nullptr);
-      errno = ENOTTY;
-      allocator.deallocate(ptr);
-      const int deallocation_errno = errno;
-      EXPECT_EQ(allocation_errno, EBUSY);
-      EXPECT_EQ(deallocation_errno, ENOTTY);
+  for (const auto* allocators : {&kAllocators, &kNothrowAllocators}) {
+    for (const Allocator& allocator : *allocators) {
+      SCOPED_TRACE(allocator.name);
+      for (const size_t size : {0, 1}) {
+        SCOPED_TRACE(size);
+        errno = EBUSY;
+        void* ptr = allocator.allocate(size);
+        const int allocation_errno = errno;
+        ASSERT_NE(ptr, nullptr);
+        errno = ENOTTY;
+        allocator.deallocate(ptr);
+        const int deallocation_errno = errno;
+        EXPECT_EQ(allocation_errno, EBUSY);
+        EXPECT_EQ(deallocation_errno, ENOTTY);
+      }
     }
   }
 }
 
-TEST(ErrnoSafeAllocatorTest, ThrowsOnFailure) {
+TEST(ErrnoSafeAllocatorTest, NothrowReturnsNullWithoutNewHandler) {
   const auto previous = std::set_new_handler(nullptr);
   const Cleanup restore_handler([previous] { std::set_new_handler(previous); });
   volatile size_t size = std::numeric_limits<size_t>::max();
-  for (const auto& allocator : kAllocators) {
+  for (const Allocator& allocator : kNothrowAllocators) {
     SCOPED_TRACE(allocator.name);
-    EXPECT_THROW(allocator.allocate(size), std::bad_alloc);
+    EXPECT_EQ(allocator.allocate(size), nullptr);
   }
 }
 
-TEST(ErrnoSafeAllocatorTest, RetriesAfterNewHandlerReturns) {
+TEST(ErrnoSafeAllocatorTest, NothrowRetriesAfterNewHandlerReturns) {
   const auto previous = std::set_new_handler(nullptr);
   const Cleanup restore_handler([previous] { std::set_new_handler(previous); });
   volatile size_t size = std::numeric_limits<size_t>::max();
-  for (const auto& allocator : kAllocators) {
+  for (const Allocator& allocator : kNothrowAllocators) {
     SCOPED_TRACE(allocator.name);
     static int calls;
     calls = 0;
@@ -76,8 +89,41 @@ TEST(ErrnoSafeAllocatorTest, RetriesAfterNewHandlerReturns) {
         std::set_new_handler(nullptr);
       }
     });
-    EXPECT_THROW(allocator.allocate(size), std::bad_alloc);
+    EXPECT_EQ(allocator.allocate(size), nullptr);
     EXPECT_EQ(calls, 2);
+  }
+}
+
+TEST(ErrnoSafeAllocatorDeathTest, AbortsWithoutNewHandler) {
+  const auto previous = std::set_new_handler(nullptr);
+  const Cleanup restore_handler([previous] { std::set_new_handler(previous); });
+  volatile size_t size = std::numeric_limits<size_t>::max();
+  for (const Allocator& allocator : kAllocators) {
+    SCOPED_TRACE(allocator.name);
+    EXPECT_EXIT(allocator.allocate(size), ::testing::KilledBySignal(SIGABRT),
+                "errno_safe_allocator: out of memory");
+  }
+}
+
+TEST(ErrnoSafeAllocatorDeathTest, RetriesAfterNewHandlerReturns) {
+  const auto previous = std::set_new_handler(nullptr);
+  const Cleanup restore_handler([previous] { std::set_new_handler(previous); });
+  volatile size_t size = std::numeric_limits<size_t>::max();
+  for (const Allocator& allocator : kAllocators) {
+    SCOPED_TRACE(allocator.name);
+    static int calls;
+    calls = 0;
+    // The new handler runs in the death test child process, so it reports the
+    // second call on stderr.
+    std::set_new_handler([] {
+      if (++calls == 2) {
+        fputs("second new handler call\n", stderr);
+        std::set_new_handler(nullptr);
+      }
+    });
+    EXPECT_EXIT(allocator.allocate(size), ::testing::KilledBySignal(SIGABRT),
+                "second new handler call\n"
+                "errno_safe_allocator: out of memory");
   }
 }
 
