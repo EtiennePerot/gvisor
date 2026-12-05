@@ -1,6 +1,7 @@
 """Go rules."""
 
 load("@bazel_gazelle//:def.bzl", _gazelle = "gazelle")
+load("@bazel_lib//lib:run_binary.bzl", _run_binary = "run_binary")
 load("@io_bazel_rules_go//go:def.bzl", "GoArchive", "GoInfo", "GoLibrary", _go_binary = "go_binary", _go_context = "go_context", _go_library = "go_library", _go_path = "go_path", _go_reset_target = "go_reset_target", _go_rule = "go_rule", _go_test = "go_test")
 load("@io_bazel_rules_go//proto:def.bzl", _go_grpc_library = "go_grpc_library", _go_proto_library = "go_proto_library")
 load("//tools/bazeldefs:defs.bzl", "select_arch", "select_system")
@@ -9,6 +10,7 @@ gazelle = _gazelle
 
 go_reset_target = _go_reset_target
 go_cov = native.genrule
+go_export = _run_binary
 cov_available = True
 
 def _go_source_export_config(_settings, _attr):
