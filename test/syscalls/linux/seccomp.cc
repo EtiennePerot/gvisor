@@ -647,6 +647,35 @@ TEST(SeccompTest, FilterChecksEnterStopNegativeSyscall) {
       << "status " << status;
 }
 
+TEST(SeccompTest, EnterStopNegativeSyscallIsSkippedAfterFilterAllows) {
+  // A skipped syscall returns the value that the tracer set in rax.
+  constexpr int64_t kSkippedResult = 42;
+  pid_t const pid = fork();
+  if (pid == 0) {
+    TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+    ApplySeccompFilter(kFilteredSyscall, SECCOMP_RET_ERRNO | EPERM);
+    TEST_PCHECK(raise(SIGSTOP) == 0);
+    ExitWithSyscallResult(RawSyscall(SYS_getppid, 0, 0), kSkippedResult);
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  int status;
+  ASSERT_NO_FATAL_FAILURE(TraceUntilExit(
+      pid, PTRACE_O_TRACESYSGOOD, PTRACE_SYSCALL, SIGTRAP | 0x80,
+      [&] {
+        struct user_regs_struct regs = {};
+        EXPECT_THAT(ptrace(PTRACE_GETREGS, pid, 0, &regs), SyscallSucceeds());
+        if (regs.orig_rax == SYS_getppid) {
+          regs.orig_rax = static_cast<uint64_t>(-1);
+          regs.rax = kSkippedResult;
+          EXPECT_THAT(ptrace(PTRACE_SETREGS, pid, 0, &regs), SyscallSucceeds());
+        }
+        return true;
+      },
+      &status));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "status " << status;
+}
+
 #endif  // defined(__x86_64__)
 
 TEST(SeccompTest, RetErrnoReturnsErrno) {

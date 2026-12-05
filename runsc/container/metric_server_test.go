@@ -808,44 +808,43 @@ func TestMetricServerDoesNotExportZeroValueCounters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error finding test_app: %v", err)
 	}
-	unimpl1Spec := testutil.NewSpecWithArgs("sh", "-c", fmt.Sprintf("%s syscall --syscall=1337; sleep 1h", app))
-	unimpl1Conf := te.applyConf(testutil.TestConfig(t))
-	unimpl1Bundle, cleanup, err := testutil.SetupBundleDir(unimpl1Spec)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
+	// startUnimpl starts a container that calls the unimplemented syscall
+	// sysno once. The caller must call the returned cleanup function.
+	startUnimpl := func(sysno uintptr) (*Container, func()) {
+		t.Helper()
+		spec := testutil.NewSpecWithArgs("sh", "-c", fmt.Sprintf("%s syscall --syscall=%d; sleep 1h", app, uint64(sysno)))
+		conf := te.applyConf(testutil.TestConfig(t))
+		bundle, cleanup, err := testutil.SetupBundleDir(spec)
+		if err != nil {
+			t.Fatalf("error setting up container: %v", err)
+		}
+		cont, err := New(conf, Args{
+			ID:        testutil.RandomContainerID(),
+			Spec:      spec,
+			BundleDir: bundle,
+		})
+		if err != nil {
+			cleanup()
+			t.Fatalf("error creating container for syscall %d: %v", int(sysno), err)
+		}
+		destroy := func() {
+			cont.Destroy()
+			cleanup()
+		}
+		if err := cont.Start(conf); err != nil {
+			destroy()
+			t.Fatalf("Cannot start container for syscall %d: %v", int(sysno), err)
+		}
+		return cont, destroy
 	}
-	defer cleanup()
-	unimpl2Spec := testutil.NewSpecWithArgs("sh", "-c", fmt.Sprintf("%s syscall --syscall=1338; sleep 1h", app))
-	unimpl2Conf := te.applyConf(testutil.TestConfig(t))
-	unimpl2Bundle, cleanup, err := testutil.SetupBundleDir(unimpl2Spec)
-	if err != nil {
-		t.Fatalf("error setting up container: %v", err)
-	}
-	defer cleanup()
-	unimpl1, err := New(unimpl1Conf, Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      unimpl1Spec,
-		BundleDir: unimpl1Bundle,
-	})
-	if err != nil {
-		t.Fatalf("error creating first container: %v", err)
-	}
-	defer unimpl1.Destroy()
-	if err := unimpl1.Start(unimpl1Conf); err != nil {
-		t.Fatalf("Cannot start first container: %v", err)
-	}
-	unimpl2, err := New(unimpl2Conf, Args{
-		ID:        testutil.RandomContainerID(),
-		Spec:      unimpl2Spec,
-		BundleDir: unimpl2Bundle,
-	})
-	if err != nil {
-		t.Fatalf("error creating second container: %v", err)
-	}
-	defer unimpl2.Destroy()
-	if err := unimpl2.Start(unimpl2Conf); err != nil {
-		t.Fatalf("Cannot start second container: %v", err)
-	}
+	unimpl1, cleanup1 := startUnimpl(1337)
+	defer cleanup1()
+	unimpl2, cleanup2 := startUnimpl(1338)
+	defer cleanup2()
+	// Syscall number -1 is out of range, so it is counted with sysno label
+	// "-1".
+	unimplNegOne, cleanupNegOne := startUnimpl(^uintptr(0))
+	defer cleanupNegOne()
 	metricData, err := te.client.GetMetrics(te.testCtx, nil)
 	if err != nil {
 		t.Fatalf("Cannot get metrics: %v", err)
@@ -866,8 +865,11 @@ func TestMetricServerDoesNotExportZeroValueCounters(t *testing.T) {
 		{unimpl1, 1338, false},
 		{unimpl2, 1337, false},
 		{unimpl2, 1338, true},
+		{unimpl1, ^uintptr(0), false},
+		{unimplNegOne, ^uintptr(0), true},
+		{unimplNegOne, 1337, false},
 	} {
-		t.Run(fmt.Sprintf("container %s syscall %d", test.cont.ID, test.sysno), func(t *testing.T) {
+		t.Run(fmt.Sprintf("container %s syscall %d", test.cont.ID, int(test.sysno)), func(t *testing.T) {
 			check := func() error {
 				got, _, err := metricDataPtr.GetPrometheusContainerInteger(metricclient.WantMetric{
 					Metric:      "testmetric_unimplemented_syscalls",
