@@ -1128,6 +1128,71 @@ func TestRandom(t *testing.T) {
 	}
 }
 
+// TestSumAtMost tests `SumAtMost`'s behavior.
+func TestSumAtMost(t *testing.T) {
+	for _, max := range []uint64{0, 1, 0x1000, math.MaxUint32, 1 << 32, 0x7f0000000000, 0x7effffffe000, 1<<63 - 1, 1 << 63, math.MaxUint64} {
+		program := Program{
+			RuleSets: []RuleSet{{
+				Rules: MakeSyscallRules(map[uintptr]SyscallRule{
+					1: SumAtMost{Arg1: 3, Arg2: 1, Max: uintptr(max)},
+				}),
+				Action: Allow,
+			}},
+			Options: ProgramOptions{
+				DefaultAction:     Trap,
+				BadArchAction:     KillThread,
+				SkipOptimizations: true,
+			},
+		}
+		instrs, _, err := program.Build()
+		if err != nil {
+			t.Fatalf("max %#x: program.Build() got error: %v", max, err)
+		}
+		// interesting holds values at the bound and at the carries.
+		var interesting []uint64
+		for _, base := range []uint64{0, 1 << 32, max, max >> 1, max - max>>1, 1 << 63, math.MaxUint64} {
+			for delta := uint64(0); delta < 3; delta++ {
+				interesting = append(interesting, base+delta, base-delta, base+delta<<32, base-delta<<32)
+			}
+		}
+		type args struct{ a, b uint64 }
+		var cases []args
+		for _, a := range interesting {
+			for _, b := range interesting {
+				cases = append(cases, args{a, b}, args{max - a, b}, args{a, max - b})
+			}
+		}
+		for range 10000 {
+			a, b := rand.Uint64(), rand.Uint64()
+			cases = append(cases, args{a, b}, args{a >> 1, b >> 1}, args{a >> 32, max - a>>32}, args{a, max - a + 1})
+		}
+		for _, optimize := range []bool{false, true} {
+			p, err := bpf.Compile(instrs, optimize)
+			if err != nil {
+				t.Fatalf("max %#x: bpf.Compile got error: %v", max, err)
+			}
+			buf := make([]byte, (&linux.SeccompData{}).SizeBytes())
+			for _, c := range cases {
+				// The other arguments must have no effect.
+				data := linux.SeccompData{Nr: 1, Arch: LINUX_AUDIT_ARCH, Args: [6]uint64{^c.a, c.b, ^c.b, c.a, c.b + 1, c.a + 1}}
+				got, err := bpf.Exec[bpf.NativeEndian](p, DataAsBPFInput(&data, buf))
+				if err != nil {
+					t.Fatalf("max %#x: bpf.Exec got error: %v", max, err)
+				}
+				sum := c.a + c.b
+				want := uint32(linux.SECCOMP_RET_TRAP)
+				if sum >= c.a && sum <= max {
+					want = uint32(linux.SECCOMP_RET_ALLOW)
+				}
+				if got != want {
+					decoded, _ := bpf.DecodeInstructions(instrs)
+					t.Fatalf("max %#x, optimize %t: %#x + %#x: got %#x, want %#x\nBPF Program\n%s", max, optimize, c.a, c.b, got, want, decoded)
+				}
+			}
+		}
+	}
+}
+
 // TestReadDeal checks that a process dies when it trips over the filter and
 // that it doesn't die when the filter is not triggered.
 func TestRealDeal(t *testing.T) {
