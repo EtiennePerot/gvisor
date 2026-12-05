@@ -16,14 +16,16 @@ package boot
 
 import (
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 )
 
 type debug struct {
 }
 
 // Stacks collects all sandbox stacks and copies them to 'stacks'.
+// Keeps at most `sentryapi.MaxStacksBytes` of them, including the truncation
+// note.
 func (*debug) Stacks(_ *struct{}, stacks *string) error {
-	buf := log.Stacks(true)
-	*stacks = string(buf)
+	*stacks = sentryapi.TruncateStacks(log.Stacks(true))
 	return nil
 }

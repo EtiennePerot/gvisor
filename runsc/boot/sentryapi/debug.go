@@ -14,5 +14,26 @@
 
 package sentryapi
 
+import (
+	"gvisor.dev/gvisor/pkg/safetrunc"
+	"gvisor.dev/gvisor/pkg/urpc"
+)
+
 // DebugStacks collects sandbox stacks for debugging.
 const DebugStacks = "debug.Stacks"
+
+// MaxStacksBytes is the maximum size of the stack dump of `DebugStacks`,
+// including the note of a truncated dump.
+const MaxStacksBytes = urpc.MaxMessageBytes / 2
+
+// stacksTruncatedNote is the end of a truncated stack dump.
+const stacksTruncatedNote = "\n\n...<too large, truncated>"
+
+// TruncateStacks returns `stacks` if it is at most `MaxStacksBytes` long.
+// Otherwise it returns the start of `stacks` and a note, in `MaxStacksBytes`.
+func TruncateStacks[T string | []byte](stacks T) string {
+	if len(stacks) <= MaxStacksBytes {
+		return string(stacks)
+	}
+	return string(safetrunc.Prefix(stacks, MaxStacksBytes-len(stacksTruncatedNote))) + stacksTruncatedNote
+}

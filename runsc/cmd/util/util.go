@@ -25,6 +25,7 @@ import (
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/safetrunc"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
 )
@@ -74,6 +75,10 @@ func (*InternalSubCommand) InternalFetchSpec() (string, *specs.Spec, error) {
 // like docker/kubectl.
 var ErrorLogger io.Writer
 
+// maxErrorMessageBytes is the number of bytes of a message that `Errorf`
+// keeps.
+const maxErrorMessageBytes = 16 << 10
+
 type jsonError struct {
 	Msg   string    `json:"msg"`
 	Level string    `json:"level"`
@@ -96,20 +101,23 @@ func Infof(format string, args ...any) {
 }
 
 // Errorf logs error to containerd log (--log), to stderr, and debug logs. It
-// returns subcommands.ExitFailure for convenience with subcommand.Execute()
-// methods:
+// keeps the first `maxErrorMessageBytes` of the message.
+// Returns `subcommands.ExitFailure` for convenience with
+// `subcommand.Execute()` methods:
 //
 //	return Errorf("Danger! Danger!")
 func Errorf(format string, args ...any) subcommands.ExitStatus {
+	msg := safetrunc.Truncate(fmt.Sprintf(format, args...), maxErrorMessageBytes)
+
 	// If runsc is being invoked by docker or cri-o, then we might not have
 	// access to stderr, so we log a serious-looking warning in addition to
 	// writing to stderr.
-	log.Warningf("FATAL ERROR: "+format, args...)
-	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	log.Warningf("FATAL ERROR: %s", msg)
+	fmt.Fprintln(os.Stderr, msg)
 
 	if ErrorLogger != nil {
 		j := jsonError{
-			Msg:   fmt.Sprintf(format, args...),
+			Msg:   msg,
 			Level: "error",
 			Time:  time.Now(),
 		}

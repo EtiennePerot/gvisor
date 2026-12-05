@@ -13,6 +13,7 @@ go_library(
     deps = [
         "//pkg/fd",
         "//pkg/log",
+        "//pkg/safetrunc",
         "//pkg/sync",
         "//pkg/unet",
     ],

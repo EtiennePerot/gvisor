@@ -34,6 +34,7 @@ go_library(
     deps = [
         "//pkg/fsutil",
         "//pkg/log",
+        "//pkg/safetrunc",
         "//pkg/sentry/fscheckpoint",
         "//pkg/sentry/seccheck",
         "//pkg/sentry/seccheck/sinks/null",
@@ -49,10 +50,15 @@ go_library(
 go_test(
     name = "sentryapi_test",
     size = "small",
-    srcs = ["mount_hints_test.go"],
+    srcs = [
+        "debug_test.go",
+        "mount_hints_test.go",
+    ],
     embed = [":sentryapi"],
     deps = [
+        "//pkg/log",
         "//pkg/sentry/fsimpl/erofs",
+        "//pkg/urpc",
         "//runsc/config",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
     ],

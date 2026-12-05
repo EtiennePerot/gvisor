@@ -754,3 +754,32 @@ func TestMountDirectory(t *testing.T) {
 	default:
 	}
 }
+
+// debug serves `sentryapi.DebugStacks` with a dump that the Sentry
+// didn't sufficiently truncate.
+type debug struct{}
+
+func (*debug) Stacks(_ *struct{}, stacks *string) error {
+	*stacks = strings.Repeat("x", sentryapi.MaxStacksBytes+1)
+	return nil
+}
+
+func TestStacksTruncates(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "control.sock")
+	server, err := controlserver.Create(socketPath)
+	if err != nil {
+		t.Fatalf("controlserver.Create(%q) failed: %v", socketPath, err)
+	}
+	t.Cleanup(func() { server.Stop(0) })
+	server.Register(&debug{})
+	server.StartServing()
+	s := &Sandbox{ControlSocketPath: socketPath}
+
+	got, err := s.Stacks()
+	if err != nil {
+		t.Fatalf("Stacks failed: %v", err)
+	}
+	if len(got) > sentryapi.MaxStacksBytes {
+		t.Errorf("Stacks: got %d bytes, want at most %d", len(got), sentryapi.MaxStacksBytes)
+	}
+}

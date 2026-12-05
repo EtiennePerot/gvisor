@@ -142,6 +142,10 @@ func (p *Pid) MarshalJSON() ([]byte, error) {
 	return json.Marshal(p.Load())
 }
 
+// OnLargeMessage is the `urpc.Client.OnLargeMessage` of calls to a sandbox.
+// Must be set before the first call to a sandbox.
+var OnLargeMessage func()
+
 // Sandbox wraps a sandbox process.
 //
 // It is used to start/stop sandbox process (and associated processes like
@@ -1073,6 +1077,7 @@ func (s *Sandbox) sandboxConnect() (*urpc.Client, error) {
 		return nil, s.connError(err)
 	}
 	conn.CheckFiles = checkNotDirectories
+	conn.OnLargeMessage = OnLargeMessage
 	return conn, nil
 }
 
@@ -3093,7 +3098,7 @@ func (s *Sandbox) Stacks() (string, error) {
 	if err := s.call(sentryapi.DebugStacks, nil, &stacks); err != nil {
 		return "", fmt.Errorf("getting sandbox %q stacks: %w", s.ID, err)
 	}
-	return stacks, nil
+	return sentryapi.TruncateStacks(stacks), nil
 }
 
 // HeapProfile writes a heap profile to the given file.

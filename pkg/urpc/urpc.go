@@ -31,6 +31,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/safetrunc"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
 )
@@ -38,6 +39,15 @@ import (
 // maxFiles determines the maximum file payload. This limit is arbitrary. Linux
 // allows SCM_MAX_FD = 253 FDs to be donated in one sendmsg(2) call.
 const maxFiles = 128
+
+// MaxMessageBytes is the maximum size of a JSON-encoded message (a call or its
+// result) that this package accepts. Reception of a larger message fails.
+const MaxMessageBytes = 64 << 20
+
+// largeMessageBytes is the size of a result above which Client calls its
+// OnLargeMessage function. The decoded value of a smaller result can use many
+// times more memory than the result.
+const largeMessageBytes = 256 << 10
 
 // ErrTooManyFiles is returned when too many file descriptors are mapped.
 var ErrTooManyFiles = errors.New("too many files")
@@ -61,6 +71,10 @@ type RemoteError struct {
 func (r RemoteError) Error() string {
 	return r.Message
 }
+
+// maxErrorBytes is the number of bytes of an error message from the peer that
+// this package keeps.
+const maxErrorBytes = 8 << 10
 
 // FilePayload may be _embedded_ in another type in order to send or receive a
 // file as a result of an RPC. These are not actually serialized, rather they
@@ -310,7 +324,7 @@ func (s *Server) lookup(method string) (registeredMethod, bool) {
 func (s *Server) handleOne(client *unet.Socket) error {
 	// Unmarshal the call.
 	var c serverCall
-	newFs, err := unmarshal(client, &c)
+	newFs, err := unmarshal(client, &c, nil)
 	if err != nil {
 		// Client is dead.
 		return err
@@ -579,6 +593,11 @@ type Client struct {
 	//
 	// It must not be changed after the first call.
 	CheckFiles func([]*os.File) error
+
+	// OnLargeMessage, if not nil, is called when the reception of a result
+	// passes `largeMessageBytes`, before the rest of the result is
+	// received and decoded. Must be set before the first call.
+	OnLargeMessage func()
 }
 
 // NewClient returns a new client.
@@ -618,7 +637,7 @@ func marshal(s *unet.Socket, v any, fs []*os.File) error {
 		}
 		n += cur
 		if err != nil {
-			log.Warningf("urpc: error writing %v: %s", data[n:], err.Error())
+			log.Warningf("urpc: error writing, %d of %d bytes not sent: %s", len(data)-n, len(data), err.Error())
 			return err
 		}
 	}
@@ -636,8 +655,40 @@ func marshal(s *unet.Socket, v any, fs []*os.File) error {
 	return nil
 }
 
+// messageReader reads one message from `r`.
+// Fails when the message is larger than `MaxMessageBytes`.
+type messageReader struct {
+	r io.Reader
+
+	// n is the number of bytes read.
+	n int64
+
+	// onLargeMessage, if not nil, is called when `n` passes
+	// `largeMessageBytes`.
+	onLargeMessage func()
+}
+
+// Read implements `io.Reader.Read`.
+func (m *messageReader) Read(p []byte) (int, error) {
+	if m.n >= MaxMessageBytes {
+		return 0, fmt.Errorf("message exceeds %d bytes", MaxMessageBytes)
+	}
+	if rem := MaxMessageBytes - m.n; int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := m.r.Read(p)
+	m.n += int64(n)
+	if m.n > largeMessageBytes && m.onLargeMessage != nil {
+		m.onLargeMessage()
+		m.onLargeMessage = nil
+	}
+	return n, err
+}
+
 // unmarshal receives an FD (optional) and unmarshals the given struct.
-func unmarshal(s *unet.Socket, v any) ([]*os.File, error) {
+// It calls `onLargeMessage` (if not nil) when the message passes
+// `largeMessageBytes`, before receiving/decoding the rest.
+func unmarshal(s *unet.Socket, v any, onLargeMessage func()) ([]*os.File, error) {
 	// Receive a single byte.
 	r := s.Reader(true)
 	r.EnableFDs(maxFiles)
@@ -657,8 +708,12 @@ func unmarshal(s *unet.Socket, v any) ([]*os.File, error) {
 		fs = append(fs, os.NewFile(uintptr(fd), "urpc"))
 	}
 
-	// Read the rest.
-	d := json.NewDecoder(io.MultiReader(bytes.NewBuffer(firstByte), s))
+	// Read the rest, up to `MaxMessageBytes`.
+	mr := messageReader{
+		r:              io.MultiReader(bytes.NewBuffer(firstByte), s),
+		onLargeMessage: onLargeMessage,
+	}
+	d := json.NewDecoder(&mr)
 	// urpc internally decodes / re-encodes the data with any as the
 	// intermediate type. We have to unmarshal integers to json.Number type
 	// instead of the default float type for those intermediate values, such
@@ -667,7 +722,7 @@ func unmarshal(s *unet.Socket, v any) ([]*os.File, error) {
 	// explicitly typed integers later.
 	d.UseNumber()
 	if err := d.Decode(v); err != nil {
-		log.Warningf("urpc: error decoding: %s", err.Error())
+		log.Warningf("urpc: error decoding: %s", safetrunc.Truncate(err.Error(), maxErrorBytes))
 		for _, f := range fs {
 			f.Close()
 		}
@@ -713,9 +768,9 @@ func (c *Client) Call(method string, arg any, result any) error {
 
 	// Wait for the response.
 	callR := callResult{Result: result}
-	newFs, err := unmarshal(c.Socket, &callR)
+	newFs, err := unmarshal(c.Socket, &callR, c.OnLargeMessage)
 	if err != nil {
-		return fmt.Errorf("urpc method %q failed: %v", method, err)
+		return fmt.Errorf("urpc method %q failed: %s", method, safetrunc.Truncate(err.Error(), maxErrorBytes))
 	}
 
 	// Set the file payload.
@@ -727,7 +782,7 @@ func (c *Client) Call(method string, arg any, result any) error {
 
 	// Did an error occur?
 	if !callR.Success {
-		return RemoteError{Message: callR.Err}
+		return RemoteError{Message: safetrunc.Truncate(callR.Err, maxErrorBytes)}
 	}
 
 	// All set.

@@ -35,6 +35,13 @@ go_library(
 go_test(
     name = "controlapi_test",
     size = "small",
-    srcs = ["proc_test.go"],
+    srcs = [
+        "proc_test.go",
+        "usage_test.go",
+    ],
     embed = [":controlapi"],
+    deps = [
+        "//pkg/sentry/usage",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
