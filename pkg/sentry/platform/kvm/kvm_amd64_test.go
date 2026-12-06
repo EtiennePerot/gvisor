@@ -512,7 +512,9 @@ func TestNonCanonicalSwitchPreservesTLBFlush(t *testing.T) {
 		if _, _, err := k.NewContext(nil).Switch(nil, &testMemoryManager{as: as}, ac, -1); err != platform.ErrContextSignal {
 			t.Fatalf("Switch got %v, want %v", err, platform.ErrContextSignal)
 		}
-		for _, c := range k.machine.vCPUsByID {
+		// Reserved vCPUs never run application code, so they are not in the
+		// dirty set.
+		for _, c := range k.machine.vCPUsByID[:k.machine.userVCPUs] {
 			if c != nil && !as.Touch(c) {
 				t.Errorf("vCPU %d: pending TLB flush consumed by rejected Switch", c.id)
 			}

@@ -23,17 +23,21 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/eventfd"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/platform/kvm/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	ktime "gvisor.dev/gvisor/pkg/sentry/time"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // dummyFPState is initialized in TestMain.
@@ -750,6 +754,312 @@ func BenchmarkWorldSwitchToUserRoundtrip(b *testing.B) {
 	if a != 0 {
 		b.Logf("ErrContextInterrupt occurred %d times (in %d iterations).", a, a+i)
 	}
+}
+
+// testFile is a memmap.File backed by host memory. addressSpace.MapFile calls
+// only MapInternal and MemoryType.
+type testFile struct {
+	memmap.File
+	mem []byte
+}
+
+// MapInternal implements memmap.File.MapInternal.
+func (f *testFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+	return safemem.BlockSeqOf(safemem.BlockFromSafeSlice(f.mem[fr.Start:fr.End])), nil
+}
+
+// MemoryType implements memmap.File.MemoryType.
+func (*testFile) MemoryType() hostarch.MemoryType {
+	return hostarch.MemoryTypeWriteBack
+}
+
+// spinningVCPUs is the number of vCPUs that run application code in
+// holdAllUserVCPUs. It is small, so that the vCPU threads do not use more CPUs
+// than the host has.
+const spinningVCPUs = 4
+
+// holdAllUserVCPUs holds all vCPUs that can run application code, each on its
+// own OS thread. Up to spinningVCPUs threads run testutil.AddrOfSpinLoop in a
+// new address space that maps all host memory, in a loop like the one in
+// platformContext.Switch. The other threads hold their vCPUs in host mode.
+// holdAllUserVCPUs returns when all of these vCPUs are in use and the spinning
+// vCPUs are in guest mode. The caller must call release to release the vCPUs,
+// and then call as.Release when no page table update uses as.
+func holdAllUserVCPUs(t *testing.T, k *KVM) (as *addressSpace, release func()) {
+	m := k.machine
+	pas, err := k.NewAddressSpace(platform.AddressSpaceOptions{})
+	if err != nil {
+		t.Fatalf("can't create new address space: %v", err)
+	}
+	as = pas.(*addressSpace)
+	// See applicationTest.
+	applyPhysicalRegions(func(pr physicalRegion) bool {
+		as.pageTables.Map(hostarch.Addr(pr.virtual), pr.length, pagetables.MapOpts{
+			AccessType: hostarch.AnyAccess,
+			User:       true,
+		}, pr.physical)
+		return true // Keep iterating.
+	})
+	var regs arch.Registers
+	testutil.SetTestTarget(&regs, testutil.AddrOfSpinLoop())
+
+	stop := make(chan struct{})
+	spinning := min(spinningVCPUs, m.userVCPUs)
+	var (
+		mu      sync.Mutex
+		current = make([]*vCPU, spinning) // Protected by mu.
+		exited  = make([]bool, spinning)  // Protected by mu.
+	)
+	var held, done sync.WaitGroup
+	held.Add(m.userVCPUs)
+	done.Add(m.userVCPUs)
+	for i := 0; i < m.userVCPUs; i++ {
+		if i >= spinning {
+			go func() {
+				defer done.Done()
+				c := m.Get()
+				held.Done()
+				<-stop
+				m.Put(c)
+			}()
+			continue
+		}
+		go func() {
+			defer done.Done()
+			defer func() {
+				mu.Lock()
+				exited[i] = true
+				mu.Unlock()
+			}()
+			regs := regs
+			fpState := fpu.NewState()
+			for first := true; ; first = false {
+				c := m.Get()
+				mu.Lock()
+				current[i] = c
+				mu.Unlock()
+				if first {
+					held.Done()
+				}
+				c.active.set(as)
+				var si linux.SignalInfo
+				_, err := c.SwitchToUser(ring0.SwitchOpts{
+					Registers:          &regs,
+					FloatingPointState: &fpState,
+					PageTables:         as.pageTables,
+					Flush:              as.Touch(c),
+				}, &si)
+				c.active.set(nil)
+				c.userExits.Add(1)
+				m.Put(c)
+				if err != platform.ErrContextInterrupt {
+					t.Errorf("spin loop: got %v, want %v", err, platform.ErrContextInterrupt)
+					return
+				}
+				select {
+				case <-stop:
+					return
+				default:
+				}
+			}
+		}()
+	}
+	held.Wait()
+	release = func() {
+		close(stop)
+		for i := 0; i < spinning; i++ {
+			for {
+				mu.Lock()
+				c, e := current[i], exited[i]
+				mu.Unlock()
+				if e {
+					break
+				}
+				c.BounceToKernel()
+				time.Sleep(time.Millisecond)
+			}
+		}
+		done.Wait()
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for i := 0; i < spinning; i++ {
+		mu.Lock()
+		c := current[i]
+		mu.Unlock()
+		for c.state.Load() != vCPUUser|vCPUGuest {
+			if time.Now().After(deadline) {
+				release()
+				as.Release()
+				t.Fatalf("vCPU %d did not enter guest mode: state %d", c.id, c.state.Load())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return as, release
+}
+
+// waitOrFail fails t if ch is not closed within timeout.
+func waitOrFail(t *testing.T, ch <-chan struct{}, timeout time.Duration, what string) bool {
+	select {
+	case <-ch:
+		return true
+	case <-time.After(timeout):
+		t.Errorf("%s did not complete while all vCPUs that can run application code were in use", what)
+		return false
+	}
+}
+
+// TestPageTablesWithAllUserVCPUsInUse checks that page table updates do not
+// wait for vCPUs that run application code.
+func TestPageTablesWithAllUserVCPUsInUse(t *testing.T) {
+	kvmTest(t, func(k *KVM) {
+		m := k.machine
+		if m.userVCPUs == m.maxVCPUs {
+			t.Skipf("no vCPU is reserved: userVCPUs=%d maxVCPUs=%d", m.userVCPUs, m.maxVCPUs)
+		}
+		as, stop := holdAllUserVCPUs(t, k)
+
+		// Get does not return a reserved vCPU. The goroutine releases the
+		// vCPU before it sends the ID, so that the check below sees a free
+		// vCPU that can run application code.
+		gotID := make(chan int, 1)
+		go func() {
+			c := m.Get()
+			m.Put(c)
+			gotID <- c.id
+		}()
+		select {
+		case id := <-gotID:
+			t.Errorf("Get returned vCPU %d while all vCPUs that can run application code were in use", id)
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		f := &testFile{mem: make([]byte, 2*hostarch.PageSize)}
+		start := (reflect.ValueOf(&f.mem[0]).Pointer() + hostarch.PageSize - 1) &^ (hostarch.PageSize - 1)
+		off := uint64(start - reflect.ValueOf(&f.mem[0]).Pointer())
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			c := m.getForPageTables()
+			if c.id < m.userVCPUs {
+				t.Errorf("got vCPU %d, want a reserved vCPU (ID >= %d)", c.id, m.userVCPUs)
+			}
+			bluepill(c)
+			m.putForPageTables(c)
+			if got := c.state.Load(); got != vCPUReady {
+				t.Errorf("reserved vCPU state after putForPageTables: got %d, want %d", got, vCPUReady)
+			}
+			// The range is already mapped (to the same memory), so
+			// MapFile replaces the mapping, and MapFile and Unmap both
+			// bounce the vCPUs that spin in as (see
+			// addressSpace.invalidate).
+			addr := hostarch.Addr(start)
+			fr := memmap.FileRange{Start: off, End: off + uint64(hostarch.PageSize)}
+			if err := as.MapFile(addr, f, fr, hostarch.ReadWrite, true /* precommit */); err != nil {
+				t.Errorf("MapFile failed: %v", err)
+			}
+			as.Unmap(addr, uint64(hostarch.PageSize))
+		}()
+		waitOrFail(t, finished, 60*time.Second, "page table update")
+
+		m.mu.RLock()
+		for tid, c := range m.vCPUsByTID {
+			if c.id >= m.userVCPUs {
+				t.Errorf("reserved vCPU %d is in vCPUsByTID for TID %d", c.id, tid)
+			}
+		}
+		m.mu.RUnlock()
+
+		// Release the vCPUs first: a page table update that timed out then
+		// completes, and only then is as released.
+		stop()
+		<-finished
+		as.Release()
+		select {
+		case id := <-gotID:
+			if id >= m.userVCPUs {
+				t.Errorf("Get returned reserved vCPU %d", id)
+			}
+		case <-time.After(30 * time.Second):
+			t.Errorf("Get did not return after vCPUs were released")
+		}
+
+		// With vCPUs that can run application code available, the
+		// reserved vCPUs are not used.
+		go func() {
+			c := m.getForPageTables()
+			m.putForPageTables(c)
+			gotID <- c.id
+		}()
+		if id := <-gotID; id >= m.userVCPUs {
+			t.Errorf("got reserved vCPU %d while vCPUs that can run application code were available", id)
+		}
+	}, func(*vCPU) bool {
+		return false
+	})
+}
+
+// TestReservedVCPUContention checks that page table updates wait for and
+// share reserved vCPUs correctly.
+func TestReservedVCPUContention(t *testing.T) {
+	kvmTest(t, func(k *KVM) {
+		m := k.machine
+		reserved := m.maxVCPUs - m.userVCPUs
+		if reserved == 0 {
+			t.Skipf("no vCPU is reserved: userVCPUs=%d maxVCPUs=%d", m.userVCPUs, m.maxVCPUs)
+		}
+		holderAS, stop := holdAllUserVCPUs(t, k)
+
+		users := make([]atomicbitops.Int32, m.maxVCPUs)
+		workers := 4*reserved + 1
+		const iterations = 200
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				as, err := k.NewAddressSpace(platform.AddressSpaceOptions{})
+				if err != nil {
+					t.Errorf("can't create new address space: %v", err)
+					return
+				}
+				defer as.Release()
+				for j := 0; j < iterations; j++ {
+					c := m.getForPageTables()
+					if c.id < m.userVCPUs {
+						t.Errorf("got vCPU %d, want a reserved vCPU (ID >= %d)", c.id, m.userVCPUs)
+					}
+					if n := users[c.id].Add(1); n != 1 {
+						t.Errorf("reserved vCPU %d has %d users", c.id, n)
+					}
+					bluepill(c)
+					users[c.id].Add(-1)
+					m.putForPageTables(c)
+					as.(*addressSpace).Unmap(hostarch.Addr(hostarch.PageSize), uint64(hostarch.PageSize))
+				}
+			}()
+		}
+		finished := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(finished)
+		}()
+		ok := waitOrFail(t, finished, 60*time.Second, "concurrent page table updates")
+		stop()
+		<-finished
+		holderAS.Release()
+		if !ok {
+			return
+		}
+		for _, c := range m.vCPUsByID[m.userVCPUs:] {
+			if got := c.state.Load(); got != vCPUReady {
+				t.Errorf("reserved vCPU %d state: got %d, want %d", c.id, got, vCPUReady)
+			}
+		}
+	}, func(*vCPU) bool {
+		return false
+	})
 }
 
 func TestMain(m *testing.M) {
