@@ -360,7 +360,9 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	conf := args[0].(*config.Config)
 
 	timer := starttime.Timer("runsc boot")
+	// LINT.IfChange
 	timer.ReachedAt("Go code running", starttime.GoStartTime())
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 	timer.Reached("boot subcommand dispatched")
 
 	if err := hostarch.CheckHostPageSize(); err != nil {
@@ -764,12 +766,16 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		NoRootContainer:          b.noRootContainer,
 		StartupTimer:             timer,
 	}
+	// LINT.IfChange
 	timer.Reached("creating loader")
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 	l, err := boot.New(bootArgs)
 	if err != nil {
 		util.Fatalf("creating loader: %v", err)
 	}
+	// LINT.IfChange
 	timer.Reached("loader created")
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 
 	// Fatalf exits the process and doesn't run defers.
 	// 'l' must be destroyed explicitly after this point!
@@ -822,7 +828,9 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 
 	// Wait for the start signal from runsc.
 	l.WaitForStartSignal()
+	// LINT.IfChange
 	timer.Reached("start signal received")
+	// LINT.ThenChange(../../../container/boot_bench_test.go)
 
 	if b.bootTimesFD != -1 {
 		// Write the startup timeline before Run tells `runsc start` that the

@@ -1758,7 +1758,9 @@ func (l *Loader) run() error {
 	if err := l.k.Start(); err != nil {
 		return err
 	}
+	// LINT.IfChange
 	l.startupTimer.Reached("kernel started")
+	// LINT.ThenChange(../container/boot_bench_test.go)
 	l.root.procArgs.StartupTimeline.End()
 	l.root.procArgs.StartupTimeline = nil
 	switch l.state {
