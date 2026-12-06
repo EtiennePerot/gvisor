@@ -260,16 +260,22 @@ type Sandbox struct {
 	// reapNetgoferBackground.
 	netgoferStopped chan struct{} `nojson:"true"`
 
-	// statusMu protects status.
+	// statusMu protects status and statusUnknown.
 	statusMu sync.Mutex `nojson:"true"`
 
-	// status is the exit status of a sandbox process. It's only set if the
-	// child==true and the sandbox was waited on. This field allows for multiple
-	// threads to wait on sandbox and get the exit code, since Linux will return
-	// WaitStatus to one of the waiters only.
+	// status is the exit status of a sandbox process. It's only valid if
+	// child==true, the sandbox was waited on, and statusUnknown is false. This
+	// field allows for multiple threads to wait on sandbox and get the exit
+	// code, since Linux will return WaitStatus to one of the waiters only.
 	//
 	// +checklocks:statusMu
 	status unix.WaitStatus `nojson:"true"`
+
+	// statusUnknown is set if the sandbox process was reaped by something
+	// other than waitForStopped, so status is not valid.
+	//
+	// +checklocks:statusMu
+	statusUnknown bool `nojson:"true"`
 
 	// Checkpointed will be true when the sandbox has been checkpointed.
 	Checkpointed bool `json:"checkpointed"`
@@ -1952,16 +1958,16 @@ func (s *Sandbox) Wait(cid string) (unix.WaitStatus, error) {
 	if err := s.waitForStopped(); err != nil {
 		return unix.WaitStatus(0), err
 	}
-	if !s.child {
+	s.statusMu.Lock()
+	ws, known := s.status, s.child && !s.statusUnknown
+	s.statusMu.Unlock()
+	if !known {
 		if s.NoRootContainer && s.IsRootContainer(cid) {
 			return unix.WaitStatus(0), nil
 		}
 		return unix.WaitStatus(0), fmt.Errorf("sandbox no longer running and its exit status is unavailable")
 	}
-
-	s.statusMu.Lock()
-	defer s.statusMu.Unlock()
-	return s.status, nil
+	return ws, nil
 }
 
 // WaitPID waits for process 'pid' in the container's sandbox and returns its
@@ -3210,8 +3216,21 @@ func (s *Sandbox) waitForStopped() error {
 		}
 		// The sandbox process is a child of the current process,
 		// so we can wait on it to terminate and collect its zombie.
-		if _, err := unix.Wait4(int(pid), &s.status, 0, nil); err != nil {
-			return fmt.Errorf("error waiting the sandbox process: %v", err)
+		for {
+			_, err := unix.Wait4(int(pid), &s.status, 0, nil)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if !errors.Is(err, unix.ECHILD) {
+				return fmt.Errorf("error waiting the sandbox process: %v", err)
+			}
+			// The sandbox process was reaped by another waiter in the
+			// current process, or by the kernel if SIGCHLD is ignored.
+			s.statusUnknown = true
+			break
 		}
 		s.Pid.Store(0)
 		return nil
