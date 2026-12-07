@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -168,7 +169,7 @@ func (c *Cli) FetchSpec(_ *config.Config, _ *flag.FlagSet) (string, *specs.Spec,
 // parseBwrapArgs parses the bwrap arguments and returns a bwrapConfig struct.
 func parseBwrapArgs(bwrapArgs []string) (*bwrapConfig, error) {
 	cfg := &bwrapConfig{
-		Env: os.Environ(),
+		Env: slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") }),
 		UID: -1,
 		GID: -1,
 	}

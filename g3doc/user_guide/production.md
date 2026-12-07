@@ -120,6 +120,21 @@ will lag behind that of KVM.
 <a class="button">[Configure Platform](../architecture_guide/platforms.md)
 &raquo;</a>
 
+### Addressing any `PERF:` log messages {#perf-logs}
+
+When gVisor detects a host setting or a configuration that decreases its
+performance, it logs a message that starts with `PERF:`. You should act on these
+messages to ensure optimal performance.
+
+To find these messages, set the `--debug-log` flag to a directory by ending its
+value with a `/` (see [Debugging]), run a sandbox, then search that directory.
+`--debug-log` is not to be confused with `--debug`. The `--debug` flag is not
+necessary (and harms performance).
+
+```bash
+grep -r 'PERF:' /var/log/runsc/
+```
+
 ### Optimizing I/O performance {#configure-io}
 
 **File I/O is typically the most impacted performance characteristic** of a
@@ -156,6 +171,7 @@ benefit greatly from enabling THP.
 [Istio overhead]: https://istio.io/latest/docs/ops/deployment/performance-and-scalability/
 [Security Model]: /docs/architecture_guide/security/
 [Performance Guide]: /docs/architecture_guide/performance/
+[Debugging]: /docs/user_guide/debugging/
 [Platform architecture]: /docs/architecture_guide/platforms/
 [Spectre]: https://en.wikipedia.org/wiki/Spectre_(security_vulnerability)
 [Denial-of-Service attacks]: https://httpd.apache.org/docs/trunk/misc/security_tips.html
