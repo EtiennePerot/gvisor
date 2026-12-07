@@ -1240,7 +1240,8 @@ TEST(IOUringTest, READVWithInvalidSqeFieldValue) {
 
 // Submits a single IORING_OP_READV of iovcnt iovecs from fd, waits for it to
 // complete, and stores the CQE result in res.
-void SubmitREADV(int fd, const struct iovec* iov, int iovcnt, int32_t* res) {
+void SubmitREADV(int fd, const struct iovec* iov, int iovcnt, int64_t offset,
+                 int32_t* res) {
   IOUringParams params = {};
   std::unique_ptr<IOUring> io_uring =
       ASSERT_NO_ERRNO_AND_VALUE(IOUring::InitIOUring(1, params));
@@ -1248,6 +1249,7 @@ void SubmitREADV(int fd, const struct iovec* iov, int iovcnt, int32_t* res) {
   memset(sqe, 0, sizeof(*sqe));
   sqe->opcode = IORING_OP_READV;
   sqe->fd = fd;
+  sqe->off = offset;
   sqe->addr = reinterpret_cast<uint64_t>(iov);
   sqe->len = iovcnt;
   sqe->user_data = 1;
@@ -1261,6 +1263,34 @@ void SubmitREADV(int fd, const struct iovec* iov, int iovcnt, int32_t* res) {
   EXPECT_EQ(cqe->user_data, 1);
   *res = cqe->res;
   io_uring->store_cq_head(io_uring->load_cq_head() + 1);
+}
+
+TEST(IOUringTest, READVFileOffset) {
+  SKIP_IF(!IOUringAvailable());
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(GetAbsoluteTestTmpdir(), "0123456789", 0644));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  ASSERT_THAT(lseek(fd.get(), 7, SEEK_SET), SyscallSucceedsWithValue(7));
+
+  char buf[5] = {};
+  struct iovec iov[] = {{buf, 2}, {buf + 2, 3}};
+  int32_t res;
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, 3, &res));
+  ASSERT_EQ(res, 5);
+  EXPECT_EQ(absl::string_view(buf, res), "34567");
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(7));
+
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, -1, &res));
+  ASSERT_EQ(res, 3);
+  EXPECT_EQ(absl::string_view(buf, res), "789");
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(10));
+
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, -2, &res));
+  EXPECT_EQ(res, -EINVAL);
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, INT64_MAX, &res));
+  EXPECT_EQ(res, -EINVAL);
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(10));
 }
 
 // A READV that faults after copying some bytes completes with the number of
@@ -1283,7 +1313,7 @@ TEST(IOUringTest, READVPartialReadThenFault) {
       {.iov_base = inaccessible.ptr(), .iov_len = contents.size() - kCopied},
   };
   int32_t res;
-  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, &res));
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(fd.get(), iov, 2, 0, &res));
   ASSERT_EQ(res, kCopied);
   EXPECT_EQ(absl::string_view(buf, res), contents.substr(0, kCopied));
 }
@@ -1387,7 +1417,7 @@ TEST(IOUringTest, READVInterruptedFUSERead) {
   char buf[64] = {};
   struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
   int32_t res;
-  ASSERT_NO_FATAL_FAILURE(SubmitREADV(file.get(), &iov, 1, &res));
+  ASSERT_NO_FATAL_FAILURE(SubmitREADV(file.get(), &iov, 1, 0, &res));
   file.reset();
   server.Join();
 

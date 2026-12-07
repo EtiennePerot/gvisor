@@ -25,6 +25,7 @@ package iouringfs
 import (
 	"fmt"
 	"io"
+	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -501,10 +502,6 @@ func (fd *FileDescription) handleReadv(t *kernel.Task, sqe *linux.IOUringSqe, fl
 	if sqe.Flags != 0 {
 		return 0, linuxerr.EINVAL
 	}
-	// If the file is not seekable then offset must be zero. And currently, we don't support them.
-	if sqe.OffOrAddrOrCmdOp != 0 {
-		return 0, linuxerr.EINVAL
-	}
 	// ioprio should not be set for the READV operation.
 	if sqe.IoPrio != 0 {
 		return 0, linuxerr.EINVAL
@@ -519,7 +516,16 @@ func (fd *FileDescription) handleReadv(t *kernel.Task, sqe *linux.IOUringSqe, fl
 		return 0, linuxerr.EBADF
 	}
 	defer file.DecRef(t)
-	n, err := file.PRead(t, dst, 0, vfs.ReadOptions{})
+	offset := int64(sqe.OffOrAddrOrCmdOp)
+	if offset < -1 || offset > math.MaxInt64-dst.NumBytes() {
+		return 0, linuxerr.EINVAL
+	}
+	var n int64
+	if offset == -1 {
+		n, err = file.Read(t, dst, vfs.ReadOptions{})
+	} else {
+		n, err = file.PRead(t, dst, offset, vfs.ReadOptions{})
+	}
 	return int32(n), err
 }
 
