@@ -138,6 +138,15 @@ func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallba
 	fd.mu.NestedLock(fdIdx)
 	defer fd.mu.NestedUnlock(fdIdx)
 
+	// A read from offset 0 starts over: it discards fd.dirents and gets d's
+	// entries again, so that entries that d.getDirents would not return
+	// now, such as entries read before d was copied up, are not read from
+	// fd.dirents. If that fails, fd.dirents stays nil, so that the next read
+	// tries again at any offset. Reads that continue at a nonzero offset
+	// keep fd.dirents.
+	if fd.off == 0 {
+		fd.dirents = nil
+	}
 	if fd.dirents == nil {
 		ds, err := d.getDirents(ctx)
 		if err != nil {
@@ -169,14 +178,20 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 // getDirentsLocked returns d's merged directory entries. Reading a layer
 // directory's entries needs LANDLOCK_ACCESS_FS_READ_DIR on it from d.fs's
 // creator's domain (see filesystem.checkLayerAccess). Entries cached in
-// d.dirents are returned without a new check.
+// d.dirents are returned without a new check, unless they were read before d
+// was copied up: the check of d's upper layer directory has not been made
+// then, so the entries are read again. Copying d up does not clear d.dirents
+// itself, since callers of copy-up may already hold d.dirMu.
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - d.isDir().
 func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
-	if d.dirents != nil {
+	// d.copiedUp never changes from 1 to 0, so if it is 1 here, the upper
+	// layer is among the layers merged below.
+	copiedUp := d.isCopiedUp()
+	if d.dirents != nil && (d.direntsCopiedUp || !copiedUp) {
 		return d.dirents, nil
 	}
 
@@ -275,6 +290,7 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 
 	// Cache dirents for future directoryFDs.
 	d.dirents = dirents
+	d.direntsCopiedUp = copiedUp
 	return dirents, nil
 }
 
@@ -286,36 +302,35 @@ func (fd *directoryFD) Seek(ctx context.Context, offset int64, whence int32) (in
 
 	switch whence {
 	case linux.SEEK_SET:
-		if offset < 0 {
-			return 0, linuxerr.EINVAL
-		}
-		if offset == 0 {
-			// Ensure that the next call to fd.IterDirents() calls
-			// fd.dentry().getDirents().
-			fd.dirents = nil
-		}
-		fd.off = offset
-		return fd.off, nil
 	case linux.SEEK_CUR:
 		offset += fd.off
-		if offset < 0 {
-			return 0, linuxerr.EINVAL
-		}
-		// Don't clear fd.dirents in this case, even if offset == 0.
-		fd.off = offset
-		return fd.off, nil
 	default:
 		return 0, linuxerr.EINVAL
 	}
+	if offset < 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if offset == 0 {
+		// Discard fd.dirents, as a read from offset 0 does, so that a read
+		// after a further seek to a nonzero offset gets d's entries again.
+		fd.dirents = nil
+	}
+	fd.off = offset
+	return fd.off, nil
 }
 
 // Sync implements vfs.FileDescriptionImpl.Sync. Forwards sync to the upper
 // layer, if there is one. The lower layer doesn't need to sync because it
-// never changes.
+// never changes. Syncing the upper layer directory opens it for reading,
+// which needs LANDLOCK_ACCESS_FS_READ_DIR on it from d.fs's creator's domain
+// (see filesystem.checkLayerAccess).
 func (fd *directoryFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	d := fd.dentry()
 	if !d.isCopiedUp() {
 		return nil
+	}
+	if err := d.fs.checkLayerAccess(ctx, d.upperVD, linux.LANDLOCK_ACCESS_FS_READ_DIR); err != nil {
+		return err
 	}
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
 	pop := vfs.PathOperation{

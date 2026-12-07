@@ -40,6 +40,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -4074,6 +4075,466 @@ TEST(LandlockV1Test, TiocgptpeerViaBindMountedPtmxNeedsNoSearchOnParent) {
   }));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrOk)
       << "exit status " << status;
+}
+
+// Exits after a failure, with errno set, to create an overlay: with
+// kUnsupported if the host Linux kernel lacks a facility that the overlay
+// needs, and with kSetup otherwise. gVisor supports the overlays that the
+// tests below create, so every failure on gVisor is a setup failure.
+[[noreturn]] void ExitOverlayCreationFailed() {
+  const bool missing = !IsRunningOnGvisor() &&
+                       (errno == ENOSYS || errno == ENODEV || errno == EPERM ||
+                        errno == EINVAL || errno == EOPNOTSUPP);
+  _exit(missing ? kUnsupported : kSetup);
+}
+
+// Mounts a private tmpfs on root, creates root/{lower,upper,work}, and
+// returns an fsmount(2) descriptor for an overlay of them that a child
+// process created with FSCONFIG_CMD_CREATE after running restrict(), so that
+// the child's domain is the overlay's creator domain. setup() runs before
+// the overlay is configured. Must be called in a forked process. If the
+// overlay cannot be created, exits as ExitOverlayCreationFailed() does; if
+// restrict() exits, or the child is killed by a signal, exits with the
+// child's exit status, or with kSetup for a signal.
+int MountOverlayCreatedUnder(const std::string& root,
+                             const std::function<void()>& setup,
+                             const std::function<void()>& restrict) {
+  TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+  TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
+  TEST_PCHECK(mount("tmpfs", root.c_str(), "tmpfs", 0, nullptr) == 0);
+  const std::string lower = JoinPath(root, "lower");
+  const std::string upper = JoinPath(root, "upper");
+  const std::string work = JoinPath(root, "work");
+  for (const std::string& dir : {lower, upper, work}) {
+    TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0);
+  }
+  setup();
+  int fs_fd = syscall(SYS_fsopen, "overlay", 0);
+  if (fs_fd < 0 ||
+      syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "lowerdir",
+              lower.c_str(), 0) != 0 ||
+      syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "upperdir",
+              upper.c_str(), 0) != 0 ||
+      syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "workdir", work.c_str(),
+              0) != 0) {
+    ExitOverlayCreationFailed();
+  }
+  pid_t pid = fork();
+  TEST_PCHECK(pid >= 0);
+  if (pid == 0) {
+    restrict();
+    if (syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, nullptr, nullptr,
+                0) != 0) {
+      ExitOverlayCreationFailed();
+    }
+    _exit(0);
+  }
+  int creator_status;
+  TEST_PCHECK(waitpid(pid, &creator_status, 0) == pid);
+  if (!WIFEXITED(creator_status)) {
+    _exit(kSetup);
+  }
+  if (WEXITSTATUS(creator_status) != 0) {
+    _exit(WEXITSTATUS(creator_status));
+  }
+  int mfd = syscall(SYS_fsmount, fs_fd, 0, 0);
+  TEST_PCHECK(mfd >= 0);
+  close(fs_fd);
+  return mfd;
+}
+
+TEST(LandlockV1Test, OverlayDirectoryFsyncChecksCreatorDomainOnUpperDir) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string work = JoinPath(root.path(), "work");
+    // The overlay's creator may read the lower and work directories, but not
+    // the upper directories.
+    int mfd = MountOverlayCreatedUnder(
+        root.path(),
+        [&] { TEST_PCHECK(mkdir(JoinPath(lower, "d").c_str(), 0755) == 0); },
+        [&] {
+          int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_DIR);
+          AddPathRule(ruleset, lower, LANDLOCK_ACCESS_FS_READ_DIR);
+          AddPathRule(ruleset, work, LANDLOCK_ACCESS_FS_READ_DIR);
+          EnforceOrDie(ruleset);
+        });
+    int dfd = openat(mfd, "d", O_RDONLY | O_DIRECTORY);
+    TEST_PCHECK(dfd >= 0);
+    // Copy d up. fsync(2) of dfd then syncs the upper directory, which the
+    // creator's domain does not allow to be read.
+    TEST_PCHECK(fchmodat(mfd, "d", 0750, 0) == 0);
+    _exit(ClassifyErrno(fsync(dfd)));
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, OverlayRewoundDirectoryChecksCreatorDomainAfterCopyUp) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+
+  // How the descriptor returns to the start: with an absolute seek, with a
+  // relative seek, or with an absolute seek followed by a seek to offset 1
+  // before the next read.
+  enum class Rewind { kSet, kCur, kSetThenOne };
+  for (Rewind rewind : {Rewind::kSet, Rewind::kCur, Rewind::kSetThenOne}) {
+    const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      const std::string lower = JoinPath(root.path(), "lower");
+      const std::string work = JoinPath(root.path(), "work");
+      int mfd = MountOverlayCreatedUnder(
+          root.path(),
+          [&] { TEST_PCHECK(mkdir(JoinPath(lower, "d").c_str(), 0755) == 0); },
+          [&] {
+            int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_DIR);
+            AddPathRule(ruleset, lower, LANDLOCK_ACCESS_FS_READ_DIR);
+            AddPathRule(ruleset, work, LANDLOCK_ACCESS_FS_READ_DIR);
+            EnforceOrDie(ruleset);
+          });
+      int dfd = openat(mfd, "d", O_RDONLY | O_DIRECTORY);
+      TEST_PCHECK(dfd >= 0);
+      char buf[1024];
+      // Read d while it is only in the lower layer.
+      TEST_PCHECK(syscall(SYS_getdents64, dfd, buf, sizeof(buf)) > 0);
+      // Copy d up, then read it again from the start: the entries now come
+      // from the upper directory, which the creator may not read.
+      TEST_PCHECK(fchmodat(mfd, "d", 0750, 0) == 0);
+      const off_t pos = lseek(dfd, 0, SEEK_CUR);
+      TEST_PCHECK(pos > 0);
+      if (rewind == Rewind::kCur) {
+        TEST_PCHECK(lseek(dfd, -pos, SEEK_CUR) == 0);
+      } else {
+        TEST_PCHECK(lseek(dfd, 0, SEEK_SET) == 0);
+      }
+      if (rewind == Rewind::kSetThenOne) {
+        TEST_PCHECK(lseek(dfd, 1, SEEK_SET) == 1);
+      }
+      int result = ClassifyErrno(
+          syscall(SYS_getdents64, dfd, buf, sizeof(buf)) < 0 ? -1 : 0);
+      if (result != kErrAcces || rewind == Rewind::kSetThenOne) {
+        _exit(result);
+      }
+      // The failed read leaves no entries for a read from a nonzero offset.
+      TEST_PCHECK(lseek(dfd, 1, SEEK_SET) == 1);
+      _exit(ClassifyErrno(
+          syscall(SYS_getdents64, dfd, buf, sizeof(buf)) < 0 ? -1 : 0));
+    }));
+    SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces)
+        << "rewind " << static_cast<int>(rewind) << ": exit status " << status;
+  }
+}
+
+TEST(LandlockV1Test, OverlayRuleOnStaleWorkDirectoryDoesNotApply) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string work = JoinPath(root.path(), "work");
+    const std::string stale = JoinPath(work, "work");
+    int mfd = MountOverlayCreatedUnder(
+        root.path(),
+        [&] {
+          // work/work exists before the overlay is created.
+          TEST_PCHECK(mkdir(stale.c_str(), 0755) == 0);
+          int fd = open(JoinPath(lower, "f").c_str(), O_CREAT | O_WRONLY, 0644);
+          TEST_PCHECK(fd >= 0);
+          TEST_PCHECK(write(fd, "data", 4) == 4);
+          close(fd);
+        },
+        [&] {
+          // The creator may write only through the existing work/work, which
+          // the overlay does not create.
+          int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE |
+                                      LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                      LANDLOCK_ACCESS_FS_READ_DIR);
+          AddPathRule(ruleset, lower, LANDLOCK_ACCESS_FS_READ_FILE);
+          AddPathRule(ruleset, work, LANDLOCK_ACCESS_FS_READ_DIR);
+          AddPathRule(ruleset, stale, LANDLOCK_ACCESS_FS_WRITE_FILE);
+          EnforceOrDie(ruleset);
+        });
+    // Copying f up writes it in a new work directory, so the rule on the
+    // existing work/work must not allow it.
+    _exit(ClassifyErrno(fchmodat(mfd, "f", 0600, 0)));
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, OverlayCopyUpIsNotCheckedFromItsUpperParent) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+
+  // stale_work_dir: work/work exists and is not empty when the overlay is
+  // created.
+  for (bool stale_work_dir : {false, true}) {
+    const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      const std::string lower = JoinPath(root.path(), "lower");
+      const std::string upper = JoinPath(root.path(), "upper");
+      const std::string work = JoinPath(root.path(), "work");
+      int mfd = MountOverlayCreatedUnder(
+          root.path(),
+          [&] {
+            for (const std::string& dir : {lower, upper}) {
+              TEST_PCHECK(mkdir(JoinPath(dir, "d").c_str(), 0755) == 0);
+            }
+            int fd =
+                open(JoinPath(lower, "d/f").c_str(), O_CREAT | O_WRONLY, 0644);
+            TEST_PCHECK(fd >= 0);
+            TEST_PCHECK(write(fd, "data", 4) == 4);
+            close(fd);
+            if (stale_work_dir) {
+              TEST_PCHECK(mkdir(JoinPath(work, "work").c_str(), 0755) == 0);
+              fd = open(JoinPath(work, "work/stale").c_str(),
+                        O_CREAT | O_WRONLY, 0644);
+              TEST_PCHECK(fd >= 0);
+              close(fd);
+            }
+          },
+          [&] {
+            // The creator may write only in d's upper directory, which is
+            // not where a copy-up creates its new file.
+            int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE |
+                                        LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                        LANDLOCK_ACCESS_FS_READ_DIR);
+            AddPathRule(ruleset, lower, LANDLOCK_ACCESS_FS_READ_FILE);
+            AddPathRule(ruleset, JoinPath(upper, "d"),
+                        LANDLOCK_ACCESS_FS_WRITE_FILE);
+            AddPathRule(ruleset, work, LANDLOCK_ACCESS_FS_READ_DIR);
+            EnforceOrDie(ruleset);
+          });
+      _exit(ClassifyErrno(fchmodat(mfd, "d/f", 0600, 0)));
+    }));
+    SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+    // Linux, which removes a stale work directory's contents, then fails the
+    // copy-up with ENOENT.
+    const bool linux_enoent = !IsRunningOnGvisor() && stale_work_dir &&
+                              WIFEXITED(status) &&
+                              WEXITSTATUS(status) == kErrNoent;
+    EXPECT_TRUE(linux_enoent ||
+                (WIFEXITED(status) && WEXITSTATUS(status) == kErrAcces))
+        << "stale work directory " << stale_work_dir << ": exit status "
+        << status;
+  }
+}
+
+TEST(LandlockV1Test, OverlayCopyUpNeedsItsWorkDirectory) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) == 0);
+    const std::string lower = JoinPath(root.path(), "lower");
+    const std::string upper = JoinPath(root.path(), "upper");
+    const std::string work = JoinPath(root.path(), "work");
+    for (const std::string& dir : {lower, upper, work}) {
+      TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0);
+    }
+    int fd = open(JoinPath(lower, "f").c_str(), O_CREAT | O_WRONLY, 0644);
+    TEST_PCHECK(fd >= 0);
+    TEST_PCHECK(write(fd, "data", 4) == 4);
+    close(fd);
+    // The overlay's creator cannot create the work directory.
+    TEST_PCHECK(chmod(work.c_str(), 0555) == 0);
+    TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+    int fs_fd = syscall(SYS_fsopen, "overlay", 0);
+    if (fs_fd < 0 ||
+        syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "lowerdir",
+                lower.c_str(), 0) != 0 ||
+        syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "upperdir",
+                upper.c_str(), 0) != 0 ||
+        syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "workdir",
+                work.c_str(), 0) != 0) {
+      ExitOverlayCreationFailed();
+    }
+    // The creator's domain allows WRITE_FILE only on the workdir, where the
+    // new file of a copy-up would be created in the work directory.
+    int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE |
+                                LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                LANDLOCK_ACCESS_FS_READ_DIR);
+    AddPathRule(ruleset, lower, LANDLOCK_ACCESS_FS_READ_FILE);
+    AddPathRule(ruleset, work,
+                LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
+    EnforceOrDie(ruleset);
+    if (syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, nullptr, nullptr,
+                0) != 0) {
+      _exit(ClassifyErrno(-1));
+    }
+    int mfd = syscall(SYS_fsmount, fs_fd, 0, 0);
+    TEST_PCHECK(mfd >= 0);
+    // Without a work directory, the overlay must not copy f up.
+    _exit(ClassifyErrno(fchmodat(mfd, "f", 0600, 0)));
+  }));
+  SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+  // gVisor fails the creation with EACCES. Linux creates a read-only
+  // overlay, so the copy-up fails with EROFS.
+  const int want = IsRunningOnGvisor() ? kErrAcces : kErrRofs;
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == want)
+      << "exit status " << status;
+}
+
+TEST(LandlockV1Test, OverlayCreationRejectsNonDirectoryWorkdir) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+
+  // The workdir is a regular file, or a symbolic link to one.
+  for (bool symlink_workdir : {false, true}) {
+    const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+      TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                  0);
+      TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) ==
+                  0);
+      const std::string lower = JoinPath(root.path(), "lower");
+      const std::string upper = JoinPath(root.path(), "upper");
+      const std::string file = JoinPath(root.path(), "file");
+      const std::string link = JoinPath(root.path(), "link");
+      for (const std::string& dir : {lower, upper}) {
+        TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0);
+      }
+      int fd = open(file.c_str(), O_CREAT | O_WRONLY, 0644);
+      TEST_PCHECK(fd >= 0);
+      close(fd);
+      TEST_PCHECK(symlink(file.c_str(), link.c_str()) == 0);
+      const std::string& work = symlink_workdir ? link : file;
+      int fs_fd = syscall(SYS_fsopen, "overlay", 0);
+      if (fs_fd < 0 ||
+          syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "lowerdir",
+                  lower.c_str(), 0) != 0 ||
+          syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "upperdir",
+                  upper.c_str(), 0) != 0) {
+        ExitOverlayCreationFailed();
+      }
+      // Linux rejects the workdir when it is configured, gVisor when the
+      // overlay is created.
+      if (syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "workdir",
+                  work.c_str(), 0) != 0) {
+        _exit(ClassifyErrno(-1));
+      }
+      // The creator's domain allows WRITE_FILE only on the workdir file,
+      // which must not authorize copy-ups into other files.
+      int ruleset = CreateRuleset(LANDLOCK_ACCESS_FS_READ_FILE |
+                                  LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                  LANDLOCK_ACCESS_FS_READ_DIR);
+      AddPathRule(ruleset, root.path(),
+                  LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
+      AddPathRule(ruleset, file, LANDLOCK_ACCESS_FS_WRITE_FILE);
+      EnforceOrDie(ruleset);
+      _exit(ClassifyErrno(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                                  nullptr, nullptr, 0)));
+    }));
+    SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kErrInval)
+        << (symlink_workdir ? "symbolic link" : "regular file")
+        << ": exit status " << status;
+  }
+}
+
+TEST(LandlockV1Test, OverlayWorkdirOverlappingUpperdirKeepsUpperFiles) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+
+  struct Layout {
+    const char* name;
+    const char* upper;
+    const char* work;
+    // existing is the path, in root, of a file that creating the overlay
+    // must keep, which is named "work" in the workdir.
+    const char* existing;
+    bool existing_is_dir;
+  };
+  for (const Layout& layout : {
+           Layout{"workdir is upperdir", "u", "u", "u/work", false},
+           Layout{"workdir in upperdir", "u", "u/w", "u/w/work", false},
+           Layout{"upperdir is workdir/work", "w/work", "w", "w/work", true},
+       }) {
+    // landlocked: the overlay's creator has a Landlock domain.
+    for (bool landlocked : {false, true}) {
+      const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+      int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+        TEST_PCHECK(unshare(CLONE_NEWNS) == 0);
+        TEST_PCHECK(
+            mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
+        TEST_PCHECK(mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr) ==
+                    0);
+        const std::string lower = JoinPath(root.path(), "lower");
+        const std::string upper = JoinPath(root.path(), layout.upper);
+        const std::string work = JoinPath(root.path(), layout.work);
+        const std::string existing = JoinPath(root.path(), layout.existing);
+        for (const char* dir : {"lower", "u", "w"}) {
+          TEST_PCHECK(mkdir(JoinPath(root.path(), dir).c_str(), 0755) == 0);
+        }
+        for (const std::string& dir : {upper, work}) {
+          TEST_PCHECK(mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST);
+        }
+        if (!layout.existing_is_dir) {
+          int fd = open(existing.c_str(), O_CREAT | O_WRONLY, 0644);
+          TEST_PCHECK(fd >= 0);
+          close(fd);
+        }
+        struct stat before;
+        TEST_PCHECK(lstat(existing.c_str(), &before) == 0);
+        int fs_fd = syscall(SYS_fsopen, "overlay", 0);
+        if (fs_fd < 0 ||
+            syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "lowerdir",
+                    lower.c_str(), 0) != 0 ||
+            syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "upperdir",
+                    upper.c_str(), 0) != 0 ||
+            syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING, "workdir",
+                    work.c_str(), 0) != 0) {
+          ExitOverlayCreationFailed();
+        }
+        if (landlocked) {
+          ApplyFsPolicy(LANDLOCK_ACCESS_FS_READ_DIR, root.path(),
+                        LANDLOCK_ACCESS_FS_READ_DIR);
+        }
+        // Linux fails the creation with EINVAL for every creator. gVisor fails
+        // it for a creator with a Landlock domain, whose overlay would check
+        // copy-ups from the workdir, and creates the overlay for others, as it
+        // did before it checked copy-ups. Either way, the existing file must
+        // be kept.
+        int created = syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, nullptr,
+                              nullptr, 0);
+        if (landlocked && ClassifyErrno(created) != kErrInval) {
+          fprintf(stderr, "creation by a landlocked creator: %d (errno %d)\n",
+                  created, errno);
+          _exit(kOther);
+        }
+        struct stat after;
+        if (lstat(existing.c_str(), &after) != 0 ||
+            after.st_ino != before.st_ino) {
+          fprintf(stderr, "%s was replaced or removed\n", existing.c_str());
+          _exit(kOther);
+        }
+        _exit(kAllowed);
+      }));
+      SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kUnsupported);
+      EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
+          << layout.name << (landlocked ? ", landlocked" : "")
+          << ": exit status " << status;
+    }
+  }
 }
 
 }  // namespace
