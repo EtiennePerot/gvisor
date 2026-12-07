@@ -32,6 +32,7 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 
@@ -88,6 +89,8 @@ TEST_P(GoferStreamSeqpacketTest, BindListenAccept) {
                    sizeof(addr2)),
               SyscallFailsWithErrno(EINVAL));
 
+  // A save closes the connections that the socket accepted from the host.
+  const DisableSave ds;
   FileDescriptor accSock =
       ASSERT_NO_ERRNO_AND_VALUE(Accept(sock.get(), NULL, NULL));
 
@@ -144,6 +147,8 @@ TEST_P(GoferStreamSeqpacketTest, EpollBindListenWaitAccept) {
   ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), &results, 1, -1),
               SyscallSucceeds());
 
+  // Saving closes the connections that the socket accepted from the host.
+  const DisableSave ds;
   FileDescriptor accSock =
       ASSERT_NO_ERRNO_AND_VALUE(Accept(sock.get(), NULL, NULL));
 
@@ -179,6 +184,7 @@ TEST_P(GoferStreamSeqpacketTest, BindConnectedSocket) {
   ASSERT_THAT(epoll_ctl(epfd, EPOLL_CTL_ADD, socket.get(), &event),
               SyscallSucceeds());
   ASSERT_THAT(WriteFd(peer.get(), "x", 1), SyscallSucceedsWithValue(1));
+  DisableSave ds;
   ASSERT_THAT(RetryEINTR(epoll_wait)(epfd, &event, 1, -1),
               SyscallSucceedsWithValue(1));
   ASSERT_EQ(event.events, EPOLLIN);
@@ -194,6 +200,8 @@ TEST_P(GoferStreamSeqpacketTest, BindConnectedSocket) {
   // The same unread byte is not a second edge.
   EXPECT_THAT(RetryEINTR(epoll_wait)(epfd, &event, 1, 250),
               SyscallSucceedsWithValue(0));
+  ds.reset();
+  MaybeSave();
   // Linux f0d9c3ffc restored EINVAL here. Affected kernels instead return
   // success without turning the connected socket into a listener.
   ASSERT_THAT(
@@ -277,6 +285,7 @@ TEST_P(BindHardLinkTest, HardLinkThenUnlink) {
       bind(sock.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)),
       SyscallSucceeds());
 
+  DisableSave ds;  // UDSs with nlink >= 2 cannot be saved.
   // Create a second name for the bound socket. In the sentry this materializes
   // a second dentry sharing the socket's inode (and its endpoint).
   ASSERT_THAT(link(orig_path.c_str(), link_path.c_str()), SyscallSucceeds());
@@ -291,6 +300,8 @@ TEST_P(BindHardLinkTest, HardLinkThenUnlink) {
 
   // Dropping the second name is what used to panic the sentry.
   ASSERT_THAT(unlink(link_path.c_str()), SyscallSucceeds());
+  ds.reset();
+  MaybeSave();
 
   struct stat after_st = {};
   ASSERT_THAT(stat(orig_path.c_str(), &after_st), SyscallSucceeds());
@@ -325,10 +336,13 @@ TEST_P(BindHardLinkTest, UnlinkOriginalFirst) {
       bind(sock.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)),
       SyscallSucceeds());
 
+  DisableSave ds;  // UDSs with nlink >= 2 cannot be saved.
   ASSERT_THAT(link(orig_path.c_str(), link_path.c_str()), SyscallSucceeds());
 
   // Drop the bind-created name first.
   ASSERT_THAT(unlink(orig_path.c_str()), SyscallSucceeds());
+  ds.reset();
+  MaybeSave();
 
   struct stat link_st = {};
   ASSERT_THAT(stat(link_path.c_str(), &link_st), SyscallSucceeds());

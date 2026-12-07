@@ -240,6 +240,7 @@ func (c *fsTreeVerify) Execute(ctx context.Context, f *flag.FlagSet, args ...any
 type uds struct {
 	fileName   string
 	socketPath string
+	serverOnly bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -261,6 +262,7 @@ func (*uds) Usage() string {
 func (c *uds) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.fileName, "file", "", "name of output file")
 	f.StringVar(&c.socketPath, "socket", "", "path to socket")
+	f.BoolVar(&c.serverOnly, "server-only", false, "do not run the client")
 }
 
 // Execute implements subcommands.Command.Execute.
@@ -281,6 +283,10 @@ func (c *uds) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcomm
 		log.Fatalf("error listening on socket %q: %v", c.socketPath, err)
 	}
 
+	if c.serverOnly {
+		server(listener, outputFile)
+		return subcommands.ExitSuccess
+	}
 	go server(listener, outputFile)
 	for i := 0; ; i++ {
 		conn, err := net.Dial("unix", c.socketPath)

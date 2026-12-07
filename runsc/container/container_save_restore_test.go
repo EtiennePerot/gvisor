@@ -38,6 +38,8 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
@@ -1794,6 +1796,340 @@ func testCheckpointRestoreFileTypeChanged(t *testing.T, fileAccess config.FileAc
 	}
 	if !strings.Contains(err.Error(), "file type validation failed") {
 		t.Errorf("restore failed with %v, want file type validation error", err)
+	}
+}
+
+// TestCheckpointRestoreHostBoundUDS checks that a bound UDS works with C/R.
+func TestCheckpointRestoreHostBoundUDS(t *testing.T) {
+	chmodSocketFile := func(t *testing.T, socketPath string, _ *config.Config) {
+		if err := os.Chmod(socketPath, 0700); err != nil {
+			t.Fatalf("os.Chmod(%q) failed: %v", socketPath, err)
+		}
+	}
+	removeSocketFile := func(t *testing.T, socketPath string, _ *config.Config) {
+		if err := os.Remove(socketPath); err != nil {
+			t.Fatalf("os.Remove(%q) failed: %v", socketPath, err)
+		}
+	}
+	linkSocketFile := func(t *testing.T, socketPath string, _ *config.Config) {
+		if err := os.Link(socketPath, socketPath+"-link"); err != nil {
+			t.Fatalf("os.Link(%q, %q) failed: %v", socketPath, socketPath+"-link", err)
+		}
+	}
+	setSocketFileACL := func(t *testing.T, socketPath string, _ *config.Config) {
+		acl := buildACLXattr([]linux.PosixACLXattrEntry{
+			{Tag: linux.ACL_USER_OBJ, Perm: linux.ACL_READ | linux.ACL_WRITE, ID: linux.ACL_UNDEFINED_ID},
+			{Tag: linux.ACL_USER, Perm: linux.ACL_READ | linux.ACL_WRITE, ID: uint32(os.Getuid())},
+			{Tag: linux.ACL_GROUP_OBJ, ID: linux.ACL_UNDEFINED_ID},
+			{Tag: linux.ACL_MASK, Perm: linux.ACL_READ | linux.ACL_WRITE, ID: linux.ACL_UNDEFINED_ID},
+			{Tag: linux.ACL_OTHER, ID: linux.ACL_UNDEFINED_ID},
+		})
+		err := unix.Lsetxattr(socketPath, linux.XATTR_NAME_POSIX_ACL_ACCESS, acl, 0)
+		if errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skipf("no ACL support at %q", socketPath)
+		}
+		if err != nil {
+			t.Fatalf("unix.Lsetxattr(%q) failed: %v", socketPath, err)
+		}
+	}
+	disallowHostUDSCreate := func(_ *testing.T, _ string, conf *config.Config) {
+		conf.HostUDS = config.HostUDSNone
+	}
+	for _, tc := range []struct {
+		name     string
+		directfs bool
+		// exclusiveFileAccess mounts the directory of the socket with
+		// exclusive file access.
+		exclusiveFileAccess bool
+		// inSandboxClient also runs a client in the container.
+		// The client connects to the socket path for each line that it sends.
+		inSandboxClient bool
+		// hardLink gives the socket file a second name in the container
+		// before the checkpoint. The checkpoint then fails.
+		hardLink bool
+		// beforeCheckpoint changes the socket file on the host before each
+		// checkpoint that stops the container.
+		beforeCheckpoint func(t *testing.T, socketPath string, conf *config.Config)
+		// wantCheckpointErr is an expected substring of the error of the
+		// checkpoint that follows `hardLink` or `beforeCheckpoint`.
+		// Empty means that each checkpoint succeeds.
+		wantCheckpointErr string
+		// beforeRestore changes the socket file or the restore configuration
+		// between checkpoint and restore.
+		beforeRestore func(t *testing.T, socketPath string, conf *config.Config)
+		// wantRestoreErr are expected substrings of the restore error.
+		// Empty/nil means restore succeeds.
+		wantRestoreErr []string
+		// wantMode is the mode of the socket file after restore.
+		// Zero means the mode before `beforeCheckpoint`.
+		wantMode os.FileMode
+	}{
+		{name: "lisafs"},
+		{name: "directfs", directfs: true},
+		{name: "lisafs-in-sandbox-client", inSandboxClient: true},
+		{name: "directfs-in-sandbox-client", directfs: true, inSandboxClient: true},
+		{name: "socket-file-removed", beforeRestore: removeSocketFile},
+		{name: "socket-file-hard-linked", hardLink: true, wantCheckpointErr: "hard links can't be saved"},
+		{
+			name:                "socket-file-hard-linked-exclusive-file-access",
+			exclusiveFileAccess: true,
+			hardLink:            true,
+			wantCheckpointErr:   "reachable at several paths",
+		},
+		{
+			name:              "socket-file-hard-linked-on-host-lisafs",
+			beforeCheckpoint:  linkSocketFile,
+			wantCheckpointErr: "hard links can't be saved",
+		},
+		{
+			name:              "socket-file-hard-linked-on-host-directfs",
+			directfs:          true,
+			beforeCheckpoint:  linkSocketFile,
+			wantCheckpointErr: "hard links can't be saved",
+		},
+		{
+			name:           "socket-file-hard-linked-on-host-before-restore",
+			beforeRestore:  linkSocketFile,
+			wantRestoreErr: []string{"host socket file has 2 hard links"},
+		},
+		{
+			name:             "socket-file-acl-directfs",
+			directfs:         true,
+			beforeCheckpoint: setSocketFileACL,
+			wantRestoreErr:   []string{"has an ACL"},
+		},
+		{
+			name:             "socket-file-mode-changed-then-removed",
+			beforeCheckpoint: chmodSocketFile,
+			beforeRestore:    removeSocketFile,
+			wantMode:         os.ModeSocket | 0700,
+		},
+		{
+			name:          "socket-file-mode-changed",
+			beforeRestore: chmodSocketFile,
+			wantMode:      os.ModeSocket | 0700,
+		},
+		{
+			name:                "socket-file-mode-changed-before-checkpoint-exclusive-file-access",
+			exclusiveFileAccess: true,
+			beforeCheckpoint:    chmodSocketFile,
+		},
+		{
+			name:                "socket-file-mode-changed-exclusive-file-access",
+			exclusiveFileAccess: true,
+			beforeRestore:       chmodSocketFile,
+		},
+		{
+			name: "socket-file-replaced",
+			beforeRestore: func(t *testing.T, socketPath string, conf *config.Config) {
+				removeSocketFile(t, socketPath, conf)
+				if err := os.WriteFile(socketPath, nil, 0666); err != nil {
+					t.Fatalf("os.WriteFile(%q) failed: %v", socketPath, err)
+				}
+			},
+			wantRestoreErr: []string{"file type validation failed"},
+		},
+		{
+			name:           "host-uds-create-not-allowed-lisafs",
+			beforeRestore:  disallowHostUDSCreate,
+			wantRestoreErr: []string{"cannot bind host socket", "operation not permitted"},
+		},
+		{
+			name:           "host-uds-create-not-allowed-directfs",
+			directfs:       true,
+			beforeRestore:  disallowHostUDSCreate,
+			wantRestoreErr: []string{"cannot bind host socket", "operation not permitted"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Socket paths are at most 108 bytes long, so use "/tmp" and not
+			// `testutil.TmpDir`.
+			dir, err := os.MkdirTemp("/tmp", "uds-test")
+			if err != nil {
+				t.Fatalf("os.MkdirTemp failed: %v", err)
+			}
+			t.Cleanup(func() { os.RemoveAll(dir) })
+			// The parent of the socket file is not the root of the mount.
+			socketDir := filepath.Join(dir, "sock")
+			for _, d := range []string{dir, socketDir} {
+				if err := os.MkdirAll(d, 0777); err != nil {
+					t.Fatalf("os.MkdirAll(%q) failed: %v", d, err)
+				}
+				if err := os.Chmod(d, 0777); err != nil {
+					t.Fatalf("os.Chmod(%q) failed: %v", d, err)
+				}
+			}
+			outputPath := filepath.Join(dir, "uds_output")
+			socketPath := filepath.Join(socketDir, "uds_socket")
+
+			app, err := testutil.FindFile("test/cmd/test_app/test_app")
+			if err != nil {
+				t.Fatal("error finding test_app:", err)
+			}
+			appArgs := []string{app, "uds", "--file", outputPath, "--socket", socketPath}
+			if !tc.inSandboxClient {
+				appArgs = append(appArgs, "--server-only")
+			}
+			spec := testutil.NewSpecWithArgs(appArgs...)
+			spec.Process.User = specs.User{
+				UID: uint32(os.Getuid()),
+				GID: uint32(os.Getgid()),
+			}
+			spec.Mounts = []specs.Mount{{
+				Type:        "bind",
+				Destination: dir,
+				Source:      dir,
+			}}
+			conf := testutil.TestConfig(t)
+			conf.DirectFS = tc.directfs
+			conf.HostUDS = config.HostUDSCreate
+			if tc.exclusiveFileAccess {
+				conf.FileAccessMounts = config.FileAccessExclusive
+			}
+			conf.Overlay2.Set("none")
+
+			bundleDir := setupBundle(t, conf, spec)
+
+			// sendFromHost connects to the socket from the host, sends `msg`,
+			// and waits until the container writes `msg` to the output file.
+			sendFromHost := func(msg string) {
+				t.Helper()
+				if err := testutil.Poll(func() error {
+					conn, err := net.Dial("unix", socketPath)
+					if err != nil {
+						return err
+					}
+					defer conn.Close()
+					_, err = conn.Write([]byte(msg))
+					return err
+				}, 30*time.Second); err != nil {
+					t.Fatalf("cannot send %q to %q: %v", msg, socketPath, err)
+				}
+				if err := waitForContent(outputPath, msg); err != nil {
+					t.Fatalf("container did not receive %q: %v", msg, err)
+				}
+			}
+
+			cont := startContainer(t, conf, spec, bundleDir, nil)
+			sendFromHost("start")
+
+			if tc.hardLink {
+				if ws, err := execute(conf, cont, "/bin/ln", socketPath, socketPath+"-link"); err != nil || ws != 0 {
+					t.Fatalf("ln in the container failed: %v, wait status %v", err, ws)
+				}
+			}
+			err = cont.Checkpoint(conf, checkpointDir(t), sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault, Resume: true})
+			if tc.hardLink {
+				if err == nil || !strings.Contains(err.Error(), tc.wantCheckpointErr) {
+					t.Fatalf("checkpoint failed with %v, want an error with %q", err, tc.wantCheckpointErr)
+				}
+				// The container stays in service after a checkpoint with
+				// resume fails.
+				sendFromHost("resume")
+				return
+			}
+			if err != nil {
+				t.Fatalf("error checkpointing container with resume: %v", err)
+			}
+			sendFromHost("resume")
+
+			// The second iteration checkpoints an already-restored container.
+			for i := range 2 {
+				checkpointed, err := os.Lstat(socketPath)
+				if err != nil {
+					t.Fatalf("os.Lstat(%q) failed: %v", socketPath, err)
+				}
+				if tc.beforeCheckpoint != nil {
+					tc.beforeCheckpoint(t, socketPath, conf)
+				}
+				imageDir := checkpointDir(t)
+				err = cont.Checkpoint(conf, imageDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault})
+				if tc.wantCheckpointErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantCheckpointErr) {
+						t.Fatalf("checkpoint failed with %v, want an error with %q", err, tc.wantCheckpointErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("error checkpointing container: %v", err)
+				}
+				cont.Destroy()
+
+				restoreConf := *conf
+				if tc.beforeRestore != nil {
+					tc.beforeRestore(t, socketPath, &restoreConf)
+				}
+				cont = newContainer(t, &restoreConf, spec, bundleDir, nil)
+				if len(tc.wantRestoreErr) > 0 {
+					// Failing restore leaves the file at the socket path.
+					before, err := os.Lstat(socketPath)
+					if err != nil {
+						t.Fatalf("os.Lstat(%q) failed: %v", socketPath, err)
+					}
+					// We keep this FD open to force the filesystem to pick a new inode
+					// number (i.e. avoid inode reuse), so that we can then reliably
+					// compare with `os.SameFile` below.
+					pin, err := os.OpenFile(socketPath, unix.O_PATH|unix.O_NOFOLLOW, 0)
+					if err != nil {
+						t.Fatalf("os.OpenFile(%q) failed: %v", socketPath, err)
+					}
+					defer pin.Close()
+					err = cont.Restore(&restoreConf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+					if err == nil {
+						t.Fatalf("restore passed, want an error with %q", tc.wantRestoreErr)
+					}
+					for _, want := range tc.wantRestoreErr {
+						if !strings.Contains(err.Error(), want) {
+							t.Errorf("restore failed with %v, want an error with %q", err, want)
+						}
+					}
+					after, err := os.Lstat(socketPath)
+					if err != nil {
+						t.Fatalf("os.Lstat(%q) failed: %v", socketPath, err)
+					}
+					if !os.SameFile(before, after) {
+						t.Errorf("failed restore replaced the file at %q", socketPath)
+					}
+					return
+				}
+				if err := cont.Restore(&restoreConf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+					t.Fatalf("error restoring container: %v", err)
+				}
+				sendFromHost(fmt.Sprintf("restore-%d", i))
+				// Restore marks each epoll interest as ready, so only the second
+				// connection proves that the host socket actually wakes the app.
+				sendFromHost(fmt.Sprintf("again-%d", i))
+				if tc.inSandboxClient {
+					before, err := os.ReadFile(outputPath)
+					if err != nil {
+						t.Fatalf("os.ReadFile(%q) failed: %v", outputPath, err)
+					}
+					if err := testutil.Poll(func() error {
+						after, err := os.ReadFile(outputPath)
+						if err != nil {
+							return err
+						}
+						if got := bytes.Count(after, []byte("\n")) - bytes.Count(before, []byte("\n")); got < 2 {
+							return fmt.Errorf("%d new lines in %q, want at least 2", got, outputPath)
+						}
+						return nil
+					}, 30*time.Second); err != nil {
+						t.Fatalf("client in the container cannot reach the socket after restore: %v", err)
+					}
+				}
+				restored, err := os.Lstat(socketPath)
+				if err != nil {
+					t.Fatalf("os.Lstat(%q) failed: %v", socketPath, err)
+				}
+				wantMode := checkpointed.Mode()
+				if tc.wantMode != 0 {
+					wantMode = tc.wantMode
+				}
+				if got := restored.Mode(); got != wantMode {
+					t.Errorf("socket file has mode %v after restore, want %v", got, wantMode)
+				}
+			}
+		})
 	}
 }
 
