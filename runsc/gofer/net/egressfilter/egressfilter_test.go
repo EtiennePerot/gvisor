@@ -16,20 +16,20 @@ package egressfilter
 
 import (
 	"net"
+	"net/netip"
 	"testing"
 
-	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 func TestEgressFilter(t *testing.T) {
-	localIPv4 := net.ParseIP("192.168.1.100")
-	localIPv6 := net.ParseIP("fd00::100")
+	localIPv4 := netip.MustParseAddr("192.168.1.100")
+	localIPv6 := netip.MustParseAddr("fd00::100")
 
 	for _, allowLoopback := range []bool{false, true} {
 		filter, err := New(Options{
 			AllowLoopback: allowLoopback,
-			LocalAddrs:    []net.IP{localIPv4, localIPv6},
+			LocalAddrs:    []net.IP{localIPv4.AsSlice(), localIPv6.AsSlice()},
 		})
 		if err != nil {
 			t.Fatalf("New(allowLoopback=%v) failed: %v", allowLoopback, err)
@@ -37,49 +37,55 @@ func TestEgressFilter(t *testing.T) {
 
 		tests := []struct {
 			name string
-			addr tcpip.Address
+			addr netip.Addr
 			port uint16
 			want bool
 		}{
 			{
 				name: "public_ipv4",
-				addr: tcpip.AddrFrom4([4]byte{8, 8, 8, 8}),
+				addr: netip.AddrFrom4([4]byte{8, 8, 8, 8}),
 				port: 53,
 				want: true,
 			},
 			{
 				name: "public_ipv6",
-				addr: tcpip.AddrFrom16([16]byte{0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88}),
+				addr: netip.AddrFrom16([16]byte{0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88}),
 				port: 53,
 				want: true,
 			},
 			{
 				name: "port_zero",
-				addr: tcpip.AddrFrom4([4]byte{8, 8, 8, 8}),
+				addr: netip.AddrFrom4([4]byte{8, 8, 8, 8}),
 				port: 0,
 				want: false,
 			},
 			{
 				name: "local_ipv4_interface",
-				addr: tcpip.AddrFrom4Slice(localIPv4.To4()),
+				addr: localIPv4,
 				port: 80,
 				want: false,
 			},
 			{
 				name: "local_ipv6_interface",
-				addr: tcpip.AddrFrom16Slice(localIPv6.To16()),
+				addr: localIPv6,
+				port: 80,
+				want: false,
+			},
+			{
+				name: "zoned_local_ipv6_interface",
+				addr: localIPv6.WithZone("eth0"),
 				port: 80,
 				want: false,
 			},
 			{
 				name: "ipv4_loopback_127_0_0_1",
-				addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}),
+				addr: netip.AddrFrom4([4]byte{127, 0, 0, 1}),
 				port: 8080,
 				want: allowLoopback,
 			},
 			{
 				name: "ipv4_loopback_127_0_0_11_dns",
-				addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 11}),
+				addr: netip.AddrFrom4([4]byte{127, 0, 0, 11}),
 				port: 53,
 				want: allowLoopback,
 			},
@@ -109,67 +115,55 @@ func TestEgressFilter(t *testing.T) {
 			},
 			{
 				name: "ipv4_current_network_0_0_0_1",
-				addr: tcpip.AddrFrom4([4]byte{0, 0, 0, 1}),
+				addr: netip.AddrFrom4([4]byte{0, 0, 0, 1}),
 				port: 80,
 				want: false,
 			},
 			{
 				name: "ipv4_cloud_metadata_link_local",
-				addr: tcpip.AddrFrom4([4]byte{169, 254, 169, 254}),
+				addr: netip.AddrFrom4([4]byte{169, 254, 169, 254}),
 				port: 80,
 				want: false,
 			},
 			{
 				name: "ipv4_multicast",
-				addr: tcpip.AddrFrom4([4]byte{224, 0, 0, 1}),
+				addr: netip.AddrFrom4([4]byte{224, 0, 0, 1}),
 				port: 80,
 				want: false,
 			},
 			{
 				name: "ipv6_link_local_unicast",
-				addr: tcpip.AddrFrom16([16]byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+				addr: netip.AddrFrom16([16]byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
 				port: 80,
 				want: false,
 			},
 			{
 				name: "ipv6_multicast",
-				addr: tcpip.AddrFrom16([16]byte{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
+				addr: netip.AddrFrom16([16]byte{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}),
 				port: 80,
 				want: false,
 			},
 			{
 				name: "empty_addr",
-				addr: tcpip.Address{},
-				port: 80,
-				want: false,
-			},
-			{
-				name: "invalid_addr_len_3_bytes",
-				addr: tcpip.AddrFromSlice([]byte{1, 2, 3}),
-				port: 80,
-				want: false,
-			},
-			{
-				name: "invalid_addr_len_5_bytes",
-				addr: tcpip.AddrFromSlice([]byte{1, 2, 3, 4, 5}),
+				addr: netip.Addr{},
 				port: 80,
 				want: false,
 			},
 			{
 				name: "ipv4_mapped_ipv6_public",
-				addr: tcpip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8}),
+				addr: netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 8, 8, 8, 8}),
 				port: 53,
 				want: true,
 			},
 			{
 				name: "ipv4_mapped_ipv6_loopback",
-				addr: tcpip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1}),
+				addr: netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1}),
 				port: 8080,
 				want: allowLoopback,
 			},
 			{
 				name: "ipv4_mapped_ipv6_local_interface",
-				addr: tcpip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 100}),
+				addr: netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 100}),
 				port: 80,
 				want: false,
 			},
@@ -187,10 +181,10 @@ func TestEgressFilter(t *testing.T) {
 
 func TestNilFilterRejectsAll(t *testing.T) {
 	var f *Filter
-	if f.Allows(tcpip.AddrFrom4([4]byte{8, 8, 8, 8}), 80) {
+	if f.Allows(netip.AddrFrom4([4]byte{8, 8, 8, 8}), 80) {
 		t.Errorf("nil Filter.Allows() = true, want false")
 	}
-	if f.AllowsAddr(tcpip.AddrFrom4([4]byte{8, 8, 8, 8})) {
+	if f.AllowsAddr(netip.AddrFrom4([4]byte{8, 8, 8, 8})) {
 		t.Errorf("nil Filter.AllowsAddr() = true, want false")
 	}
 	if f.AllowsLoopback() {
@@ -199,25 +193,25 @@ func TestNilFilterRejectsAll(t *testing.T) {
 }
 
 func TestAllowsAddr(t *testing.T) {
-	localIPv4 := net.ParseIP("192.168.1.100")
-	filter, err := New(Options{LocalAddrs: []net.IP{localIPv4}})
+	localIPv4 := netip.MustParseAddr("192.168.1.100")
+	filter, err := New(Options{LocalAddrs: []net.IP{localIPv4.AsSlice()}})
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
 	for _, tc := range []struct {
 		name string
-		addr tcpip.Address
+		addr netip.Addr
 		want bool
 	}{
-		{name: "public_ipv4", addr: tcpip.AddrFrom4([4]byte{8, 8, 8, 8}), want: true},
-		{name: "private_ipv4", addr: tcpip.AddrFrom4([4]byte{10, 0, 2, 2}), want: true},
-		{name: "local_interface", addr: tcpip.AddrFrom4Slice(localIPv4.To4()), want: false},
-		{name: "loopback", addr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}), want: false},
-		{name: "metadata_server", addr: tcpip.AddrFrom4([4]byte{169, 254, 169, 254}), want: false},
-		{name: "multicast", addr: tcpip.AddrFrom4([4]byte{224, 0, 0, 1}), want: false},
+		{name: "public_ipv4", addr: netip.AddrFrom4([4]byte{8, 8, 8, 8}), want: true},
+		{name: "private_ipv4", addr: netip.AddrFrom4([4]byte{10, 0, 2, 2}), want: true},
+		{name: "local_interface", addr: localIPv4, want: false},
+		{name: "loopback", addr: netip.AddrFrom4([4]byte{127, 0, 0, 1}), want: false},
+		{name: "metadata_server", addr: netip.AddrFrom4([4]byte{169, 254, 169, 254}), want: false},
+		{name: "multicast", addr: netip.AddrFrom4([4]byte{224, 0, 0, 1}), want: false},
 		{name: "broadcast", addr: header.IPv4Broadcast, want: false},
 		{name: "unspecified", addr: header.IPv4Any, want: false},
-		{name: "ipv6_link_local", addr: tcpip.AddrFrom16([16]byte{0xfe, 0x80, 15: 1}), want: false},
+		{name: "ipv6_link_local", addr: netip.AddrFrom16([16]byte{0xfe, 0x80, 15: 1}), want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := filter.AllowsAddr(tc.addr); got != tc.want {
