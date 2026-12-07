@@ -42,9 +42,24 @@ var allMapPrimitives = []any{
 	registeredMapStruct{},
 }
 
-var allMapKeys = flatten(allMapPrimitives, pointersTo(allMapPrimitives))
+// flattenByType keeps the first exemplar of each type, in fixture order.
+func flattenByType(groups ...any) []any {
+	seen := make(map[reflect.Type]struct{})
+	var result []any
+	for _, v := range flatten(groups...) {
+		t := reflect.TypeOf(v)
+		if _, ok := seen[t]; ok {
+			continue
+		}
+		seen[t] = struct{}{}
+		result = append(result, v)
+	}
+	return result
+}
 
-var allMapValues = flatten(allMapPrimitives, pointersTo(allMapPrimitives), interfacesTo(allMapPrimitives))
+var allMapKeys = flattenByType(allMapPrimitives, pointersTo(allMapPrimitives))
+
+var allMapValues = flattenByType(allMapKeys, interfacesTo(allMapPrimitives))
 
 var emptyMaps = combine(allMapKeys, allMapValues, func(v1, v2 any) any {
 	m := reflect.MakeMap(reflect.MapOf(reflect.TypeOf(v1), reflect.TypeOf(v2)))
