@@ -6,6 +6,22 @@ package(
     licenses = ["notice"],
 )
 
+test_suite(
+    name = "save_restore",
+    tags = [
+        "manual",
+        "save_restore",
+    ],
+)
+
+test_suite(
+    name = "save_resume",
+    tags = [
+        "manual",
+        "save_resume",
+    ],
+)
+
 # Please keep syscall tests ordered alphabetically by name.
 
 syscall_test(

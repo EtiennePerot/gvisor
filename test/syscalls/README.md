@@ -128,9 +128,14 @@ enable saving/restoring at certain points. Hence, there are calls to
 `MaybeSave`, and certain tests that should not trigger saves are named with
 `NoSave`.
 
-However, the current open-source test runner does not yet support triggering
-save/restore, so these functions and annotations have no effect on the tests. We
-plan on extending the test runner to trigger save/restore. Until then, these
-functions and annotations should be ignored.
+On a Linux host that supports the systrap tests, select either checkpoint suite
+by name or run both in one invocation:
+
+```sh
+bazel test --keep_going //test/syscalls:save_restore //test/syscalls:save_resume
+```
+
+The ordinary syscall CI configurations exclude checkpoint tests with
+`-allsave`. Use the suite labels without those configurations.
 
 [googletest]: https://github.com/abseil/googletest
