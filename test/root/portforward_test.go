@@ -163,6 +163,25 @@ func TestPortForwardStreamMode(t *testing.T) {
 	if !strings.Contains(string(buf), want) {
 		t.Fatalf("could not find %q in output: %s", want, string(buf))
 	}
+
+	// Stream mode must reject port 0 before it opens the UDS or forwards to
+	// the sandbox. Port validation happens before the socket is opened, so
+	// this path does not need to exist.
+	zeroSockAddr := path.Join(sockAddrDir, "zero-port.sock")
+	pfZero, err := newPortForwardStreamProcess(ctx, server, zeroSockAddr, 0)
+	if err != nil {
+		t.Fatalf("failed to create port forward process: %v", err)
+	}
+	if err := pfZero.Wait(); err == nil {
+		t.Fatalf("port-forward to port 0 succeeded, want failure; out: %s", pfZero.Output())
+	}
+	zeroOut := pfZero.Output()
+	if !strings.Contains(zeroOut, "invalid port 0") {
+		t.Fatalf("port-forward output does not report an invalid port; out: %s", zeroOut)
+	}
+	if strings.Contains(zeroOut, "connection refused") {
+		t.Fatalf("port 0 was forwarded to the sandbox; out: %s", zeroOut)
+	}
 }
 
 func getUnusedPort() (int, error) {
