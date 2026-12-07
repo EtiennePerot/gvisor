@@ -21,6 +21,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/oomscore"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -40,7 +41,7 @@ var (
 // TestOOMScoreAdjSingle tests that oom_score_adj is set properly in a
 // single container sandbox.
 func TestOOMScoreAdjSingle(t *testing.T) {
-	parentOOMScoreAdj, err := specutils.GetOOMScoreAdj(os.Getppid())
+	parentOOMScoreAdj, err := oomscore.Get(os.Getppid())
 	if err != nil {
 		t.Fatalf("getting parent oom_score_adj: %v", err)
 	}
@@ -90,7 +91,7 @@ func TestOOMScoreAdjSingle(t *testing.T) {
 
 			// Verify the gofer's oom_score_adj
 			if testCase.OOMScoreAdj != nil {
-				goferScore, err := specutils.GetOOMScoreAdj(c.GoferPid.Load())
+				goferScore, err := oomscore.Get(c.GoferPid.Load())
 				if err != nil {
 					t.Fatalf("error reading gofer oom_score_adj: %v", err)
 				}
@@ -103,7 +104,7 @@ func TestOOMScoreAdjSingle(t *testing.T) {
 				// The sandbox should be the same for all containers so just use
 				// the first one.
 				sandboxPid := c.Sandbox.Getpid()
-				sandboxScore, err := specutils.GetOOMScoreAdj(sandboxPid)
+				sandboxScore, err := oomscore.Get(sandboxPid)
 				if err != nil {
 					t.Fatalf("error reading sandbox oom_score_adj: %v", err)
 				}
@@ -118,7 +119,7 @@ func TestOOMScoreAdjSingle(t *testing.T) {
 // TestOOMScoreAdjMulti tests that oom_score_adj is set properly in a
 // multi-container sandbox.
 func TestOOMScoreAdjMulti(t *testing.T) {
-	parentOOMScoreAdj, err := specutils.GetOOMScoreAdj(os.Getppid())
+	parentOOMScoreAdj, err := oomscore.Get(os.Getppid())
 	if err != nil {
 		t.Fatalf("getting parent oom_score_adj: %v", err)
 	}
@@ -240,7 +241,7 @@ func TestOOMScoreAdjMulti(t *testing.T) {
 			for i, c := range containers {
 				if oomScoreAdj[i] != nil {
 					// Verify the gofer's oom_score_adj
-					score, err := specutils.GetOOMScoreAdj(c.GoferPid.Load())
+					score, err := oomscore.Get(c.GoferPid.Load())
 					if err != nil {
 						t.Fatalf("error reading gofer oom_score_adj: %v", err)
 					}
@@ -256,7 +257,7 @@ func TestOOMScoreAdjMulti(t *testing.T) {
 			// the first one.
 			sandboxPid := containers[0].Sandbox.Getpid()
 			if testCase.Expected != nil {
-				score, err := specutils.GetOOMScoreAdj(sandboxPid)
+				score, err := oomscore.Get(sandboxPid)
 				if err != nil {
 					t.Fatalf("error reading sandbox oom_score_adj: %v", err)
 				}
@@ -280,7 +281,7 @@ func TestOOMScoreAdjMulti(t *testing.T) {
 
 			// Check the new adjusted oom_score_adj.
 			if testCase.ExpectedAfterRemove != nil {
-				scoreAfterRemove, err := specutils.GetOOMScoreAdj(sandboxPid)
+				scoreAfterRemove, err := oomscore.Get(sandboxPid)
 				if err != nil {
 					t.Fatalf("error reading sandbox oom_score_adj: %v", err)
 				}

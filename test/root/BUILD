@@ -43,6 +43,7 @@ go_test(
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/cleanup",
+        "//pkg/oomscore",
         "//pkg/test/dockerutil",
         "//pkg/test/sandboxposture",
         "//pkg/test/testutil",

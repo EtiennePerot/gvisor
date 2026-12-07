@@ -31,6 +31,7 @@ go_library(
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/metric:metric_go_proto",
+        "//pkg/oomscore",
         "//pkg/pinring",
         "//pkg/prometheus",
         "//pkg/sentry/control/controlapi",
