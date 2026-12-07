@@ -788,7 +788,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		if child.inode.isSynthetic() {
 			parent.syntheticChildren--
 			child.decRefNoCaching()
-		} else if child.inode.endpoint != nil {
+		} else if child.hasEndpointRef {
 			child.decRefNoCaching()
 		}
 		if dir && child.refs.Load() == 0 {
@@ -1768,7 +1768,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		if replaced.inode.isSynthetic() {
 			newParent.syntheticChildren--
 			replaced.decRefNoCaching()
-		} else if replaced.inode.endpoint != nil {
+		} else if replaced.hasEndpointRef {
 			replaced.decRefNoCaching()
 		}
 		ds = appendDentry(ds, replaced)
@@ -1933,8 +1933,8 @@ func (fs *filesystem) BoundEndpointAt(ctx context.Context, rp *vfs.ResolvingPath
 	if !d.inode.isSocket() {
 		return nil, linuxerr.ECONNREFUSED
 	}
-	if d.inode.endpoint != nil {
-		return d.inode.endpoint, nil
+	if ep := d.inode.boundEndpoint(); ep != nil {
+		return ep, nil
 	}
 	if !d.inode.isSynthetic() {
 		d.IncRef()
