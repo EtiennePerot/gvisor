@@ -418,5 +418,4 @@ func CopyStandardLogTo(l Level) error {
 func init() {
 	// Package initialization is exclusive, which checklocks does not model.
 	log.Store(&BasicLogger{Level: Info, Emitter: GoogleEmitter{&Writer{Next: os.Stderr}}}) // +checklocksignore
-	warnedSet = make(map[string]struct{})                                                  // +checklocksignore
 }
