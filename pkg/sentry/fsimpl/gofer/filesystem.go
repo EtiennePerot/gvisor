@@ -1338,14 +1338,16 @@ func (d *dentry) openSpecialFile(ctx context.Context, mnt *vfs.Mount, opts *vfs.
 	if opts.Flags&linux.O_DIRECT != 0 && !d.inode.isRegularFile() {
 		return nil, linuxerr.EINVAL
 	}
-	// We assume that the server silently inserts O_NONBLOCK in the open flags
-	// for all named pipes (because all existing gofers do this).
+	// This function emulates blocking opens of named pipes, so directfs
+	// (directfsInode.openHandle) and the gofer (controlFDLisa.Open) open host
+	// named pipes with O_NONBLOCK.
 	//
-	// NOTE(b/133875563): This makes named pipe opens racy, because the
-	// mechanisms for translating nonblocking to blocking opens can only detect
-	// the instantaneous presence of a peer holding the other end of the pipe
-	// open, not whether the pipe was *previously* opened by a peer that has
-	// since closed its end.
+	// NOTE(b/133875563): This makes write-side named pipe opens racy, because
+	// the mechanism for translating nonblocking to blocking opens can only
+	// detect the instantaneous presence of a reader, not whether the pipe was
+	// *previously* opened by a reader that has since closed its end. Read-side
+	// opens also detect a writer that has closed its end since the reader's
+	// host FD was opened (see nonblockingPipeHasWriter).
 	isBlockingOpenOfNamedPipe := d.inode.fileType() == linux.S_IFIFO && opts.Flags&linux.O_NONBLOCK == 0
 	// Exec opens need a readable handle even without read permission; the
 	// sentry must read the executable to load it.
