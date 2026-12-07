@@ -333,7 +333,8 @@ def _nogo_aspect_impl(target, ctx):
     go_ctx, inputs, raw_findings = _nogo_package_config(ctx, args, deps, importpath = importpath, objfiles = objfiles, attr = ctx.rule.attr)
 
     # Build the argument file, and the runner.
-    facts_file = ctx.actions.declare_file(ctx.label.name + ".facts")
+    # Keep this separate from the rules_go package facts output.
+    facts_file = ctx.actions.declare_file(ctx.label.name + ".gvisor_nogo.facts")
     findings_file = ctx.actions.declare_file(ctx.label.name + ".findings")
     args.add_all([
         "check",
@@ -437,7 +438,8 @@ def _nogo_test_impl(ctx):
 
         reports[_TEST_FINDINGS[arch]] = findings
 
-    runner = ctx.actions.declare_file(ctx.label.name)
+    # Keep this separate from the rules_go diagnostic directory.
+    runner = ctx.actions.declare_file(ctx.label.name + ".runner")
     ctx.actions.symlink(output = runner, target_file = ctx.executable._nogo_target, is_executable = True)
     return [DefaultInfo(
         runfiles = ctx.runfiles(
