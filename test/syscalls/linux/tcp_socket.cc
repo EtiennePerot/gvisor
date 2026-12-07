@@ -18,6 +18,7 @@
 #include <linux/capability.h>
 #include <linux/filter.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 #endif  // __linux__
 #include <errno.h>
@@ -26,7 +27,6 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -57,7 +57,9 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#ifdef __linux__
 #include "test/util/memory_util.h"
+#endif  // __linux__
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
@@ -539,6 +541,7 @@ TEST_P(TcpSocketTest, BlockingLargeSend) {
   EXPECT_EQ(read_bytes, size);
 }
 
+#ifdef __linux__
 // Test that send and recv work on a buffer split across more than UIO_MAXIOV
 // mappings.
 TEST_P(TcpSocketTest, FragmentedSendRecv) {
@@ -557,6 +560,7 @@ TEST_P(TcpSocketTest, FragmentedSendRecv) {
   EXPECT_THAT(RetryEINTR(recv)(accepted_.get(), m.ptr(), size, 0),
               SyscallSucceeds());
 }
+#endif  // __linux__
 
 // Test that polling on a socket with a full send buffer will block.
 TEST_P(TcpSocketTest, PollWithFullBufferBlocks) {
