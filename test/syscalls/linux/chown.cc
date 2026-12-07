@@ -157,6 +157,22 @@ TEST(ChownTest, FchownatWithOpathEmtpyPath) {
               SyscallSucceeds());
 }
 
+// AT_EMPTY_PATH with an O_PATH file descriptor for a symlink operates on the
+// symlink, not on its target.
+TEST(ChownTest, FchownatWithOpathEmptyPathOnSymlink) {
+  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  for (const std::string& target : {file.path(), NewTempAbsPath()}) {
+    // /dev/shm is a tmpfs.
+    auto link = ASSERT_NO_ERRNO_AND_VALUE(
+        TempPath::CreateSymlinkTo("/dev/shm", target));
+    const FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(link.path(), O_PATH | O_NOFOLLOW));
+    EXPECT_THAT(fchownat(fd.get(), "", geteuid(), getegid(), AT_EMPTY_PATH),
+                SyscallSucceeds())
+        << link.path() << " -> " << target;
+  }
+}
+
 TEST(ChownTest, FchownatEmptyPath) {
   const auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   const auto fd =

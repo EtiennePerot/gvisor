@@ -439,6 +439,25 @@ TEST_F(OpenTest, MagicLinkToFileNotDirectory) {
   EXPECT_NO_ERRNO(Open(link, O_RDONLY));
 }
 
+// A magic link to an O_PATH file descriptor for a symlink refers to the
+// symlink, not to its target.
+TEST_F(OpenTest, MagicLinkToSymlink) {
+  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  // /dev/shm is a tmpfs.
+  for (const std::string& parent :
+       {GetAbsoluteTestTmpdir(), std::string("/dev/shm")}) {
+    for (const std::string& target : {file.path(), NewTempAbsPath()}) {
+      auto link =
+          ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateSymlinkTo(parent, target));
+      const FileDescriptor fd =
+          ASSERT_NO_ERRNO_AND_VALUE(Open(link.path(), O_PATH | O_NOFOLLOW));
+      const std::string magic = "/proc/self/fd/" + std::to_string(fd.get());
+      EXPECT_THAT(open(magic.c_str(), O_RDONLY), SyscallFailsWithErrno(ELOOP))
+          << link.path() << " -> " << target;
+    }
+  }
+}
+
 TEST_F(OpenTest, SymlinkDirectory) {
   auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   std::string link = NewTempAbsPath();

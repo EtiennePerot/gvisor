@@ -138,24 +138,12 @@ func walkParentDirLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry) 
 func resolveLocked(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, error) {
 	d := rp.Start().Impl().(*dentry)
 
-	if symlink, ok := d.inode.impl.(*symlink); rp.Done() && ok && rp.ShouldFollowSymlink() {
-		// Path with a single component. We don't need to step to the next
-		// component, but still need to resolve any symlinks.
-		//
-		// Symlink traversal updates access time.
-		d.inode.touchAtime(rp.Mount())
-		if _, err := rp.HandleSymlink(symlink.target); err != nil {
+	for !rp.Done() {
+		next, _, err := stepLocked(ctx, rp, d)
+		if err != nil {
 			return nil, err
 		}
-	} else {
-		// Path with multiple components, walk and resolve as required.
-		for !rp.Done() {
-			next, _, err := stepLocked(ctx, rp, d)
-			if err != nil {
-				return nil, err
-			}
-			d = next
-		}
+		d = next
 	}
 
 	if rp.MustBeDir() && !d.inode.isDir() {

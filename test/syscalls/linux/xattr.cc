@@ -317,6 +317,29 @@ TEST_F(XattrTest, XattrOnSymlink) {
   EXPECT_THAT(removexattr(link.path().c_str(), name), SyscallSucceeds());
 }
 
+// getxattr() through a magic link to an O_PATH file descriptor for a symlink
+// operates on the symlink, not on its target.
+TEST_F(XattrTest, XattrOnSymlinkThroughMagicLink) {
+  TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const char name[] = "user.test";
+  ASSERT_THAT(setxattr(dir.path().c_str(), name, nullptr, 0, /*flags=*/0),
+              SyscallSucceeds());
+  // /dev/shm is a tmpfs.
+  for (const std::string& parent :
+       {GetAbsoluteTestTmpdir(), std::string("/dev/shm")}) {
+    for (const std::string& target : {dir.path(), NewTempAbsPath()}) {
+      TempPath link =
+          ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateSymlinkTo(parent, target));
+      const FileDescriptor fd =
+          ASSERT_NO_ERRNO_AND_VALUE(Open(link.path(), O_PATH | O_NOFOLLOW));
+      const std::string magic = "/proc/self/fd/" + std::to_string(fd.get());
+      EXPECT_THAT(getxattr(magic.c_str(), name, nullptr, 0),
+                  SyscallFailsWithErrno(ENODATA))
+          << link.path() << " -> " << target;
+    }
+  }
+}
+
 TEST_F(XattrTest, XattrOnInvalidFileTypes) {
   const char name[] = "user.test";
 
