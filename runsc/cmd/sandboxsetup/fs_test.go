@@ -66,6 +66,17 @@ func mountOverlay(t *testing.T, dir string) string {
 
 func TestAdjustMountOptions(t *testing.T) {
 	dir := t.TempDir()
+	// Use a known backing filesystem for the plain-directory case and for
+	// overlayfs's upper layer. The worker's temporary directory can be on
+	// overlayfs, which cannot serve as another overlayfs's upper layer.
+	if err := unix.Mount("tmpfs", dir, "tmpfs", 0, ""); err != nil {
+		t.Fatalf("mount tmpfs at %q: %v", dir, err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Unmount(dir, unix.MNT_DETACH); err != nil {
+			t.Errorf("unmount tmpfs at %q: %v", dir, err)
+		}
+	})
 	conf := &config.Config{}
 
 	// A plain directory gets no extra options, and keeps the ones it has.
