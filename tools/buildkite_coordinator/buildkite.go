@@ -166,11 +166,11 @@ type JobPool struct {
 	mu sync.Mutex
 
 	// queues stores pool data associated with each queue.
-	// queues is protected by mu.
+	// +checklocks:mu
 	queues map[string]Queue
 
 	// trustedAuthors lists author IDs whose builds will be placed in trustedBuilds.
-	// trustedAuthors is protected by mu.
+	// +checklocks:mu
 	trustedAuthors map[authorID]struct{}
 }
 
@@ -202,7 +202,7 @@ func (p *JobPool) setTrustedAuthors(trustedAuthors map[authorID]struct{}) {
 // countBuildLocked returns how many jobs from the given build on the given queue are in
 // the pool.
 //
-// p.mu must be held.
+// +checklocks:p.mu
 func (p *JobPool) countBuildLocked(queue string, uuid BuildUUID) uint {
 	q := p.queues[queue]
 	return uint(len(q.trustedBuilds[uuid].reservedJobs) + len(q.untrustedBuilds[uuid].reservedJobs))
@@ -227,7 +227,7 @@ func (p *JobPool) count() map[string]uint {
 
 // addLocked implements add.
 //
-// p.mu must be held.
+// +checklocks:p.mu
 func (p *JobPool) addLocked(queue string, uuid BuildUUID, metadata BuildMetadata, jobID JobUUID, token JobAcquisitionToken) bool {
 	if token.attempts >= jatMaxAttempts {
 		return false
@@ -257,6 +257,7 @@ func (p *JobPool) add(queue string, uuid BuildUUID, metadata BuildMetadata, jobI
 }
 
 // jobIDsLocked returns a list of all jobs present in the pool.
+// +checklocks:p.mu
 func (p *JobPool) jobIDsLocked() []JobUUID {
 	var jobIDs []JobUUID
 	for _, q := range p.queues {
@@ -281,7 +282,7 @@ func (p *JobPool) trusted(metadata BuildMetadata) bool {
 
 // trustedLocked implements trusted.
 //
-// p.mu must be held.
+// +checklocks:p.mu
 func (p *JobPool) trustedLocked(metadata BuildMetadata) bool {
 	switch metadata.source {
 	case buildSourceSchedule:
@@ -440,6 +441,7 @@ type BuildkiteStack struct {
 
 	// metadataCache caches build metadata for each build UUID so we can avoid
 	// re-fetching the metadata at every snapshot.
+	// +checklocks:mu
 	metadataCache map[BuildUUID]BuildMetadata
 }
 

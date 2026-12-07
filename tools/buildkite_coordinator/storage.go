@@ -49,7 +49,9 @@ type BucketTokenController struct {
 	creds                *auth.Credentials
 
 	// mu protects tokens.
-	mu     sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	tokens map[string]*auth.Token
 }
 

@@ -60,10 +60,10 @@ const (
 // pendingTimer is a slot that represents a single instance's pending
 // timer info.
 type pendingTimer struct {
-	// timer is protected by mu.
+	// +checklocks:mu
 	timer *time.Timer
 
-	// expiry is protected by mu.
+	// +checklocks:mu
 	expiry time.Time
 
 	// pendingTimer.mu synchronizes mutation to the instance's timer "slot" within
@@ -98,7 +98,9 @@ type TimeoutController struct {
 	//
 	// To remove an existing pendingTimer, pendingTimer.mu must also
 	// be held for that slot.
-	mu            sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	pendingTimers map[instanceIdentity]*pendingTimer
 }
 
@@ -122,7 +124,7 @@ func NewTimeoutController(ctx context.Context, computeSvc *compute.Service, proj
 		pt.mu.Lock()
 		tc.mu.Lock()
 		tc.pendingTimers[id] = pt
-		tc.registerTimeoutLocked(id, expiry)
+		tc.registerTimeoutLocked(id, pt, expiry)
 		pt.mu.Unlock()
 		tc.mu.Unlock()
 	}
@@ -225,7 +227,7 @@ func (tc *TimeoutController) RegisterTimeout(ctx context.Context, id instanceIde
 		// Unregister the old timeout.
 		pt.timer.Stop()
 	}
-	tc.registerTimeoutLocked(id, expiry)
+	tc.registerTimeoutLocked(id, pt, expiry)
 	return true, nil
 }
 
@@ -267,10 +269,10 @@ func (tc *TimeoutController) DeleteUntimedInstances(ctx context.Context, project
 }
 
 // registerTimeoutLocked schedules the instance to be deleted at the specified time.
-//
-// tc.mu and tc.pendingTimers[id].mu must be held.
-func (tc *TimeoutController) registerTimeoutLocked(id instanceIdentity, expiry time.Time) {
-	pt := tc.pendingTimers[id]
+// pt must be the current timer slot for id.
+// +checklocks:tc.mu
+// +checklocks:pt.mu
+func (tc *TimeoutController) registerTimeoutLocked(id instanceIdentity, pt *pendingTimer, expiry time.Time) {
 	var timer *time.Timer
 	timer = time.AfterFunc(time.Until(expiry), func() {
 		pt.mu.Lock()
@@ -301,14 +303,14 @@ func (tc *TimeoutController) registerTimeoutLocked(id instanceIdentity, expiry t
 		defer tc.mu.Unlock()
 		if err != nil {
 			log.Printf("Error: failed to delete timed-out %v, retrying in %v: %v", id, deleteRetryInterval, err)
-			tc.registerTimeoutLocked(id, time.Now().Add(deleteRetryInterval))
+			tc.registerTimeoutLocked(id, pt, time.Now().Add(deleteRetryInterval))
 			return
 		}
 		log.Printf("Deleted %v due to timeout expiry", id)
 		delete(tc.pendingTimers, id)
 	})
-	tc.pendingTimers[id].timer = timer
-	tc.pendingTimers[id].expiry = expiry
+	pt.timer = timer
+	pt.expiry = expiry
 }
 
 // endTimeout calls and clears the callback for the current timeout.
