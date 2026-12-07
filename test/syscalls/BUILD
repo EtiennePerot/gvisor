@@ -169,8 +169,6 @@ syscall_test(
     add_host_connector = True,
     add_hostinet = True,
     one_sandbox = False,
-    # Takes too long to run with S/R.
-    save = False,
     test = "//test/syscalls/linux:bind_external_test",
     # Shared mode tests replace /tmp which hides the files created for
     # add_host_connector. use_tmpfs makes shared mode be skipped.

@@ -286,6 +286,10 @@ type filesystem struct {
 	// save/restore. These are still accessible via open application FDs.
 	savedDeletedOpenDentries map[*dentry]struct{}
 
+	// savedHostBoundSockets records socket inodes that were bound
+	// pre-checkpoint.
+	savedHostBoundSockets map[*inode]struct{}
+
 	// released is nonzero once filesystem.Release has been called.
 	released atomicbitops.Int32
 }
