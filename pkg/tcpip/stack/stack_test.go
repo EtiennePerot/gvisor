@@ -1173,6 +1173,103 @@ func TestRemoveNIC(t *testing.T) {
 	}
 }
 
+// lifecycleEndpoint is a link endpoint that records Attach, Wait and Close
+// calls. Detaching, waiting and closing take the stack lock, like goroutines
+// that deliver packets.
+type lifecycleEndpoint struct {
+	stack.LinkEndpoint
+	s     *stack.Stack
+	calls []string
+}
+
+func (e *lifecycleEndpoint) lockStack() {
+	done := make(chan struct{})
+	go func() {
+		e.s.NICInfo()
+		close(done)
+	}()
+	<-done
+}
+
+// Attach implements stack.LinkEndpoint.Attach.
+func (e *lifecycleEndpoint) Attach(d stack.NetworkDispatcher) {
+	if d == nil {
+		e.calls = append(e.calls, "detach")
+		e.lockStack()
+	} else {
+		e.calls = append(e.calls, "attach")
+	}
+	e.LinkEndpoint.Attach(d)
+}
+
+// Wait implements stack.LinkEndpoint.Wait.
+func (e *lifecycleEndpoint) Wait() {
+	e.calls = append(e.calls, "wait")
+	e.lockStack()
+	e.LinkEndpoint.Wait()
+}
+
+// Close implements stack.LinkEndpoint.Close.
+func (e *lifecycleEndpoint) Close() {
+	e.calls = append(e.calls, "close")
+	e.lockStack()
+	e.LinkEndpoint.Close()
+}
+
+// TestDetachWithoutStackLock checks that link endpoints are detached, waited
+// on and closed without the stack lock held.
+func TestDetachWithoutStackLock(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		remove func(s *stack.Stack, id tcpip.NICID) tcpip.Error
+		want   []string
+	}{
+		{
+			name:   "RemoveNIC",
+			remove: (*stack.Stack).RemoveNIC,
+			want:   []string{"attach", "detach", "close"},
+		},
+		{
+			name: "SetNICStack",
+			remove: func(s *stack.Stack, id tcpip.NICID) tcpip.Error {
+				_, err := s.SetNICStack(id, stack.New(stack.Options{}))
+				return err
+			},
+			want: []string{"attach", "detach", "attach"},
+		},
+		{
+			name: "Destroy",
+			remove: func(s *stack.Stack, _ tcpip.NICID) tcpip.Error {
+				s.Destroy()
+				return nil
+			},
+			want: []string{"attach", "detach", "close", "wait"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const nicID = 1
+			s := stack.New(stack.Options{})
+			ep := &lifecycleEndpoint{LinkEndpoint: channel.New(0, defaultMTU, ""), s: s}
+			if err := s.CreateNIC(nicID, ep); err != nil {
+				t.Fatalf("CreateNIC(%d, _) = %s", nicID, err)
+			}
+			done := make(chan tcpip.Error, 1)
+			go func() { done <- test.remove(s, nicID) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%s = %s", test.name, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s did not return", test.name)
+			}
+			if diff := cmp.Diff(test.want, ep.calls); diff != "" {
+				t.Errorf("link endpoint calls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestRouteWithDownNIC(t *testing.T) {
 	tests := []struct {
 		name   string

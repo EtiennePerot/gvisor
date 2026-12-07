@@ -338,6 +338,33 @@ func TestNicExitingStackExitsBridgeToo(t *testing.T) {
 	}
 }
 
+// TestRemoveBridgeUnlinksPorts checks that removing a bridge leaves its ports
+// without a coordinator.
+func TestRemoveBridgeUnlinksPorts(t *testing.T) {
+	const (
+		nicID           = 5
+		bridgeID        = 7
+		channelLinkAddr = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x04")
+	)
+
+	s := stack.New(stack.Options{})
+	if err := s.CreateNIC(bridgeID, stack.NewBridgeEndpoint(1500)); err != nil {
+		t.Fatalf("s.CreateNIC(%d, _): %s", bridgeID, err)
+	}
+	if err := s.CreateNIC(nicID, ethernet.New(channel.New(1, header.EthernetMinimumSize, channelLinkAddr))); err != nil {
+		t.Fatalf("s.CreateNIC(%d, _): %s", nicID, err)
+	}
+	if err := s.SetNICCoordinator(nicID, bridgeID); err != nil {
+		t.Fatalf("s.SetNICCoordinator(%d, %d) = %s", nicID, bridgeID, err)
+	}
+	if err := s.RemoveNIC(bridgeID); err != nil {
+		t.Fatalf("s.RemoveNIC(%d) = %s", bridgeID, err)
+	}
+	if id, ok := s.GetNICCoordinatorID(nicID); ok {
+		t.Errorf("s.GetNICCoordinatorID(%d) = (%d, true), want (_, false)", nicID, id)
+	}
+}
+
 // makeEthernetFrame builds an inbound frame whose ethernet header is still in
 // the payload, for injection into a channel endpoint wrapped by ethernet.New.
 func makeEthernetFrame(src, dst tcpip.LinkAddress, proto tcpip.NetworkProtocolNumber, payload []byte) *stack.PacketBuffer {

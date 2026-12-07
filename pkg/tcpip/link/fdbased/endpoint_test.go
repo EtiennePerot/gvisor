@@ -597,6 +597,68 @@ func TestIovecBufferSkipVnetHdr(t *testing.T) {
 	}
 }
 
+func TestIovecBufferReleaseTwice(t *testing.T) {
+	b := newIovecBuffer(BufConfig, false /* skipsVnetHdr */)
+	b.nextIovecs()
+	b.release()
+	b.release()
+}
+
+func TestRecvMMsgDispatchAfterRelease(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatalf("Socketpair = %v", err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	ethHdr := []byte{
+		1, 2, 3, 4, 5, 60,
+		1, 2, 3, 4, 5, 61,
+		8, 0,
+	}
+	netHdr := []byte{0x40, 0, 0, 0}
+	frame := append(append([]byte(nil), ethHdr...), netHdr...)
+	sink := &fakeNetworkDispatcher{}
+	d, err := newRecvMMsgDispatcher(fds[0], &endpoint{
+		addr:       tcpip.LinkAddress(ethHdr[:header.EthernetAddressSize]),
+		hdrSize:    len(ethHdr),
+		dispatcher: sink,
+	}, &Options{ProcessorsPerChannel: 1})
+	if err != nil {
+		t.Fatalf("newRecvMMsgDispatcher = %v", err)
+	}
+	defer d.release()
+	defer func() {
+		for _, pkt := range sink.pkts {
+			pkt.DecRef()
+		}
+	}()
+
+	// The first dispatch sends 1 packet, filling up one message header.
+	// The second dispatch sends 2 packets, filling up two message headers.
+	// With a proper release, 3 packets should be received.
+	for _, n := range []int{1, 2} {
+		for i := 0; i < n; i++ {
+			if err := unix.Sendmsg(fds[1], frame, nil, nil, 0); err != nil {
+				t.Fatalf("Sendmsg = %v", err)
+			}
+		}
+		if ok, err := d.dispatch(); !ok || err != nil {
+			t.Fatalf("d.dispatch() = %v, %v", ok, err)
+		}
+		d.release()
+	}
+
+	if got, want := len(sink.pkts), 3; got != want {
+		t.Fatalf("len(sink.pkts) = %d, want %d", got, want)
+	}
+	for i, pkt := range sink.pkts {
+		if got, want := pkt.Data().Size(), len(netHdr); got != want {
+			t.Errorf("sink.pkts[%d].Data().Size() = %d, want %d", i, got, want)
+		}
+	}
+}
+
 // fakeNetworkDispatcher delivers packets to pkts.
 type fakeNetworkDispatcher struct {
 	pkts []*stack.PacketBuffer
