@@ -39,6 +39,7 @@ go_test(
     embed = [":forwardcmd"],
     deps = [
         "//pkg/state/statefile",
+        "//pkg/test/capabilitytest",
         "//runsc/flag",
         "@com_github_google_subcommands//:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",

@@ -163,18 +163,3 @@ go_test(
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
-
-go_test(
-    name = "statefile_output_permissions_test",
-    srcs = [
-        "statefile_fixture_test.go",
-        "statefile_output_permissions_test.go",
-    ],
-    data = ["//:release"],  # keep
-    embed = [":cmd"],
-    deps = [
-        "//pkg/state/statefile",
-        "//pkg/test/testutil",
-        "//runsc/specutils",
-    ],
-)

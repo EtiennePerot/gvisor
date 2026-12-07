@@ -15,7 +15,6 @@
 package forwardcmd
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -24,6 +23,7 @@ import (
 	"github.com/google/subcommands"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/state/statefile"
+	"gvisor.dev/gvisor/pkg/test/capabilitytest"
 	"gvisor.dev/gvisor/runsc/flag"
 )
 
@@ -133,10 +133,9 @@ func TestWriteOutputFileSymlinkDotDotTraversal(t *testing.T) {
 	}
 }
 
-func TestStatefileExecuteDirectoryWithoutReadPerm(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root bypasses DAC directory read permission check")
-	}
+func TestStatefileOutputPermissions(t *testing.T) {
+	capabilitytest.DropEffective(t, unix.CAP_DAC_OVERRIDE)
+	capabilitytest.DropEffective(t, unix.CAP_DAC_READ_SEARCH)
 
 	root := t.TempDir()
 	imgPath := filepath.Join(root, "meta.img")
@@ -164,7 +163,21 @@ func TestStatefileExecuteDirectoryWithoutReadPerm(t *testing.T) {
 		if err := fs.Parse(args); err != nil {
 			t.Fatalf("fs.Parse(%v): %v", args, err)
 		}
-		return cmd.Execute(context.Background(), fs)
+		return cmd.Execute(t.Context(), fs)
+	}
+
+	readonlyPath := filepath.Join(root, "readonly.txt")
+	const wantReadonly = "immutable-to-owner"
+	if err := os.WriteFile(readonlyPath, []byte(wantReadonly), 0444); err != nil {
+		t.Fatalf("WriteFile(%s): %v", readonlyPath, err)
+	}
+	if status := runStatefile("-get=k", "-output="+readonlyPath, imgPath); status != subcommands.ExitFailure {
+		t.Errorf("Statefile.Execute with 0444 output = %v, want ExitFailure", status)
+	}
+	if got, err := os.ReadFile(readonlyPath); err != nil {
+		t.Fatalf("ReadFile(%s): %v", readonlyPath, err)
+	} else if string(got) != wantReadonly {
+		t.Errorf("ReadFile(%s) = %q, want %q", readonlyPath, got, wantReadonly)
 	}
 
 	wxDir := filepath.Join(root, "wx_only")
@@ -174,6 +187,10 @@ func TestStatefileExecuteDirectoryWithoutReadPerm(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(wxDir, 0700) })
 	if err := os.Chmod(wxDir, 0300); err != nil {
 		t.Fatalf("Chmod(wxDir, 0300): %v", err)
+	}
+
+	if _, err := os.ReadDir(wxDir); !errors.Is(err, unix.EACCES) {
+		t.Fatalf("ReadDir(%s): got %v, want EACCES", wxDir, err)
 	}
 
 	wxOut := filepath.Join(wxDir, "out.txt")
