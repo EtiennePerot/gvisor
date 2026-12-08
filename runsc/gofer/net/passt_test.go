@@ -24,8 +24,6 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"runtime"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -513,20 +511,6 @@ func TestRunPasstModeBadFrameLength(t *testing.T) {
 	}
 }
 
-// waitForStartupGoroutines waits until certain Google-internal test setup goroutines
-// have finished, since their syscalls can conflict with netgofer's seccomp filters.
-//
-// TODO(gvisor.dev/issue/18157): clean this up
-func waitForStartupGoroutines() {
-	buf := make([]byte, 1<<20)
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		n := runtime.Stack(buf, true /* all */)
-		if !strings.Contains(string(buf[:n]), "/toollog.") {
-			return
-		}
-	}
-}
-
 // beforeSeccompChild runs in the child processes of the seccomp tests before
 // they install seccomp filters. A test file for a specific build environment
 // can set it to wait for startup work that makes syscalls that the filters do
@@ -565,7 +549,6 @@ func TestMain(m *testing.M) {
 // return.
 func runSeccompChild(role string) {
 	log.SetLevel(log.Info)
-	waitForStartupGoroutines()
 	beforeSeccompChild()
 	switch role {
 	case seccompChildPasstForward:
