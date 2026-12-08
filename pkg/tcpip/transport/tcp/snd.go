@@ -1327,7 +1327,11 @@ func (s *sender) detectLoss(seg *segment) (fastRetransmit bool) {
 		s.FastRecovery.HighRxt = s.SndUna - 1
 		// Do run SetPipe() to calculate the outstanding segments.
 		s.SetPipe()
-		s.state = tcpip.Disorder
+		// RTORecovery stays in effect until RACK enters recovery or the
+		// data sent before the retransmit timeout is acknowledged.
+		if s.state != tcpip.RTORecovery {
+			s.state = tcpip.Disorder
+		}
 		return false
 	}
 

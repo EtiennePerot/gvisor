@@ -492,7 +492,15 @@ func (rc *rackControl) recover(retransmitHead bool) {
 		if next != snd.writeNext {
 			snd.updateWriteNext(next)
 		}
-		snd.cc.HandleLossDetected()
+		// In RTORecovery, the retransmit timeout has already reduced the
+		// slow-start threshold for this flight.
+		//
+		// TODO(gvisor.dev/issue/18291): After a timeout, slow start
+		// to the threshold as RFC 5681 section 3.1 requires. enterRecovery
+		// sets the congestion window to the threshold plus 3.
+		if snd.state != tcpip.RTORecovery {
+			snd.cc.HandleLossDetected()
+		}
 		snd.enterRecovery()
 		// Unlike three duplicate ACKs, a RACK loss can be anywhere in the
 		// flight. For example, an RTO may already have repaired the head
