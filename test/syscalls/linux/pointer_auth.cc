@@ -17,12 +17,11 @@
 
 #include <stdint.h>
 
-#include <string>
-
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
+#include "test/util/platform_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/test_util.h"
@@ -83,13 +82,6 @@ uint64_t AuthIB(uint64_t ptr, uint64_t modifier) {
   return x17;
 }
 
-// PlatformSupported returns true on platforms that currently have working PAC.
-bool PlatformSupported() {
-  const std::string platform = GvisorPlatform();
-  return platform == Platform::kNative || platform == Platform::kSystrap ||
-         platform == Platform::kKVM;
-}
-
 // HostKernelSupported returns false for old host kernels that should not be
 // tested with PAC.
 bool HostKernelSupported(const KernelVersion& version) {
@@ -124,7 +116,8 @@ void SignSaveAuthenticate() {
 void SaveWithSignedReturnAddress() { CallWithSignedReturnAddress(&MaybeSave); }
 
 TEST(PointerAuthTest, SignedPointerSurvivesSaveRestore) {
-  SKIP_IF(!PlatformSupported() || !HasFeatPAuth());
+  SKIP_IF(PlatformSupportPointerAuth() != PlatformSupport::Allowed);
+  SKIP_IF(!HasFeatPAuth());
   SKIP_IF(
       !HostKernelSupported(ASSERT_NO_ERRNO_AND_VALUE(GetHostKernelVersion())));
 
@@ -136,7 +129,8 @@ TEST(PointerAuthTest, SignedPointerSurvivesSaveRestore) {
 }
 
 TEST(PointerAuthTest, SignedReturnAddressSurvivesSaveRestore) {
-  SKIP_IF(!PlatformSupported() || !HasFeatPAuth());
+  SKIP_IF(PlatformSupportPointerAuth() != PlatformSupport::Allowed);
+  SKIP_IF(!HasFeatPAuth());
   SKIP_IF(
       !HostKernelSupported(ASSERT_NO_ERRNO_AND_VALUE(GetHostKernelVersion())));
 

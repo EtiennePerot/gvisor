@@ -15,6 +15,7 @@ _CAPABILITY_ALIGNMENT_CHECK = "ALIGNMENT_CHECK"
 _CAPABILITY_MULTIPROCESS = "MULTIPROCESS"
 _CAPABILITY_INT3 = "INT3"
 _CAPABILITY_VSYSCALL = "VSYSCALL"
+_CAPABILITY_POINTER_AUTH = "POINTER_AUTH"
 
 # platform_capabilities maps platform names to a dictionary of capabilities mapped to
 # True (supported) or False (unsupported).
@@ -25,6 +26,7 @@ platform_capabilities = {
         _CAPABILITY_MULTIPROCESS: True,
         _CAPABILITY_INT3: True,
         _CAPABILITY_VSYSCALL: True,
+        _CAPABILITY_POINTER_AUTH: False,
     },
     "systrap": {
         _CAPABILITY_32BIT: False,
@@ -32,6 +34,7 @@ platform_capabilities = {
         _CAPABILITY_MULTIPROCESS: True,
         _CAPABILITY_INT3: True,
         _CAPABILITY_VSYSCALL: True,
+        _CAPABILITY_POINTER_AUTH: True,
     },
     "kvm": {
         _CAPABILITY_32BIT: False,
@@ -39,6 +42,7 @@ platform_capabilities = {
         _CAPABILITY_MULTIPROCESS: True,
         _CAPABILITY_INT3: False,
         _CAPABILITY_VSYSCALL: True,
+        _CAPABILITY_POINTER_AUTH: True,
     },
     "slimvm": {
         _CAPABILITY_32BIT: False,
@@ -46,6 +50,7 @@ platform_capabilities = {
         _CAPABILITY_MULTIPROCESS: True,
         _CAPABILITY_INT3: False,
         _CAPABILITY_VSYSCALL: True,
+        _CAPABILITY_POINTER_AUTH: False,
     },
 }
 

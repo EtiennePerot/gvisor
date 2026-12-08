@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <ostream>
+#include <string>
 #include <vector>
 
 #include "test/util/logging.h"
@@ -117,6 +118,26 @@ PlatformSupport PlatformSupportVsyscall() {
     std::cerr << "GVISOR_PLATFORM_SUPPORT variable does not contain VSYSCALL "
                  "support information: "
               << support << std::endl;
+    TEST_CHECK(false);
+  }
+  std::cerr << "GVISOR_PLATFORM_SUPPORT variable undefined" << std::endl;
+  TEST_CHECK(false);
+  __builtin_unreachable();
+}
+
+PlatformSupport PlatformSupportPointerAuth() {
+  const char* support = std::getenv("GVISOR_PLATFORM_SUPPORT");
+  if (support != nullptr) {
+    if (std::string(support).find("POINTER_AUTH:TRUE") != std::string::npos) {
+      return PlatformSupport::Allowed;
+    }
+    if (std::string(support).find("POINTER_AUTH:FALSE") != std::string::npos) {
+      return PlatformSupport::NotSupported;
+    }
+    std::cerr
+        << "GVISOR_PLATFORM_SUPPORT variable does not contain POINTER_AUTH "
+           "support information: "
+        << support << std::endl;
     TEST_CHECK(false);
   }
   std::cerr << "GVISOR_PLATFORM_SUPPORT variable undefined" << std::endl;
