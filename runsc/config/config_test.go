@@ -315,6 +315,11 @@ func TestInvalidFlags(t *testing.T) {
 			error: "invalid host fifo",
 		},
 		{
+			name:  "checkpointable",
+			value: "invalid",
+			error: "invalid checkpointable value",
+		},
+		{
 			name:  "overlay2",
 			value: "root:/tmp",
 			error: "unexpected medium: \"/tmp\"",

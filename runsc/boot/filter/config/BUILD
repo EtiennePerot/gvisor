@@ -39,6 +39,7 @@ go_library(
         "//pkg/sentry/platform/platforms",
         "//pkg/sentry/socket/hostinet",
         "//pkg/sentry/socket/plugin",
+        "//pkg/sentry/state/stateio",
         "//pkg/sync",
         "//pkg/tcpip/link/fdbased",
         "@org_golang_x_sync//errgroup:go_default_library",
