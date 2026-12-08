@@ -569,3 +569,82 @@ func TestDynamicTypeIdentifier(t *testing.T) {
 		t.Errorf("dynamic type is not same after marshalling and unmarshalling: before = %s, after = %s", s, res)
 	}
 }
+
+func BenchmarkGoMarshalNonPackedSlice(b *testing.B) {
+	var src, dst [64]test.Type8
+	analysis.RandomizeValue(&src)
+	var cc mockCopyContext
+	cc.populate(src)
+	expected := bytes.Clone(cc.taskMem.Bytes)
+	buf := bytes.Clone(expected)
+	var reader bytes.Reader
+	var writer bytes.Buffer
+	writer.Grow(len(expected))
+	resetDst := func() { clear(dst[:]) }
+	checkDst := func() bool { return reflect.DeepEqual(src, dst) }
+	for _, bench := range []struct {
+		name  string
+		reset func()
+		check func() bool
+		run   func() error
+	}{
+		{"CopyIn", resetDst, checkDst, func() error {
+			_, err := test.CopyType8SliceIn(&cc, 0, dst[:])
+			return err
+		}},
+		{
+			"CopyOut",
+			func() { clear(cc.taskMem.Bytes) },
+			func() bool { return bytes.Equal(cc.taskMem.Bytes, expected) },
+			func() error {
+				_, err := test.CopyType8SliceOut(&cc, 0, src[:])
+				return err
+			},
+		},
+		{
+			"MarshalUnsafe",
+			func() { clear(buf) },
+			func() bool { return bytes.Equal(buf, expected) },
+			func() error {
+				test.MarshalUnsafeType8Slice(src[:], buf)
+				return nil
+			},
+		},
+		{"UnmarshalUnsafe", resetDst, checkDst, func() error {
+			test.UnmarshalUnsafeType8Slice(dst[:], buf)
+			return nil
+		}},
+		{"Read", resetDst, checkDst, func() error {
+			reader.Reset(buf)
+			_, err := test.ReadType8Slice(&reader, dst[:])
+			return err
+		}},
+		{
+			"Write",
+			writer.Reset,
+			func() bool { return bytes.Equal(writer.Bytes(), expected) },
+			func() error {
+				writer.Reset()
+				_, err := test.WriteType8Slice(&writer, src[:])
+				return err
+			},
+		},
+	} {
+		b.Run(bench.name, func(b *testing.B) {
+			copy(cc.taskMem.Bytes, expected)
+			copy(buf, expected)
+			bench.reset()
+			if bench.check() {
+				b.Fatal("destination already matches source before marshalling")
+			}
+			for b.Loop() {
+				if err := bench.run(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if !bench.check() {
+				b.Fatal("data corruption across slice marshalling")
+			}
+		})
+	}
+}
