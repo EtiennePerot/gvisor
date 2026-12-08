@@ -46,11 +46,12 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		},
 		seccomp.PerArg{
 			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.F_SETFL),
+			seccomp.EqualTo(unix.F_GETFD),
 		},
 		seccomp.PerArg{
 			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.F_GETFD),
+			seccomp.EqualTo(unix.F_SETFL),
+			seccomp.BitsAllowlist(linux.O_ACCMODE | linux.O_NONBLOCK | linux.O_LARGEFILE),
 		},
 	},
 	unix.SYS_FUTEX: seccomp.Or{

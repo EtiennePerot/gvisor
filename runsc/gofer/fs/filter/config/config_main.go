@@ -46,16 +46,17 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		},
 		seccomp.PerArg{
 			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.F_SETFL),
-		},
-		seccomp.PerArg{
-			seccomp.AnyValue{},
 			seccomp.EqualTo(unix.F_GETFD),
 		},
 		// Used by flipcall.PacketWindowAllocator.Init().
 		seccomp.PerArg{
 			seccomp.AnyValue{},
 			seccomp.EqualTo(unix.F_ADD_SEALS),
+		},
+		seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.F_SETFL),
+			seccomp.BitsAllowlist(linux.O_ACCMODE | linux.O_NONBLOCK | linux.O_LARGEFILE | linux.O_NOFOLLOW | linux.O_PATH),
 		},
 	},
 	unix.SYS_STATX: seccomp.PerArg{
