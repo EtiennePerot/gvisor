@@ -603,6 +603,8 @@ func (graph *modGraph) repoRefs() ([]repoRef, error) {
 			// The public LLVM source extension supplies linked Clang libraries.
 		case strings.HasSuffix(u.Key, "%go_deps"):
 			// Go repos imported from the gazelle go_deps extension.
+		case strings.HasSuffix(u.Key, "%pip"):
+			return nil, fmt.Errorf("pip extension %s requires wheel license auditing", u.Key)
 		case strings.HasSuffix(u.Key, "//qemu/extension:qemu.bzl%qemu"):
 			// The public user toolchain refers to indirect archive repos. Audit
 			// its complete user-mode family, including unselected architectures.
