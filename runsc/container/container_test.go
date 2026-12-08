@@ -5271,7 +5271,57 @@ func TestFDPassingRun(t *testing.T) {
 		t.Fatalf("error creating pipes: %v", err)
 	}
 	defer cleanup()
+	testFDPassingRun(t, guestRead, hostWrite, hostRead, guestWrite)
+}
 
+// TestFDPassingRunOpenFlags passes FDs that have open flags which pipes from
+// pipe(2) do not have.
+func TestFDPassingRunOpenFlags(t *testing.T) {
+	const guestFlags = unix.O_DSYNC | unix.O_NOFOLLOW | unix.O_NOATIME | unix.O_SYNC
+	dir := t.TempDir()
+	guestRead, hostWrite, err := openFIFO(filepath.Join(dir, "host-to-guest"), guestFlags, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestRead.Close()
+	defer hostWrite.Close()
+	hostRead, guestWrite, err := openFIFO(filepath.Join(dir, "guest-to-host"), 0, guestFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostRead.Close()
+	defer guestWrite.Close()
+	testFDPassingRun(t, guestRead, hostWrite, hostRead, guestWrite)
+}
+
+// openFIFO creates a FIFO at `path` and returns its read end and write end.
+// Both ends are in blocking mode.
+func openFIFO(path string, readFlags, writeFlags int) (*os.File, *os.File, error) {
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		return nil, nil, fmt.Errorf("cannot create FIFO: %w", err)
+	}
+	r, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|readFlags, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot open read end of FIFO: %w", err)
+	}
+	read := os.NewFile(uintptr(r), path)
+	w, err := unix.Open(path, unix.O_WRONLY|unix.O_CLOEXEC|writeFlags, 0)
+	if err != nil {
+		read.Close()
+		return nil, nil, fmt.Errorf("cannot open write end of FIFO: %w", err)
+	}
+	write := os.NewFile(uintptr(w), path)
+	if err := unix.SetNonblock(r, false); err != nil {
+		read.Close()
+		write.Close()
+		return nil, nil, fmt.Errorf("cannot make read end of FIFO blocking: %w", err)
+	}
+	return read, write, nil
+}
+
+// testFDPassingRun starts a container with `guestRead` and `guestWrite`
+// passed to it, and checks that the container copies data between them.
+func testFDPassingRun(t *testing.T, guestRead, hostWrite, hostRead, guestWrite *os.File) {
 	// In the guest, read from the host and write the result back to the host.
 	conf := testutil.TestConfig(t)
 	cmd := fmt.Sprintf("cat /proc/self/fd/%d > /proc/self/fd/%d", int(guestRead.Fd()), int(guestWrite.Fd()))
