@@ -386,13 +386,14 @@ func TestHostnetWithRawSockets(t *testing.T) {
 
 	// Creating loader should fail.
 	l, err := New(Args{
-		ID:              "should-fail",
-		Spec:            testSpec(),
-		Conf:            conf,
-		DevGoferFD:      -1,
-		PodInitConfigFD: -1,
-		ExecFD:          -1,
-		CPUDMALatencyFD: -1,
+		ID:               "should-fail",
+		Spec:             testSpec(),
+		Conf:             conf,
+		DevGoferFD:       -1,
+		PodInitConfigFD:  -1,
+		ExecFD:           -1,
+		RootfsUpperTarFD: -1,
+		CPUDMALatencyFD:  -1,
 	})
 	if err == nil {
 		l.Destroy()
