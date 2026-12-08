@@ -18,7 +18,6 @@
 #include <fcntl.h>
 #include <linux/fuse.h>
 #include <poll.h>
-#include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -38,8 +37,8 @@ namespace testing {
 
 namespace {
 
-ssize_t WriteFuseReply(int fd, uint64_t unique, const void* payload,
-                       size_t size, int error) {
+auto WriteFuseReply(int fd, uint64_t unique, const void* payload, size_t size,
+                    int error) {
   fuse_out_header out_hdr = {
       .len = static_cast<uint32_t>(sizeof(out_hdr) + size),
       .error = error,
@@ -96,7 +95,7 @@ void RunFuseServer(
     };
     ASSERT_THAT(RetryEINTR(poll)(fds, 2, -1), SyscallSucceeds());
     if (fds[1].revents & POLLIN) break;
-    ssize_t res = RetryEINTR(read)(fd.get(), req_buf, sizeof(req_buf));
+    const auto res = RetryEINTR(read)(fd.get(), req_buf, sizeof(req_buf));
     if (res < 0 && errno == EAGAIN) continue;
     ASSERT_THAT(
         res, SyscallSucceedsWithValue(::testing::Ge(sizeof(fuse_in_header))));
