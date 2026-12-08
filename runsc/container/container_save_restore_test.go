@@ -40,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state"
@@ -394,6 +395,71 @@ func TestCheckpointRestore(t *testing.T) {
 						return testutil.NewSpecWithArgs("bash", "-c", script)
 					})
 				})
+			}
+		})
+	}
+}
+
+// TestDirectCheckpoint verifies that a checkpoint with `O_DIRECT` works only
+// in a sandbox that started with `--checkpointable=directio`.
+// Otherwise the checkpoint fails and the sandbox keeps running.
+// A sandbox with the `direct` checkpoint annotation starts only with the flag.
+func TestDirectCheckpoint(t *testing.T) {
+	for _, annotations := range []map[string]string{
+		{sentryapi.AnnotationCheckpointPath: makeTempDir(t, "image"), sentryapi.AnnotationCheckpointDirect: "true"},
+		{sentryapi.AnnotationFSCheckpointPath: makeTempDir(t, "image"), sentryapi.AnnotationFSCheckpointDirect: "true"},
+	} {
+		conf := testutil.TestConfig(t)
+		spec := testutil.NewSpecWithArgs("sleep", "1000")
+		spec.Annotations = annotations
+		cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: setupBundle(t, conf, spec)})
+		if err == nil {
+			cont.Destroy()
+		}
+		if err == nil || !strings.Contains(err.Error(), "--checkpointable") {
+			t.Errorf("container creation with %v got error %v, want an error with --checkpointable", annotations, err)
+		}
+	}
+
+	probe, err := os.CreateTemp(testutil.TmpDir(), "direct")
+	if err != nil {
+		t.Fatalf("os.CreateTemp failed: %v", err)
+	}
+	probe.Close()
+	defer os.Remove(probe.Name())
+	probeFD, err := unix.Open(probe.Name(), unix.O_WRONLY|unix.O_DIRECT, 0)
+	if err != nil {
+		t.Skipf("no O_DIRECT in %q: %v", testutil.TmpDir(), err)
+	}
+	unix.Close(probeFD)
+
+	for _, checkpointable := range []config.Checkpointable{config.CheckpointableDefault, config.CheckpointableDirectIO} {
+		t.Run(checkpointable.String(), func(t *testing.T) {
+			conf := overlayTestConfig(t)
+			conf.Checkpointable = checkpointable
+			wantErr := checkpointable != config.CheckpointableDirectIO
+			spec := testutil.NewSpecWithArgs("sleep", "1000")
+			spec.Root.Readonly = false
+			cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), nil /* mutateArgs */)
+			for _, tc := range []struct {
+				name       string
+				checkpoint func(imagePath string) error
+			}{
+				{"checkpoint", func(imagePath string) error {
+					return cont.Checkpoint(conf, imagePath, sandbox.CheckpointOpts{Direct: true, Resume: true, Compression: statefile.CompressionLevelNone})
+				}},
+				{"fscheckpoint", func(imagePath string) error {
+					return cont.FSSave(conf, imagePath, sandbox.FSSaveOpts{Direct: true, Paths: []string{fscheckpoint.AllTmpfsPath}})
+				}},
+			} {
+				if err := tc.checkpoint(makeTempDir(t, "image")); (err != nil) != wantErr {
+					t.Errorf("%s got error %v, want error: %t", tc.name, err, wantErr)
+				} else if err != nil && !strings.Contains(err.Error(), "--checkpointable") {
+					t.Errorf("%s got error %v, want an error with --checkpointable", tc.name, err)
+				}
+				if ws, err := execute(conf, cont, "/bin/true"); err != nil || ws.ExitStatus() != 0 {
+					t.Fatalf("sandbox does not run after %s: status %v, error %v", tc.name, ws, err)
+				}
 			}
 		})
 	}

@@ -214,6 +214,17 @@ func filterAllows(t *testing.T, compiled bpf.Program, sysno uintptr, args [6]uin
 	}
 }
 
+// TestMadviseRefusal verifies that the filter refuses a `madvise(2)`
+// advice that the gofer does not use.
+func TestMadviseRefusal(t *testing.T) {
+	if isInstrumentationEnabled() {
+		t.Skip("instrumentation allows every madvise(2) call")
+	}
+	if filterAllows(t, compileFilter(t, Options{}), unix.SYS_MADVISE, [6]uint64{0x1000, 4096, unix.MADV_POPULATE_WRITE}) {
+		t.Error("madvise(MADV_POPULATE_WRITE) is allowed")
+	}
+}
+
 func TestRPCSyscalls(t *testing.T) {
 	const (
 		fd         = 10

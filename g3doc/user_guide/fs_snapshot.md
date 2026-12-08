@@ -83,7 +83,7 @@ runsc create --fs-restore-image-path=<path> <container ID>
 gVisor also lets the workload *inside* the sandbox trigger filesystem
 checkpoints, without any external call to `runsc`.
 
-This functionality is configured entirely through OCI runtime spec
+This functionality is configured through OCI runtime spec
 **annotations** and is exposed to the workload through files under
 `/proc/gvisor/`.
 
@@ -116,7 +116,7 @@ Annotation                                | Description                         
 `dev.gvisor.internal.fscheckpoint.path`   | Directory where filesystem checkpoint files are written. Required to enable.                                | (required)
 `dev.gvisor.internal.fscheckpoint.enable` | Per-container; creates a writable `/proc/gvisor/fscheckpoint` so the workload can trigger an FS checkpoint. | `false`
 `dev.gvisor.internal.fscheckpoint.resume` | Keep the sandbox running after the filesystem checkpoint (analogous to `--leave-running`).                  | `false`
-`dev.gvisor.internal.fscheckpoint.direct` | Use `O_DIRECT` for filesystem checkpoint I/O.                                                               | `false`
+`dev.gvisor.internal.fscheckpoint.direct` | Use `O_DIRECT` for filesystem checkpoint I/O. Needs the `--checkpointable=directio` runsc flag.             | `false`
 `dev.gvisor.internal.fscheckpoint.paths`  | Comma-separated list of paths inside the containers to snapshot. Format: `[container_id:]path`.             | `/` (all containers)
 
 ### Triggering and waiting via `/proc/gvisor/fscheckpoint`
