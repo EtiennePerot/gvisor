@@ -42,7 +42,8 @@ func TestFilterOptimizationsResultInConsistentProgram(t *testing.T) {
 func fuzzFilterOptimizationsResultInConsistentProgram(f secfuzz.FuzzLike) {
 	f.Helper()
 	filterOpts := config.Options{
-		Platform: (&systrap.Systrap{}).SeccompInfo(),
+		Platform:           (&systrap.Systrap{}).SeccompInfo(),
+		CheckpointDirectIO: true,
 	}
 	rules, denyRules := config.Rules(filterOpts)
 	ruleSets := []seccomp.RuleSet{

@@ -31,7 +31,10 @@ func TestFDWriterDoubleClose(t *testing.T) {
 	defer unix.Close(readFD)
 
 	// NewFDWriter takes ownership of writeFD.
-	w := NewFDWriter(int32(writeFD), 4096, 1, 1)
+	w, err := NewFDWriter(int32(writeFD), 4096, 1, 1)
+	if err != nil {
+		t.Fatalf("NewFDWriter failed: %v", err)
+	}
 
 	// First close should succeed.
 	if err := w.Close(); err != nil {

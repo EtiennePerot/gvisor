@@ -112,6 +112,7 @@ func TestOptionsConfigKey(t *testing.T) {
 		"HostNetwork":           func(opt *Options) { opt.HostNetwork = !opt.HostNetwork },
 		"HostNetworkRawSockets": func(opt *Options) { opt.HostNetworkRawSockets = !opt.HostNetworkRawSockets },
 		"HostFS":                func(opt *Options) { opt.HostFS = (opt.HostFS + 1) % (HostFSReadWrite + 1) },
+		"CheckpointDirectIO":    func(opt *Options) { opt.CheckpointDirectIO = !opt.CheckpointDirectIO },
 		"ProfileEnable":         func(opt *Options) { opt.ProfileEnable = !opt.ProfileEnable },
 		"NVProxy":               func(opt *Options) { opt.NVProxy = !opt.NVProxy },
 		"NVProxyCaps":           func(opt *Options) { opt.NVProxyCaps = ^opt.NVProxyCaps },
@@ -249,6 +250,25 @@ func filterAllows(t *testing.T, compiled bpf.Program, sysno uintptr, args [6]uin
 		t.Fatalf("syscall %d with args %#x: %v", sysno, args, err)
 	}
 	return got == uint32(linux.SECCOMP_RET_ALLOW)
+}
+
+// TestDefaultRefusals verifies that the default filter refuses the Linux AIO
+// syscalls and a `madvise(2)` advice that the Sentry does not use without
+// nvproxy.
+func TestDefaultRefusals(t *testing.T) {
+	compiled := compileFilter(t, Options{Platform: (&systrap.Systrap{}).SeccompInfo()})
+	for _, sysno := range []uintptr{unix.SYS_IO_SETUP, unix.SYS_IO_DESTROY, unix.SYS_IO_GETEVENTS, unix.SYS_IO_SUBMIT} {
+		if filterAllows(t, compiled, sysno, [6]uint64{}) {
+			t.Errorf("syscall %d is allowed", sysno)
+		}
+	}
+	if isInstrumentationEnabled() {
+		// Instrumentation allows every madvise(2) call.
+		return
+	}
+	if filterAllows(t, compiled, unix.SYS_MADVISE, [6]uint64{0x1000, 4096, unix.MADV_POPULATE_READ}) {
+		t.Error("madvise(MADV_POPULATE_READ) is allowed")
+	}
 }
 
 func TestMknodat(t *testing.T) {
