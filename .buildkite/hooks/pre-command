@@ -107,8 +107,9 @@ if [[ "${BUILDKITE_PIPELINE_INSTALL_RUNTIME:-}" == "true" ]]; then
     chmod -R +x "$BUILDKITE_STAGED_BINARIES_DIRECTORY"
     runsc="$BUILDKITE_STAGED_BINARIES_DIRECTORY/runsc"
   else
-    make release-tarball DESTINATION=bin/
-    sudo tar -C /usr/local/bin -xf bin/gvisor.tar.bz2
+    archive=bin/gvisor.tar.bz2
+    make copy OPTIONS="-c opt" TARGETS=//debian:gvisor-release-tar-bz2 DESTINATION="$archive"
+    sudo tar -C /usr/local/bin -xf "$archive"
     runsc=/usr/local/bin/runsc
   fi
   read -r -a runtime_args <<< "${RUNTIME_ARGS:-}"
