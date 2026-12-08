@@ -80,8 +80,7 @@ func execOrFatal(ctx context.Context, t *testing.T, d *dockerutil.Container, arg
 func spawnSystemdContainer(ctx context.Context, t *testing.T, image string) *dockerutil.Container {
 	t.Helper()
 	return spawnSystemdContainerWithOpts(ctx, t, dockerutil.RunOpts{
-		Image:      image,
-		Privileged: true,
+		Image: image,
 	})
 }
 
@@ -93,6 +92,16 @@ func spawnSystemdContainerWithOpts(ctx context.Context, t *testing.T, opts docke
 	cu := cleanup.Make(func() { d.CleanUp(ctx) })
 	defer cu.Clean()
 
+	// systemd needs a writable cgroup mount, CAP_SYS_ADMIN to sandbox units
+	// in their own mount namespaces, and CAP_NET_ADMIN to set up their
+	// private networks. Docker versions before 28 can only make the cgroup
+	// mount writable in privileged mode.
+	if dockerutil.SupportsWritableCgroups() {
+		opts.SecurityOpts = append(opts.SecurityOpts, "writable-cgroups=true")
+		opts.CapAdd = append(opts.CapAdd, "SYS_ADMIN", "NET_ADMIN")
+	} else {
+		opts.Privileged = true
+	}
 	if err := d.Spawn(ctx, opts); err != nil {
 		t.Fatalf("docker run failed: %v", err)
 	}
@@ -534,10 +543,13 @@ func TestSystemdDocker(t *testing.T) {
 	// host cgroup namespace (docker's default on cgroup v1 hosts), systemd's
 	// root is not the cgroupfs root, so runc would freeze an empty cgroup on
 	// pause while the container keeps running. This happens on Linux too.
+	//
+	// Nested runc creates a session keyring, but Docker's default seccomp
+	// profile blocks keyctl(2).
 	d := spawnSystemdContainerWithOpts(ctx, t, dockerutil.RunOpts{
 		Image:        "systemd-services",
-		Privileged:   true,
 		CgroupnsMode: "private",
+		SecurityOpts: []string{"seccomp=unconfined"},
 	})
 	defer d.CleanUp(ctx)
 

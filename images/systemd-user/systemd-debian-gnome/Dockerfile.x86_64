@@ -2,7 +2,9 @@
 # session, accessible over RDP from port 3389.
 #
 #   docker build -t systemd-debian-gnome - < Dockerfile.x86_64
-#   docker run -d --runtime=runsc --name gnome --privileged \
+#   docker run -d --runtime=runsc --name gnome \
+#     --security-opt writable-cgroups=true \
+#     --cap-add SYS_ADMIN --cap-add NET_ADMIN \
 #     -p 127.0.0.1:3389:3389 \
 #     systemd-debian-gnome
 #   xfreerdp3 /v:localhost:3389 /u:gnome /p:gnome /cert:ignore /sound

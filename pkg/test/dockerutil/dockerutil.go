@@ -141,6 +141,13 @@ func IsRestoreSupported() bool {
 	return major <= 27
 }
 
+// SupportsWritableCgroups returns true if Docker supports the
+// "writable-cgroups" security option, which Docker 28 added.
+func SupportsWritableCgroups() bool {
+	major, _ := getDockerVersion()
+	return major >= 28
+}
+
 // RuntimePath returns the binary path for the current runtime.
 func RuntimePath() (string, error) {
 	rs, err := runtimeMap()
