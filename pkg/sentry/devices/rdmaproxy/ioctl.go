@@ -243,7 +243,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 				return 0, err
 			}
 		}
-		mp, err := fd.prepareCreateDMA(t, staged)
+		mp, err := fd.driver.PrepareCreateDMA(t, hdr.ObjectID, attrs, staged[ib.UVERBS_ATTR_UHW_IN])
 		if err != nil {
 			log.Warningf("rdmaproxy: CQ/QP/SRQ CREATE page mirroring: %v", err)
 			return 0, err
@@ -577,18 +577,6 @@ func (fd *uverbsFD) prepareDMABufFD(t *kernel.Task, attrs []ib.UverbsAttr, xlats
 	*xlats = append(*xlats, xlat{attr: a, orig: a.Data})
 	a.Data = uint64(uint32(hostFD))
 	return func() { file.DecRef(t) }, nil
-}
-
-// prepareCreateDMA hands the copied-in UHW_IN driver payload to the vendor
-// driver so it can mirror the CQ/QP/SRQ work-queue and doorbell buffers and
-// rewrite the embedded addresses in place.
-func (fd *uverbsFD) prepareCreateDMA(t *kernel.Task, staged map[uint16][]byte) (*PinnedDMABufs, error) {
-	uhw := staged[ib.UVERBS_ATTR_UHW_IN]
-	if uhw == nil {
-		// No driver payload (absent, or inline with no buffer pointers).
-		return nil, nil
-	}
-	return fd.driver.PrepareCreateDMA(t, uhw)
 }
 
 // wrapAsyncEventFD wraps the host async-event fd the kernel wrote into the FD

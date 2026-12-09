@@ -15,6 +15,7 @@ go_library(
         "//runsc:__subpackages__",
     ],
     deps = [
+        "//pkg/abi/ib",
         "//pkg/sentry/devices/rdmaproxy",
         "//pkg/sentry/kernel",
     ],
