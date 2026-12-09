@@ -24,9 +24,10 @@ import (
 
 // profileFilters returns extra syscalls made by runtime/pprof package.
 func profileFilters() seccomp.SyscallRules {
+	atFDCWD := unix.AT_FDCWD
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		unix.SYS_OPENAT: seccomp.PerArg{
-			seccomp.AnyValue{},
+			seccomp.EqualTo(uintptr(atFDCWD)),
 			seccomp.AnyValue{},
 			seccomp.EqualTo(unix.O_RDONLY | unix.O_LARGEFILE | unix.O_CLOEXEC),
 		},
