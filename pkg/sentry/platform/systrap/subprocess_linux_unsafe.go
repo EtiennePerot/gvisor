@@ -37,3 +37,15 @@ func unmaskAllSignals() unix.Errno {
 	errno := hostsyscall.RawSyscallErrno6(unix.SYS_RT_SIGPROCMASK, linux.SIG_SETMASK, uintptr(unsafe.Pointer(&set)), 0, linux.SignalSetSize, 0, 0)
 	return errno
 }
+
+// dropAllCapsInChild clears the permitted, effective, inheritable and ambient
+// capability sets of the current thread. The bounding set does not change.
+// Safe to call in a child process after fork().
+//
+//go:nosplit
+//go:norace
+func dropAllCapsInChild() unix.Errno {
+	header := linux.CapUserHeader{Version: linux.LINUX_CAPABILITY_VERSION_3}
+	var data [2]linux.CapUserData
+	return hostsyscall.RawSyscallErrno(unix.SYS_CAPSET, uintptr(unsafe.Pointer(&header)), uintptr(unsafe.Pointer(&data[0])), 0)
+}
