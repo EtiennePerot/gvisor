@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -159,6 +160,17 @@ const (
 	CoreTagOwn = "own"
 )
 
+// Normalized values for `Posture.SealedBinary`.
+const (
+	// SealedBinaryNone means no mapping of the binary is sealed.
+	SealedBinaryNone = "none"
+
+	// SealedBinaryReadOnly means the code of the binary and at least one
+	// mapping of its read-only data are sealed, and no mapping with write
+	// permission is.
+	SealedBinaryReadOnly = "read-only"
+)
+
 // FD classes reported in `FDTable.Classes`.
 const (
 	FDDirectory = "dir"
@@ -215,6 +227,10 @@ type Posture struct {
 	// process and of its descendants (e.g. systrap stubs), or describes them
 	// if they are mixed.
 	CoreTag string
+
+	// SealedBinary classifies which mappings of the binary of the process are
+	// sealed with `mseal(2)`, or lists them if they match no class.
+	SealedBinary string
 
 	// Children counts the process's direct children by command name.
 	// Useful for debugging, not used for comparison.
@@ -488,6 +504,9 @@ func Collect(opts Opts) (*Posture, error) {
 	}
 	if posture.CoreTag, err = collectCoreTag(p, ref); err != nil {
 		return nil, fmt.Errorf("collecting core tags: %w", err)
+	}
+	if posture.SealedBinary, err = collectSealedBinary(p); err != nil {
+		return nil, fmt.Errorf("collecting sealed mappings: %w", err)
 	}
 	if posture.Children, err = collectChildren(p); err != nil {
 		return nil, fmt.Errorf("collecting children: %w", err)
@@ -1634,6 +1653,88 @@ func collectCoreTag(p, ref *proc) (string, error) {
 	}
 	sort.Strings(mixed)
 	return fmt.Sprintf("mixed (reference has tag %d): %s", refTag, strings.Join(mixed, "; ")), nil
+}
+
+// sealsObservable reports whether this kernel has `mseal(2)` and shows seals
+// in `/proc/<pid>/smaps`.
+// The page that it seals stays mapped.
+var sealsObservable = sync.OnceValues(func() (bool, error) {
+	page, err := unix.Mmap(-1, 0, unix.Getpagesize(), unix.PROT_READ, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	if err != nil {
+		return false, fmt.Errorf("cannot map a page: %w", err)
+	}
+	if err := unix.Mseal(page, 0); err != nil {
+		_ = unix.Munmap(page)
+		if err == unix.ENOSYS {
+			return false, nil
+		}
+		return false, fmt.Errorf("cannot seal a page: %w", err)
+	}
+	smaps, err := os.ReadFile("/proc/self/smaps")
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(smaps), "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == "VmFlags:" && slices.Contains(fields, "sl") {
+			return true, nil
+		}
+	}
+	return false, nil
+})
+
+func collectSealedBinary(p *proc) (string, error) {
+	exe, err := os.Readlink(p.path("exe"))
+	if err != nil {
+		return "", err
+	}
+	smaps, err := p.read("smaps")
+	if err != nil {
+		return "", err
+	}
+	var (
+		perms    string // Of the current mapping, if it is a mapping of `exe`.
+		mappings []string
+		// Mappings with write permission, e.g. `.data`, `.bss`.
+		writableSealed bool
+		// Mappings with execute permission.
+		codeSealed, codeUnsealed bool
+		// Other mappings. A `PT_GNU_RELRO` range, if any, is not sealed.
+		dataSealed bool
+	)
+	for _, line := range strings.Split(smaps, "\n") {
+		fields := strings.Fields(line)
+		switch {
+		case len(fields) == 0:
+		case !strings.HasSuffix(fields[0], ":"):
+			// start-end perms offset dev inode [path]
+			perms = ""
+			if len(fields) > 5 && strings.Join(fields[5:], " ") == exe {
+				perms = fields[1]
+			}
+		case fields[0] == "VmFlags:" && perms != "":
+			sealed := slices.Contains(fields, "sl")
+			mappings = append(mappings, fmt.Sprintf("%s sealed=%t", perms, sealed))
+			switch {
+			case strings.Contains(perms, "w"):
+				writableSealed = writableSealed || sealed
+			case strings.Contains(perms, "x"):
+				codeSealed = codeSealed || sealed
+				codeUnsealed = codeUnsealed || !sealed
+			default:
+				dataSealed = dataSealed || sealed
+			}
+		}
+	}
+	switch {
+	case len(mappings) == 0:
+		return "", fmt.Errorf("no mapping of %q in smaps", exe)
+	case !writableSealed && !codeSealed && !dataSealed:
+		return SealedBinaryNone, nil
+	case !writableSealed && codeSealed && !codeUnsealed && dataSealed:
+		return SealedBinaryReadOnly, nil
+	default:
+		return strings.Join(mappings, ", "), nil
+	}
 }
 
 func collectChildren(p *proc) (map[string]int, error) {

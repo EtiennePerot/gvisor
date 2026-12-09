@@ -18,6 +18,7 @@ package sentrycmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -781,6 +782,11 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	// 'l' must be destroyed explicitly after this point!
 
 	l.PreSeccompCallback = func() {
+		if err := hostmm.SealReadOnlyBinaryMappings(); errors.Is(err, unix.ENOSYS) {
+			log.Warningf("SECURITY: Cannot seal the code and the read-only data of the Sentry: mseal(2) returned ENOSYS.")
+		} else if err != nil {
+			util.Fatalf("sealing the Sentry binary: %v", err)
+		}
 		if b.procMountSyncFD != -1 {
 			// Call validateOpenFDs() before umounting /proc.
 			validateOpenFDs(bootArgs.PassFDs, procSelfFD)
