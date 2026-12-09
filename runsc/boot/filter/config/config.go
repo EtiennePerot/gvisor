@@ -251,6 +251,12 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	if opt.HostFS != HostFSNone {
 		s.Merge(hostFilesystemFilters(opt.HostFS, vars))
 	}
+	if opt.HostFS == HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
+		s.Merge(devGoferFilters())
+	}
+	if !opt.HostNetwork {
+		s.Merge(netstackLinkFilters())
+	}
 	if opt.NoMadvFree {
 		s.Merge(madvDontNeedFilters())
 	}
