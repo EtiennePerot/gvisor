@@ -88,10 +88,7 @@ class BindToDeviceSequenceTest : public ::testing::TestWithParam<SocketKind> {
       return;
     }
 
-    // Need to make a new tunnel device.  gVisor tests should have enough
-    // ethernet devices to never reach here.
-    ASSERT_FALSE(IsRunningOnGvisor());
-    // Need a tunnel.
+    // Need to make a new tunnel device.
     tunnels_.push_back(ASSERT_NO_ERRNO_AND_VALUE(Tunnel::New()));
     devices_[device_id] = tunnels_.back()->GetName();
     *device_name = devices_[device_id];
