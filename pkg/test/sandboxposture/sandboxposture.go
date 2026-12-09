@@ -426,7 +426,7 @@ var platformGoDebug = map[string]string{
 // GoDebug returns the expected GODEBUG for a sandbox on the given platform.
 // profile is whether the sandbox runs with --profile.
 func GoDebug(platform string, profile bool) string {
-	godebug := "containermaxprocs=0"
+	godebug := "containermaxprocs=0,madvdontneed=0"
 	if p := platformGoDebug[platform]; p != "" {
 		godebug += "," + p
 	}
