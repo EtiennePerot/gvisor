@@ -46,6 +46,8 @@ cc_binary(
         "-fno-stack-protector",
     ],
     features = [
+        # CFI requires ThinLTO, which is disabled below.
+        "-cfi",
         "-coverage",
         "-default_link_flags",
         "-pie",
