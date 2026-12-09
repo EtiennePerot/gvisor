@@ -15,14 +15,78 @@
 package nvproxy
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 )
+
+// TestCapSetUsage changes global log state, so it must not run in parallel.
+func TestCapSetUsage(t *testing.T) {
+	oldEmitter := log.Log().Emitter
+	oldLevel := log.Warning
+	if log.Log().IsLogging(log.Debug) {
+		oldLevel = log.Debug
+	} else if log.Log().IsLogging(log.Info) {
+		oldLevel = log.Info
+	}
+	t.Cleanup(func() {
+		log.SetTarget(oldEmitter)
+		log.SetLevel(oldLevel)
+	})
+	var output strings.Builder
+	log.SetTarget(&log.Writer{Next: &output})
+	log.SetLevel(log.Info)
+
+	nvp := &nvproxy{capsEnabled: nvconf.CapCompute | nvconf.CapUtility | nvconf.CapVideo}
+	fi := &frontendIoctlState{fd: &frontendFD{dev: &frontendDevice{nvp: nvp}}}
+	ui := &uvmIoctlState{nvp: nvp}
+	// An operation that passes the capability check counts as used even if
+	// the handler then fails.
+	errHandler := errors.New("handler failed")
+	fe := feHandler(func(*frontendIoctlState) (uintptr, error) {
+		return 0, errHandler
+	}, nvconf.CapGraphics|nvconf.CapVideo)
+	ctrl := ctrlHandler(func(*frontendIoctlState, *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
+		return 0, errHandler
+	}, nvconf.CapCompute)
+	alloc := allocHandler(func(*frontendIoctlState, *nvgpu.NVOS64_PARAMETERS, bool) (uintptr, error) {
+		return 0, errHandler
+	}, nvconf.CapUtility)
+	uvm := uvmHandler(func(*uvmIoctlState) (uintptr, error) {
+		return 0, errHandler
+	}, nvconf.CapCompute|nvconf.CapUtility)
+	for range 2 {
+		for _, handle := range []func() (uintptr, error){
+			func() (uintptr, error) { return fe.handle(fi) },
+			func() (uintptr, error) { return ctrl.handle(fi, nil) },
+			func() (uintptr, error) { return alloc.handle(fi, nil, false) },
+			func() (uintptr, error) { return uvm.handle(ui) },
+		} {
+			if _, err := handle(); err != errHandler {
+				t.Fatalf("got error %v, want %v", err, errHandler)
+			}
+		}
+	}
+	if _, err := feHandler(fe.handler, nvconf.CapProfiling).handle(fi); err == errHandler {
+		t.Fatal("handle called the handler without CapProfiling")
+	}
+
+	const prefix = "nvproxy: driver capability set used: "
+	if got, want := strings.Count(output.String(), prefix), 4; got != want {
+		t.Errorf("got %d capability set messages, want %d; logs: %q", got, want, output.String())
+	}
+	for _, capSet := range []string{"[graphics,video]", "[compute]", "[utility]", "[compute,utility]"} {
+		if want := prefix + capSet + "\n"; !strings.Contains(output.String(), want) {
+			t.Errorf("logs %q do not contain %q", output.String(), want)
+		}
+	}
+}
 
 func TestInit(t *testing.T) {
 	// Test that initializing all driverABI works (does not panic or anything).
@@ -384,4 +448,18 @@ func TestFilterCapabilities(t *testing.T) {
 			}
 		})
 	}
+}
+
+func BenchmarkFrontendIoctlHandle(b *testing.B) {
+	fi := &frontendIoctlState{fd: &frontendFD{dev: &frontendDevice{nvp: &nvproxy{capsEnabled: nvconf.CapCompute}}}}
+	h := feHandler(func(*frontendIoctlState) (uintptr, error) { return 0, nil }, nvconf.CapCompute)
+	if _, err := h.handle(fi); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			h.handle(fi)
+		}
+	})
 }
