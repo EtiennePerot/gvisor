@@ -2725,15 +2725,12 @@ func (l *Loader) signalForegrondProcessGroup(cid string, tgid kernel.ThreadID, s
 // signalAllProcesses that belong to specified container. It's a noop if the
 // container hasn't started or has exited.
 func (l *Loader) signalAllProcesses(cid string, signo int32) error {
-	// Pause the kernel to prevent new processes from being created while
-	// the signal is delivered. This prevents process leaks when SIGKILL is
-	// sent to the entire container.
-	//
-	// TODO(gvisor.dev/issue/18121): Prevent racing forks without a sandbox-wide
-	// Kernel.Pause(), which can wedge if an exiting task is blocked in an
-	// uninterruptible FUSE flush against an in-sandbox FUSE server.
-	l.k.Pause()
-	defer l.k.Unpause()
+	// Avoid Kernel.Pause() here: pausing the whole sandbox can deadlock if a
+	// task is blocked in an uninterruptible syscall (e.g., a FUSE flush to an
+	// in-sandbox server). Fork safety for SIGKILL is enforced via TaskSet.mu
+	// (SendContainerSignal vs. TaskSet.newTask) and exec serialization via
+	// Kernel.extMu. Non-SIGKILL signals (e.g., SIGTERM, SIGSTOP) are
+	// best-effort against concurrent forks (gvisor.dev/issue/18360).
 	return l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: signo})
 }
 

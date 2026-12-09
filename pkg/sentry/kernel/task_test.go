@@ -15,11 +15,17 @@
 package kernel
 
 import (
+	"errors"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 func TestTaskCPU(t *testing.T) {
@@ -180,5 +186,131 @@ func TestHasNonExitingContainerTasks(t *testing.T) {
 
 	if k.HasNonExitingContainerTasks("c2") {
 		t.Fatal(`HasNonExitingContainerTasks("c2") = true after all tasks initiated exit, want false`)
+	}
+}
+
+type stubCgroup2FS struct {
+	vfs.FilesystemImpl
+	Cgroup2FS
+	vfsfs    vfs.Filesystem
+	rlocks   int
+	runlocks int
+}
+
+func (*stubCgroup2FS) Release(context.Context) {}
+func (f *stubCgroup2FS) RLockTree()            { f.rlocks++ }
+func (f *stubCgroup2FS) RUnlockTree()          { f.runlocks++ }
+
+type stubCgroup2 struct {
+	kernfs.Inode
+	Cgroup2
+	watches        vfs.Watches
+	canEnterCalled bool
+	canEnterErr    error
+}
+
+func (*stubCgroup2) Mode() linux.FileMode            { return linux.ModeDirectory | 0o755 }
+func (*stubCgroup2) RegisterDentry(*kernfs.Dentry)   {}
+func (*stubCgroup2) UnregisterDentry(*kernfs.Dentry) {}
+func (*stubCgroup2) IncRef()                         {}
+func (*stubCgroup2) DecRef(context.Context)          {}
+func (*stubCgroup2) Anonymous() bool                 { return true }
+func (c *stubCgroup2) Watches() *vfs.Watches         { return &c.watches }
+func (*stubCgroup2) CanCloneInto(context.Context, *auth.Credentials, *CgroupNamespace) error {
+	return nil
+}
+func (*stubCgroup2) KillSeq() uint64 { return 0 }
+func (c *stubCgroup2) CanEnter(context.Context, *Task) (func(), func(), error) {
+	c.canEnterCalled = true
+	return nil, nil, c.canEnterErr
+}
+
+func TestNewTaskKilledCallerRejected(t *testing.T) {
+	errCanEnterReached := errors.New("CanEnter reached unexpectedly")
+
+	for _, cloneIntoCgroup := range []bool{false, true} {
+		name := "StandardClone"
+		if cloneIntoCgroup {
+			name = "CloneIntoCgroup"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			vfsObj := &vfs.VirtualFilesystem{}
+			if err := vfsObj.Init(ctx); err != nil {
+				t.Fatalf("vfs.Init: %v", err)
+			}
+			defer vfsObj.Release(ctx)
+			ts := newTaskSet(NewRootPIDNamespace(nil))
+			cgFS := &stubCgroup2FS{}
+			cgFS.vfsfs.Init(vfsObj, nil, cgFS)
+			defer cgFS.vfsfs.DecRef(ctx)
+			cg := &stubCgroup2{canEnterErr: errCanEnterReached}
+			k := &Kernel{
+				tasks:          ts,
+				cgroupRegistry: &CgroupRegistry{v2fs: &cgFS.vfsfs},
+			}
+			k.MaxFDLimit.Store(16)
+
+			creds := auth.NewRootCredentials(nil)
+			srcTG := &ThreadGroup{
+				threadGroupNode: threadGroupNode{pidns: ts.Root},
+				signalHandlers:  &SignalHandlers{},
+			}
+			srcT := &Task{
+				taskNode: taskNode{tg: srcTG},
+				k:        k,
+				cgroup2:  cg,
+			}
+			srcT.creds.Store(creds)
+			srcT.pendingSignals.enqueue(&linux.SignalInfo{Signo: int32(linux.SIGKILL)}, nil)
+
+			var cgroupFD uint64
+			if cloneIntoCgroup {
+				var d kernfs.Dentry
+				d.Init(nil, cg)
+				defer d.DecRef(ctx)
+
+				vd := vfsObj.NewAnonVirtualDentry("stub-cg2")
+				defer vd.DecRef(ctx)
+				var tfd testFD
+				if err := tfd.vfsfd.Init(&tfd, 0, creds, vd.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{}); err != nil {
+					t.Fatalf("vfsfd.Init: %v", err)
+				}
+				defer tfd.vfsfd.DecRef(ctx)
+
+				fdTable := k.NewFDTable()
+				defer fdTable.DecRef(ctx)
+				fdNum, err := fdTable.NewFD(ctx, 0, &tfd.vfsfd, FDFlags{})
+				if err != nil {
+					t.Fatalf("fdTable.NewFD: %v", err)
+				}
+				srcT.fdTable = fdTable
+				cgroupFD = uint64(fdNum)
+			}
+
+			childTG := &ThreadGroup{
+				threadGroupNode: threadGroupNode{pidns: ts.Root},
+				signalHandlers:  &SignalHandlers{},
+			}
+			cfg := &TaskConfig{
+				Kernel:          k,
+				ThreadGroup:     childTG,
+				TaskImage:       &TaskImage{},
+				Credentials:     creds,
+				cloneIntoCgroup: cloneIntoCgroup,
+				cgroupFD:        cgroupFD,
+			}
+
+			gotTask, err := ts.newTask(srcT.AsyncContext(), cfg)
+			if err != linuxerr.EINTR {
+				t.Fatalf("newTask(cloneIntoCgroup=%v) = (%v, %v), want (nil, EINTR)", cloneIntoCgroup, gotTask, err)
+			}
+			if cg.canEnterCalled {
+				t.Fatalf("CanEnter was called for a SIGKILL'd caller (cloneIntoCgroup=%v)", cloneIntoCgroup)
+			}
+			if cloneIntoCgroup && (cgFS.rlocks != 1 || cgFS.runlocks != 1) {
+				t.Fatalf("cgroup2fs tree lock counts = (%d locks, %d unlocks), want (1, 1)", cgFS.rlocks, cgFS.runlocks)
+			}
+		})
 	}
 }
