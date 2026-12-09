@@ -113,10 +113,11 @@ class BindToDeviceSequenceTest : public ::testing::TestWithParam<SocketKind> {
 
   // Bind a socket with the reuse options and bind_to_device options. Checks
   // that all steps succeed and that the bind command's error matches want.
-  // Sets the socket_id to uniquely identify the socket bound if it is not
-  // nullptr.
+  // If may_succeed is true, a successful bind is also accepted. Sets the
+  // socket_id to uniquely identify the socket bound if it is not nullptr.
   void BindSocket(bool reuse_port, bool reuse_addr, int device_id = 0,
-                  int want = 0, int* socket_id = nullptr) {
+                  int want = 0, int* socket_id = nullptr,
+                  bool may_succeed = false) {
     next_socket_id_++;
     sockets_to_close_[next_socket_id_] = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
     auto socket_fd = sockets_to_close_[next_socket_id_]->get();
@@ -162,10 +163,11 @@ class BindToDeviceSequenceTest : public ::testing::TestWithParam<SocketKind> {
                sizeof(addr)),
           SyscallSucceeds());
     } else {
-      ASSERT_THAT(
-          bind(socket_fd, reinterpret_cast<const struct sockaddr*>(&addr),
-               sizeof(addr)),
-          SyscallFailsWithErrno(want));
+      int ret = bind(socket_fd, reinterpret_cast<const struct sockaddr*>(&addr),
+                     sizeof(addr));
+      if (ret != 0 || !may_succeed) {
+        ASSERT_THAT(ret, SyscallFailsWithErrno(want));
+      }
     }
 
     if (port_ == 0) {
@@ -462,29 +464,20 @@ TEST_P(BindToDeviceSequenceTest, BindReuseAddrThenReuseAddr) {
 }
 
 TEST_P(BindToDeviceSequenceTest,
-       BindReuseAddrThenReuseAddrReusePortThenReuseAddr) {
-  // The behavior described in this test seems like a Linux bug. It doesn't
-  // make any sense and it is unlikely that any applications rely on it.
-  //
-  // Both SO_REUSEADDR and SO_REUSEPORT allow binding multiple UDP sockets to
-  // the same address and deliver each packet to exactly one of the bound
-  // sockets. If both are enabled, one of the strategies is selected to route
-  // packets. The strategy is selected dynamically based on the settings of the
-  // currently bound sockets. Usually, the strategy is selected based on the
-  // common setting (SO_REUSEADDR or SO_REUSEPORT) amongst the sockets, but for
-  // some reason, Linux allows binding sets of sockets with no overlapping
-  // settings in some situations. In this case, it is not obvious which strategy
-  // would be selected as the configured setting is a contradiction.
-  SKIP_IF(IsRunningOnGvisor());
-
+       BindReuseAddrThenReuseAddrReusePortThenReusePort) {
+  // The first and the last socket share neither SO_REUSEADDR nor
+  // SO_REUSEPORT, so the last bind conflicts with the first, even though each
+  // of them shares an option with the middle socket. Linux rejects the last
+  // bind since 7.4. Older Linux versions can allow it.
   ASSERT_NO_FATAL_FAILURE(BindSocket(
       /* reuse_port */ false, /* reuse_addr */ true, /* bind_to_device */ 0));
   ASSERT_NO_FATAL_FAILURE(BindSocket(/* reuse_port */ true,
                                      /* reuse_addr */ true,
                                      /* bind_to_device */ 0));
-  ASSERT_NO_FATAL_FAILURE(BindSocket(/* reuse_port */ true,
-                                     /* reuse_addr */ false,
-                                     /* bind_to_device */ 0));
+  ASSERT_NO_FATAL_FAILURE(BindSocket(
+      /* reuse_port */ true, /* reuse_addr */ false, /* bind_to_device */ 0,
+      EADDRINUSE, /* socket_id */ nullptr,
+      /* may_succeed */ !IsRunningOnGvisor()));
 }
 
 // Repro test for gvisor.dev/issue/1217. Not replicated in ports_test.go as this
