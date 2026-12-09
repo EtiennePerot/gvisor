@@ -17,10 +17,13 @@ package testutil
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"gvisor.dev/gvisor/runsc/config"
 )
 
 func TestWaitUntilRead(t *testing.T) {
@@ -121,5 +124,58 @@ func TestTestIndicesForShard(t *testing.T) {
 	}
 	if len(firstTestShards) == 1 {
 		t.Errorf("the first test of every target ran on the same shard")
+	}
+}
+
+func TestConfigForBenchmarkExplicitlySet(t *testing.T) {
+	var conf *config.Config
+	res := testing.Benchmark(func(b *testing.B) {
+		if conf == nil {
+			conf = ConfigForBenchmark(b)
+		}
+	})
+	if res.N == 0 || conf == nil {
+		t.Fatalf("ConfigForBenchmark failed inside testing.Benchmark (N=%d)", res.N)
+	}
+	wantFlags := map[string]string{
+		"allow-packet-socket-write": "true",
+		"allow-suid":                "true",
+		"debug":                     "false",
+		"host-settings":             config.HostSettingsEnforce.String(),
+		"log-packets":               "false",
+		"net-raw":                   "true",
+		"network":                   config.NetworkNone.String(),
+		"oci-seccomp":               "true",
+		"strace":                    "false",
+		"systemd-cgroup":            strconv.FormatBool(isCgroupV2()),
+		"TESTONLY-unsafe-nonroot":   "true",
+		"watchdog-action":           "panic",
+	}
+	gotFlags := conf.ToFlags()
+	for name, val := range wantFlags {
+		if !conf.IsFlagExplicitlySet(name) {
+			t.Errorf("IsFlagExplicitlySet(%q) = false, want true", name)
+		}
+		wantArg := fmt.Sprintf("--%s=%s", name, val)
+		if !slices.Contains(gotFlags, wantArg) {
+			t.Errorf("ToFlags() missing %q; got %v", wantArg, gotFlags)
+		}
+	}
+	for _, arg := range gotFlags {
+		kv, hasPrefix := strings.CutPrefix(arg, "--")
+		name, _, hasEq := strings.Cut(kv, "=")
+		if !hasPrefix || !hasEq {
+			t.Errorf("unexpected ToFlags() entry %q", arg)
+			continue
+		}
+		if name == "root" {
+			continue // Populated by config.NewFromFlags via DefaultRootDir().
+		}
+		if !conf.IsFlagExplicitlySet(name) {
+			t.Errorf("ToFlags() emitted non-explicit flag %q (set via FlagSet.Set instead)", arg)
+		}
+		if _, ok := wantFlags[name]; !ok {
+			t.Errorf("ToFlags() emitted unexpected flag %q; update wantFlags", arg)
+		}
 	}
 }

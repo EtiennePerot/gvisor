@@ -40,6 +40,7 @@ go_test(
     embed = [":testutil"],
     deps = [
         "//pkg/sync",
+        "//runsc/config",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

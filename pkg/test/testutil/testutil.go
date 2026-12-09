@@ -300,27 +300,35 @@ func isCgroupV2() bool {
 
 // ConfigForBenchmark returns the default configuration to use in benchmarks.
 // Debugging, tracing, and logging are disabled, and GKE production flags are
-// enabled to ensure accurate performance measurements.
+// enabled to ensure accurate performance measurements. Flags are applied
+// through the FlagSet so Config.IsFlagExplicitlySet retains them even when a
+// value matches the compiled default.
 func ConfigForBenchmark(b *testing.B) *config.Config {
 	testFlags := flag.NewFlagSet("bench", flag.ContinueOnError)
 	config.RegisterFlags(testFlags)
+	for _, kv := range []struct{ name, val string }{
+		{"allow-packet-socket-write", "true"},
+		{"allow-suid", "true"},
+		{"debug", "false"},
+		{"host-settings", config.HostSettingsEnforce.String()},
+		{"log-packets", "false"},
+		{"net-raw", "true"},
+		{"network", config.NetworkNone.String()},
+		{"oci-seccomp", "true"},
+		{"strace", "false"},
+		{"systemd-cgroup", strconv.FormatBool(isCgroupV2())},
+		// TODO: b/567596480 - Investigate running benchmarks with TestOnlyAllowRunAsCurrentUserWithoutChroot = false
+		{"TESTONLY-unsafe-nonroot", "true"},
+		{"watchdog-action", "panic"},
+	} {
+		if err := testFlags.Set(kv.name, kv.val); err != nil {
+			b.Fatalf("error setting benchmark flag %s=%q: %v", kv.name, kv.val, err)
+		}
+	}
 	conf, err := config.NewFromFlags(testFlags)
 	if err != nil {
 		b.Fatalf("error loading configuration from flags: %v", err)
 	}
-	conf.AllowPacketEndpointWrite = true
-	conf.AllowSUID = true
-	conf.Debug = false
-	conf.EnableRaw = true
-	conf.HostSettings = config.HostSettingsEnforce
-	conf.LogPackets = false
-	conf.Network = config.NetworkNone
-	conf.OCISeccomp = true
-	conf.Strace = false
-	conf.SystemdCgroup = isCgroupV2()
-	// TODO: b/567596480 - Investigate running benchmarks with TestOnlyAllowRunAsCurrentUserWithoutChroot = false
-	conf.TestOnlyAllowRunAsCurrentUserWithoutChroot = true
-	conf.WatchdogAction = "panic"
 	return conf
 }
 
