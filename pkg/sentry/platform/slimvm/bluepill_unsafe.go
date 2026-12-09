@@ -18,18 +18,17 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
-var (
-	// Memory reserved for triggering OOM in HR3 when slimvm returns ENOMEM
-	dummyBytes []byte
+// Memory reserved for triggering OOM in HR3 when slimvm returns ENOMEM
+var dummyBytes []byte
 
-	// We will try to recover when OOM happened only if we have at least
-	// 100MB memory available.
-	nrDummyBytes = 100 << 20
-)
+// We will try to recover when OOM happened only if we have at least
+// 100MB memory available.
+const nrDummyBytes = 100 << 20
 
 //go:linkname throw runtime.throw
 func throw(string)
