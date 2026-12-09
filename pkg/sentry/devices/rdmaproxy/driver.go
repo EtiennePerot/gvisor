@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sync"
 
+	"gvisor.dev/gvisor/pkg/abi/ib"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 )
@@ -45,13 +46,13 @@ type Driver interface {
 	// app addresses in uhwIn IN PLACE to the corresponding sentry-side
 	// mappings. uhwIn is the sentry-side copy of the UHW_IN attribute the
 	// core already copied in from the guest; the host kernel will forward it
-	// to the vendor driver verbatim. The CQ and QP driver-private structs
-	// share the buf/doorbell prefix this needs, so CREATE type is not passed.
+	// to the vendor driver verbatim. object identifies a CQ, QP or SRQ.
+	// attrs contains the core attributes, including inline queue dimensions.
 	//
 	// It returns a handle tracking the mirrored pages, stored by the core
 	// against the resulting CQ/QP handle and released on teardown, or nil if
 	// the payload referenced no buffers. A non-nil error aborts the ioctl.
-	PrepareCreateDMA(t *kernel.Task, uhwIn []byte) (*PinnedDMABufs, error)
+	PrepareCreateDMA(t *kernel.Task, object uint16, attrs []ib.UverbsAttr, uhwIn []byte) (*PinnedDMABufs, error)
 
 	// Schemas returns the driver-namespace (object, method) pairs this driver
 	// models (IDs >= UVERBS_ID_DRIVER_NS), keyed by SchemaKey, which the core
