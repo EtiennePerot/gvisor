@@ -141,9 +141,11 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 		hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
 	}
 
-	// Enable CPUID faulting before installing the seccomp filter, so that
-	// the stub filter does not need to allow arch_prctl(ARCH_SET_CPUID).
+	// Enable CPUID faulting and drop caps before applying seccomp filters.
 	enableCpuidFault()
+	if errno := dropAllCapsInChild(); errno != 0 {
+		hostsyscall.RawSyscall(unix.SYS_EXIT, uintptr(errno), 0, 0)
+	}
 
 	// Set an aggressive BPF filter for the stub and all its children. See
 	// stubfilter.StubProcess.
