@@ -260,7 +260,20 @@ func Expected(opts ExpectedOpts) *Posture {
 		Attrs:      expectedAttrs(opts, applyCaps, newUserNS),
 		Threads:    Threads{Uniform: true},
 		CoreTag:    expectedCoreTag(opts),
+
+		SealedBinary: expectedSealedBinary(),
 	}
+}
+
+func expectedSealedBinary() string {
+	observable, err := sealsObservable()
+	if err != nil {
+		panic(fmt.Sprintf("cannot tell if seals are observable: %v", err))
+	}
+	if observable {
+		return SealedBinaryReadOnly
+	}
+	return SealedBinaryNone
 }
 
 func expectedCoreTag(opts ExpectedOpts) string {
