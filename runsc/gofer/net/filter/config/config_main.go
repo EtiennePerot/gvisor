@@ -77,10 +77,9 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		seccomp.EqualTo(0),
 		seccomp.EqualTo(0),
 	},
-	unix.SYS_GETPID:       seccomp.MatchAll{},
-	unix.SYS_GETRANDOM:    seccomp.MatchAll{},
-	unix.SYS_GETTID:       seccomp.MatchAll{},
-	unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
+	unix.SYS_GETPID:    seccomp.MatchAll{},
+	unix.SYS_GETRANDOM: seccomp.MatchAll{},
+	unix.SYS_GETTID:    seccomp.MatchAll{},
 	unix.SYS_MADVISE: seccomp.Or{
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_DONTNEED)},
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_FREE)},
@@ -107,7 +106,6 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 			seccomp.EqualTo(linux.MAP_DROPPABLE | unix.MAP_ANONYMOUS),
 		},
 	},
-	unix.SYS_MPROTECT:  seccomp.MatchAll{},
 	unix.SYS_MUNMAP:    seccomp.MatchAll{},
 	unix.SYS_NANOSLEEP: seccomp.MatchAll{},
 	unix.SYS_PRCTL: seccomp.PerArg{

@@ -189,6 +189,8 @@ func TestRules(t *testing.T) {
 		unix.SYS_SENDMSG,
 		unix.SYS_PTRACE,
 		unix.SYS_MOUNT,
+		unix.SYS_MPROTECT,
+		unix.SYS_GETTIMEOFDAY,
 	}
 	for _, sys := range denied {
 		if instrumentation.Has(sys) {
