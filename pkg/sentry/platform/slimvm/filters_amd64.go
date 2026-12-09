@@ -27,9 +27,10 @@ func (*SlimVM) SeccompInfo() platform.SeccompInfo {
 	return platform.StaticSeccompInfo{
 		PlatformName: "slimvm",
 		Filters: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-			unix.SYS_ARCH_PRCTL: seccomp.MatchAll{},
-			unix.SYS_FUTEX:      seccomp.MatchAll{},
-			unix.SYS_IOCTL:      seccomp.MatchAll{},
+			unix.SYS_ARCH_PRCTL:   seccomp.MatchAll{},
+			unix.SYS_FUTEX:        seccomp.MatchAll{},
+			unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
+			unix.SYS_IOCTL:        seccomp.MatchAll{},
 			unix.SYS_MADVISE: seccomp.PerArg{
 				seccomp.AnyValue{},
 				seccomp.EqualTo(nrDummyBytes),

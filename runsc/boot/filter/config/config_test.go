@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/platform/kvm"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap"
+	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 )
 
 func TestIoctlFirstArgumentIsNonNegativeFD(t *testing.T) {
@@ -410,16 +411,30 @@ func TestHostFSAccess(t *testing.T) {
 		{"look up", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDONLY | unix.O_NONBLOCK | openFlags}, HostFSReadOnly},
 		{"look up with O_PATH", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_PATH | openFlags}, HostFSReadOnly},
 		{"look up directory", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDONLY | unix.O_NONBLOCK | unix.O_DIRECTORY | openFlags}, HostFSReadOnly},
-		{"look up and follow symlink", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDONLY | unix.O_CLOEXEC}, never},
+		{"look up and follow symlink", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOCTTY}, never},
+		{"look up without O_CLOEXEC", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NOCTTY}, never},
+		{"look up without O_NOCTTY", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC}, never},
+		{"look up with O_DIRECT", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDONLY | unix.O_DIRECT | openFlags}, never},
 		{"look up from AT_FDCWD", unix.SYS_OPENAT, [6]uint64{uint64(atFDCWD), ptr, unix.O_RDONLY | openFlags}, never},
-		{"open child write-only", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_WRONLY | openFlags}, HostFSReadWrite},
-		{"open child read-write", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDWR | openFlags}, HostFSReadWrite},
-		{"open child and truncate", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDONLY | unix.O_TRUNC | openFlags}, HostFSReadWrite},
+		{"open child write-only", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_WRONLY | openFlags}, never},
+		{"open child read-write", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDWR | openFlags}, never},
+		{"open child and truncate", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_RDONLY | unix.O_TRUNC | openFlags}, never},
 		{"create child", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_CREAT | unix.O_EXCL | unix.O_RDWR | openFlags, 0o644}, HostFSReadWrite},
-		{"create unnamed child", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_TMPFILE | unix.O_RDWR | openFlags, 0o644}, HostFSReadWrite},
+		{"create child read-only", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_CREAT | unix.O_EXCL | unix.O_RDONLY | openFlags, 0o644}, HostFSReadWrite},
+		{"create child with access mode 3", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_CREAT | unix.O_EXCL | unix.O_ACCMODE | openFlags, 0o644}, HostFSReadWrite},
+		{"create child without O_EXCL", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_CREAT | unix.O_RDWR | openFlags, 0o644}, never},
+		{"create child and truncate", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_CREAT | unix.O_EXCL | unix.O_TRUNC | unix.O_RDWR | openFlags, 0o644}, never},
+		{"create child and follow symlink", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_CREAT | unix.O_EXCL | unix.O_RDWR | reopenFlags, 0o644}, never},
+		{"create child from AT_FDCWD", unix.SYS_OPENAT, [6]uint64{uint64(atFDCWD), ptr, unix.O_CREAT | unix.O_EXCL | unix.O_RDWR | openFlags, 0o644}, never},
+		{"create unnamed child", unix.SYS_OPENAT, [6]uint64{dirFD, ptr, unix.O_TMPFILE | unix.O_RDWR | openFlags, 0o644}, never},
 		{"reopen read-only", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_RDONLY | reopenFlags}, HostFSReadOnly},
 		{"reopen read-write", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_RDWR | reopenFlags}, HostFSReadOnly},
 		{"reopen and truncate", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_WRONLY | unix.O_TRUNC | reopenFlags}, HostFSReadOnly},
+		{"reopen read-only and truncate", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_RDONLY | unix.O_TRUNC | reopenFlags}, HostFSReadOnly},
+		{"reopen without O_CLOEXEC", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_RDONLY | unix.O_NOCTTY}, never},
+		{"reopen without O_NOCTTY", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_RDONLY | unix.O_CLOEXEC}, never},
+		{"reopen with O_APPEND", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_WRONLY | unix.O_APPEND | reopenFlags}, never},
+		{"reopen with O_DIRECT", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_RDONLY | unix.O_DIRECT | reopenFlags}, never},
 		{"reopen named pipe read-only", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_RDONLY | unix.O_NONBLOCK | reopenFlags}, HostFSReadOnly},
 		{"reopen named pipe write-only", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_WRONLY | unix.O_NONBLOCK | reopenFlags}, HostFSReadOnly},
 		{"reopen named pipe read-write", unix.SYS_OPENAT, [6]uint64{procSelfFD, ptr, unix.O_RDWR | unix.O_NONBLOCK | reopenFlags}, HostFSReadOnly},
@@ -429,7 +444,8 @@ func TestHostFSAccess(t *testing.T) {
 		{"getdents64", unix.SYS_GETDENTS64, [6]uint64{dirFD, ptr, 4096}, HostFSReadOnly},
 		{"readlinkat", unix.SYS_READLINKAT, [6]uint64{dirFD, ptr, ptr, 128}, HostFSReadOnly},
 		{"statx by name", unix.SYS_STATX, [6]uint64{dirFD, ptr, unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS, ptr}, HostFSReadOnly},
-		{"fstatat", archFstatAtSysNo(), [6]uint64{dirFD, ptr, ptr, unix.AT_SYMLINK_NOFOLLOW}, HostFSReadOnly},
+		{"statx by name and follow symlink", unix.SYS_STATX, [6]uint64{dirFD, ptr, unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS, ptr}, never},
+		{"fstatat", unix.SYS_NEWFSTATAT, [6]uint64{dirFD, ptr, ptr, unix.AT_SYMLINK_NOFOLLOW}, never},
 		{"fgetxattr", unix.SYS_FGETXATTR, [6]uint64{dirFD, ptr, ptr, 128}, HostFSReadOnly},
 		{"flistxattr", unix.SYS_FLISTXATTR, [6]uint64{dirFD, ptr, 128}, HostFSReadOnly},
 		{"fsetxattr", unix.SYS_FSETXATTR, [6]uint64{dirFD, ptr, ptr, 8, 0}, HostFSReadOnly},
@@ -439,13 +455,19 @@ func TestHostFSAccess(t *testing.T) {
 		{"fchmodat outside procSelfFD", unix.SYS_FCHMODAT, [6]uint64{dirFD, ptr, 0o644}, never},
 		{"fchownat", unix.SYS_FCHOWNAT, [6]uint64{dirFD, ptr, 1, 1, unix.AT_EMPTY_PATH | unix.AT_SYMLINK_NOFOLLOW}, HostFSReadWriteExistingFiles},
 		{"utimensat by name", unix.SYS_UTIMENSAT, [6]uint64{procSelfFD, ptr, ptr, 0}, HostFSReadWrite},
+		{"utimensat by name with AT_SYMLINK_NOFOLLOW", unix.SYS_UTIMENSAT, [6]uint64{procSelfFD, ptr, ptr, unix.AT_SYMLINK_NOFOLLOW}, never},
 		{"utimensat by name outside procSelfFD", unix.SYS_UTIMENSAT, [6]uint64{dirFD, ptr, ptr, 0}, never},
 		{"mkdirat", unix.SYS_MKDIRAT, [6]uint64{dirFD, ptr, 0o755}, HostFSReadWrite},
 		{"mknodat", unix.SYS_MKNODAT, [6]uint64{dirFD, ptr, unix.S_IFREG | 0o644, 0}, HostFSReadWrite},
 		{"symlinkat", unix.SYS_SYMLINKAT, [6]uint64{ptr, dirFD, ptr}, HostFSReadWrite},
 		{"linkat", unix.SYS_LINKAT, [6]uint64{procSelfFD, ptr, dirFD, ptr, unix.AT_SYMLINK_FOLLOW}, HostFSReadWrite},
 		{"renameat2", unix.SYS_RENAMEAT2, [6]uint64{dirFD, ptr, dirFD, ptr, 0}, HostFSReadWrite},
+		{"renameat2 with RENAME_NOREPLACE", unix.SYS_RENAMEAT2, [6]uint64{dirFD, ptr, dirFD, ptr, unix.RENAME_NOREPLACE}, HostFSReadWrite},
+		{"renameat2 with RENAME_EXCHANGE", unix.SYS_RENAMEAT2, [6]uint64{dirFD, ptr, dirFD, ptr, unix.RENAME_EXCHANGE}, HostFSReadWrite},
+		{"renameat2 with RENAME_WHITEOUT", unix.SYS_RENAMEAT2, [6]uint64{dirFD, ptr, dirFD, ptr, unix.RENAME_WHITEOUT}, never},
 		{"unlinkat", unix.SYS_UNLINKAT, [6]uint64{dirFD, ptr, 0}, HostFSReadWrite},
+		{"unlinkat with AT_REMOVEDIR", unix.SYS_UNLINKAT, [6]uint64{dirFD, ptr, unix.AT_REMOVEDIR}, HostFSReadWrite},
+		{"unlinkat with another flag", unix.SYS_UNLINKAT, [6]uint64{dirFD, ptr, unix.AT_REMOVEDIR | unix.AT_SYMLINK_NOFOLLOW}, never},
 	} {
 		// Instrumentation such as -race can allow a syscall for every
 		// configuration.
@@ -453,6 +475,146 @@ func TestHostFSAccess(t *testing.T) {
 		for hostFS, program := range compiled {
 			if allowed, want := filterAllows(t, program, tc.sysno, tc.args), instrumented || hostFS >= tc.from; allowed != want {
 				t.Errorf("HostFS=%v %s: allowed=%t, want %t", hostFS, tc.name, allowed, want)
+			}
+		}
+	}
+}
+
+// TestDeviceGoferOpen verifies that only a sandbox with a device proxy and
+// read-write host filesystem access can open a host file that exists for
+// writing from a directory FD.
+func TestDeviceGoferOpen(t *testing.T) {
+	if isInstrumentationEnabled() {
+		t.Skip("instrumentation filters allow more")
+	}
+	const (
+		dirFD     = 10
+		ptr       = 0x1000
+		openFlags = unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NOCTTY
+	)
+	atFDCWD := int64(linux.AT_FDCWD)
+	nvproxy := Options{NVProxy: true, NVProxyCaps: nvconf.DefaultDriverCaps, HostFS: HostFSReadWrite}
+	nvproxyNone := nvproxy
+	nvproxyNone.HostFS = HostFSNone
+	for _, tc := range []struct {
+		name    string
+		opt     Options
+		dirFD   uint64
+		flags   uint64
+		allowed bool
+	}{
+		{"nvproxy", nvproxy, dirFD, unix.O_RDWR | openFlags, true},
+		{"tpuproxy", Options{TPUProxy: true, HostFS: HostFSReadWrite}, dirFD, unix.O_RDWR | openFlags, true},
+		{"rdmaproxy", Options{RDMAProxy: true, HostFS: HostFSReadWrite}, dirFD, unix.O_WRONLY | openFlags, true},
+		{"follows symlinks", nvproxy, dirFD, unix.O_RDWR | unix.O_CLOEXEC | unix.O_NOCTTY, false},
+		{"without O_NOCTTY", nvproxy, dirFD, unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC, false},
+		{"without O_CLOEXEC", nvproxy, dirFD, unix.O_RDWR | unix.O_NOFOLLOW | unix.O_NOCTTY, false},
+		{"creates", nvproxy, dirFD, unix.O_RDWR | unix.O_CREAT | openFlags, false},
+		{"truncates", nvproxy, dirFD, unix.O_RDWR | unix.O_TRUNC | openFlags, false},
+		{"from AT_FDCWD", nvproxy, uint64(atFDCWD), unix.O_RDWR | openFlags, false},
+		{"no device proxy", Options{HostFS: HostFSReadWrite}, dirFD, unix.O_RDWR | openFlags, false},
+		{"no host filesystem access", nvproxyNone, dirFD, unix.O_RDWR | openFlags, false},
+	} {
+		tc.opt.Platform = (&systrap.Systrap{}).SeccompInfo()
+		if allowed := filterAllows(t, compileFilter(t, tc.opt), unix.SYS_OPENAT, [6]uint64{tc.dirFD, ptr, tc.flags}); allowed != tc.allowed {
+			t.Errorf("%s: allowed=%t, want %t", tc.name, allowed, tc.allowed)
+		}
+	}
+}
+
+// TestBaseRules verifies base Sentry rules and base cgo-Sentry rules.
+func TestBaseRules(t *testing.T) {
+	if isInstrumentationEnabled() {
+		t.Skip("instrumentation filters allow more")
+	}
+	const (
+		fd           = 10
+		controllerFD = 5
+		ptr          = 0x1000
+	)
+	noFD := ^uint64(0)
+	base := compileFilter(t, Options{ControllerFD: controllerFD, Platform: (&systrap.Systrap{}).SeccompInfo()})
+	cgo := compileFilter(t, Options{ControllerFD: controllerFD, CgoEnabled: true, Platform: (&systrap.Systrap{}).SeccompInfo()})
+	for _, tc := range []struct {
+		name    string
+		sysno   uintptr
+		args    [6]uint64
+		allowed bool
+		// cgoAllowed is true if a Sentry with cgo can make the syscall.
+		cgoAllowed bool
+	}{
+		{"accept4 on the control server", unix.SYS_ACCEPT4, [6]uint64{controllerFD, ptr, ptr, 0}, true, true},
+		{"accept4 with SOCK_CLOEXEC", unix.SYS_ACCEPT4, [6]uint64{controllerFD, ptr, ptr, unix.SOCK_CLOEXEC}, false, false},
+		{"accept4 on another FD", unix.SYS_ACCEPT4, [6]uint64{fd, ptr, ptr, 0}, false, false},
+		{"listen", unix.SYS_LISTEN, [6]uint64{controllerFD, 16}, false, false},
+		{"getsockopt SO_PEERCRED", unix.SYS_GETSOCKOPT, [6]uint64{fd, unix.SOL_SOCKET, unix.SO_PEERCRED}, false, false},
+		{"getsockopt SO_ERROR", unix.SYS_GETSOCKOPT, [6]uint64{fd, unix.SOL_SOCKET, unix.SO_ERROR}, false, false},
+		{"getsockopt SO_TYPE", unix.SYS_GETSOCKOPT, [6]uint64{fd, unix.SOL_SOCKET, unix.SO_TYPE}, true, true},
+		{"gettimeofday", unix.SYS_GETTIMEOFDAY, [6]uint64{ptr, 0}, false, true},
+		{"mmap MAP_SHARED", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ, unix.MAP_SHARED, fd, 0}, true, true},
+		{"mmap MAP_PRIVATE|MAP_ANONYMOUS", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS, noFD, 0}, true, true},
+		{"mmap MAP_PRIVATE of a file", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ, unix.MAP_PRIVATE, fd, 0}, false, true},
+		{"mmap MAP_STACK", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_STACK, noFD, 0}, false, true},
+		{"mmap MAP_NORESERVE", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_NORESERVE, noFD, 0}, false, true},
+		{"mprotect PROT_READ|PROT_WRITE", unix.SYS_MPROTECT, [6]uint64{ptr, 4096, unix.PROT_READ | unix.PROT_WRITE}, true, true},
+		{"mprotect PROT_READ", unix.SYS_MPROTECT, [6]uint64{ptr, 4096, unix.PROT_READ}, false, true},
+		{"statx by FD", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, ptr}, true, true},
+		{"statx by FD with a sync type", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH | unix.AT_STATX_FORCE_SYNC, unix.STATX_BASIC_STATS, ptr}, true, true},
+		{"statx by FD with AT_SYMLINK_NOFOLLOW", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH | unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS, ptr}, false, false},
+		{"tee", unix.SYS_TEE, [6]uint64{fd, fd, 1, unix.SPLICE_F_NONBLOCK}, false, false},
+	} {
+		if allowed := filterAllows(t, base, tc.sysno, tc.args); allowed != tc.allowed {
+			t.Errorf("%s: allowed=%t, want %t", tc.name, allowed, tc.allowed)
+		}
+		if allowed := filterAllows(t, cgo, tc.sysno, tc.args); allowed != tc.cgoAllowed {
+			t.Errorf("%s with cgo: allowed=%t, want %t", tc.name, allowed, tc.cgoAllowed)
+		}
+	}
+}
+
+// TestProfileOpenat verifies that the profile filters only open files from
+// AT_FDCWD.
+func TestProfileOpenat(t *testing.T) {
+	if isInstrumentationEnabled() {
+		t.Skip("instrumentation filters allow more")
+	}
+	const ptr = 0x1000
+	atFDCWD := int64(linux.AT_FDCWD)
+	compiled := compileFilter(t, Options{ProfileEnable: true, Platform: (&systrap.Systrap{}).SeccompInfo()})
+	for _, tc := range []struct {
+		name    string
+		args    [6]uint64
+		allowed bool
+	}{
+		{"O_RDONLY from AT_FDCWD", [6]uint64{uint64(atFDCWD), ptr, unix.O_RDONLY | unix.O_CLOEXEC}, true},
+		{"O_RDONLY from a directory FD", [6]uint64{10, ptr, unix.O_RDONLY | unix.O_CLOEXEC}, false},
+		{"O_WRONLY from AT_FDCWD", [6]uint64{uint64(atFDCWD), ptr, unix.O_WRONLY | unix.O_CLOEXEC}, false},
+	} {
+		if allowed := filterAllows(t, compiled, unix.SYS_OPENAT, tc.args); allowed != tc.allowed {
+			t.Errorf("%s: allowed=%t, want %t", tc.name, allowed, tc.allowed)
+		}
+	}
+}
+
+// TestNetstackLinkBatches verifies that only a sandbox without host
+// networking can read and write packets in batches.
+func TestNetstackLinkBatches(t *testing.T) {
+	const (
+		fd  = 10
+		ptr = 0x1000
+	)
+	for _, hostNetwork := range []bool{false, true} {
+		compiled := compileFilter(t, Options{HostNetwork: hostNetwork, Platform: (&systrap.Systrap{}).SeccompInfo()})
+		for _, tc := range []struct {
+			name  string
+			sysno uintptr
+			args  [6]uint64
+		}{
+			{"recvmmsg", unix.SYS_RECVMMSG, [6]uint64{fd, ptr, fdbased.MaxMsgsPerRecv, unix.MSG_DONTWAIT, 0}},
+			{"sendmmsg", unix.SYS_SENDMMSG, [6]uint64{fd, ptr, 1, unix.MSG_DONTWAIT}},
+		} {
+			if allowed := filterAllows(t, compiled, tc.sysno, tc.args); allowed == hostNetwork {
+				t.Errorf("HostNetwork=%t %s: allowed=%t, want %t", hostNetwork, tc.name, allowed, !hostNetwork)
 			}
 		}
 	}

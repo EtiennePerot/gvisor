@@ -265,7 +265,7 @@ func TestRPCSyscalls(t *testing.T) {
 				args  [6]uint64
 				want  bool
 			}{
-				{"openat", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDONLY | unix.O_NOFOLLOW}, true},
+				{"openat", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NOCTTY}, true},
 				{"connect", unix.SYS_CONNECT, [6]uint64{fd, ptr, 16}, opt.UDSOpenEnabled},
 				{"bind", unix.SYS_BIND, [6]uint64{fd, ptr, 16}, bindRPC},
 
@@ -328,6 +328,7 @@ func TestHostFSAccessSyscalls(t *testing.T) {
 		fd         = 10
 		procSelfFD = 42
 		ptr        = 0x1000
+		walkFlags  = unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NOCTTY
 		// never is higher than every level.
 		never = HostFSReadWrite + 1
 	)
@@ -343,8 +344,22 @@ func TestHostFSAccessSyscalls(t *testing.T) {
 		// from is the lowest level that allows the syscall.
 		from HostFSAccess
 	}{
-		{"openat", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDWR | unix.O_CREAT | unix.O_NOFOLLOW, 0o644}, HostFSNone},
-		{"pwrite64", unix.SYS_PWRITE64, [6]uint64{fd, ptr, 4096, 0}, HostFSNone},
+		{"openat to walk", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDONLY | unix.O_NONBLOCK | walkFlags}, HostFSNone},
+		{"openat to walk with O_PATH", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_PATH | unix.O_DIRECTORY | walkFlags}, HostFSNone},
+		{"openat to mount", unix.SYS_OPENAT, [6]uint64{uint64(atFDCWD), ptr, unix.O_RDONLY | unix.O_NONBLOCK | walkFlags}, HostFSNone},
+		{"statx by FD", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, ptr}, HostFSNone},
+		{"statx by FD with AT_SYMLINK_NOFOLLOW", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH | unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS, ptr}, never},
+		{"memfd_create", unix.SYS_MEMFD_CREATE, [6]uint64{ptr, linux.MFD_CLOEXEC | linux.MFD_ALLOW_SEALING}, HostFSNone},
+		{"memfd_create without MFD_ALLOW_SEALING", unix.SYS_MEMFD_CREATE, [6]uint64{ptr, linux.MFD_CLOEXEC}, never},
+		{"sendmsg that does not block", unix.SYS_SENDMSG, [6]uint64{fd, ptr, unix.MSG_DONTWAIT | unix.MSG_NOSIGNAL}, HostFSNone},
+		{"sendmsg", unix.SYS_SENDMSG, [6]uint64{fd, ptr, 0}, HostFSReadOnly},
+		{"socketpair", unix.SYS_SOCKETPAIR, [6]uint64{unix.AF_UNIX, unix.SOCK_SEQPACKET | unix.SOCK_CLOEXEC, 0, ptr}, HostFSReadOnly},
+		{"fsync", unix.SYS_FSYNC, [6]uint64{fd}, HostFSReadOnly},
+		{"lseek", unix.SYS_LSEEK, [6]uint64{fd, 0, unix.SEEK_DATA}, HostFSReadOnly},
+		{"statx by name", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT, unix.STATX_INO, ptr}, HostFSReadOnly},
+		{"statx by name without AT_SYMLINK_NOFOLLOW", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_NO_AUTOMOUNT, unix.STATX_INO, ptr}, never},
+		{"fstatat", unix.SYS_NEWFSTATAT, [6]uint64{fd, ptr, ptr, unix.AT_SYMLINK_NOFOLLOW}, never},
+		{"pwrite64", unix.SYS_PWRITE64, [6]uint64{fd, ptr, 4096, 0}, HostFSReadWriteExistingFiles},
 		{"fgetxattr", unix.SYS_FGETXATTR, [6]uint64{fd, ptr, ptr, 128}, HostFSReadOnly},
 		{"flistxattr", unix.SYS_FLISTXATTR, [6]uint64{fd, ptr, 128}, HostFSReadOnly},
 		{"fstatfs", unix.SYS_FSTATFS, [6]uint64{fd, ptr}, HostFSReadOnly},
@@ -372,6 +387,46 @@ func TestHostFSAccessSyscalls(t *testing.T) {
 	} {
 		for hostFS, program := range compiled {
 			if allowed, want := filterAllows(t, program, tc.sysno, tc.args), hostFS >= tc.from; allowed != want {
+				t.Errorf("HostFS=%v %s: allowed=%t, want %t", hostFS, tc.name, allowed, want)
+			}
+		}
+	}
+}
+
+// TestFileRPCSyscalls verifies that only gofers serving lisafs file RPCs
+// can open host files.
+func TestFileRPCSyscalls(t *testing.T) {
+	if isInstrumentationEnabled() {
+		t.Skip("instrumentation allows every openat(2), futex(2) and mmap(2) call")
+	}
+	const (
+		fd        = 10
+		ptr       = 0x1000
+		walkFlags = unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NOCTTY
+	)
+	for hostFS := HostFSNone; hostFS <= HostFSReadWrite; hostFS++ {
+		compiled := compileFilter(t, Options{HostFS: hostFS})
+		for _, tc := range []struct {
+			name  string
+			sysno uintptr
+			args  [6]uint64
+			// from is the lowest level that allows the syscall.
+			from HostFSAccess
+		}{
+			{"openat and follow symlink", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOCTTY}, HostFSReadOnly},
+			{"openat without O_CLOEXEC", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NOCTTY}, HostFSReadOnly},
+			{"openat without O_NOCTTY", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC}, HostFSReadOnly},
+			{"openat write-only", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_WRONLY | walkFlags}, HostFSReadOnly},
+			{"openat read-write", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDWR | walkFlags}, HostFSReadOnly},
+			{"openat and truncate", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDONLY | unix.O_TRUNC | walkFlags}, HostFSReadOnly},
+			{"openat to create", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDWR | unix.O_CREAT | unix.O_EXCL | walkFlags, 0o644}, HostFSReadOnly},
+			{"openat to create unnamed file", unix.SYS_OPENAT, [6]uint64{fd, ptr, unix.O_RDWR | unix.O_TMPFILE | walkFlags, 0o644}, HostFSReadOnly},
+			{"futex FUTEX_WAIT_PRIVATE", unix.SYS_FUTEX, [6]uint64{ptr, linux.FUTEX_WAIT | linux.FUTEX_PRIVATE_FLAG, 0, 0}, HostFSNone},
+			{"futex FUTEX_WAIT", unix.SYS_FUTEX, [6]uint64{ptr, linux.FUTEX_WAIT, 0, 0}, HostFSReadOnly},
+			{"futex FUTEX_WAKE", unix.SYS_FUTEX, [6]uint64{ptr, linux.FUTEX_WAKE, 1, 0}, HostFSReadOnly},
+			{"mmap MAP_SHARED", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_SHARED, fd, 0}, HostFSReadOnly},
+		} {
+			if allowed, want := filterAllows(t, compiled, tc.sysno, tc.args), hostFS >= tc.from; allowed != want {
 				t.Errorf("HostFS=%v %s: allowed=%t, want %t", hostFS, tc.name, allowed, want)
 			}
 		}
