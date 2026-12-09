@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
@@ -88,6 +89,7 @@ type Options struct {
 	HostNetwork           bool
 	HostNetworkRawSockets bool
 	HostFS                HostFSAccess
+	NoMadvFree            bool
 	CheckpointDirectIO    bool
 	ProcSelfFD            uint32
 	ProfileEnable         bool
@@ -115,6 +117,22 @@ func HostVendorSyscalls() precompiledseccomp.VarSyscallNumbers {
 	return precompiledseccomp.HostSupportedVariableSyscallNumbers(vendorSyscalls)
 }
 
+// HostSupportsMadvFree returns true if the host supports madvise(MADV_FREE)
+// on private anonymous memory.
+//
+// Notably, it is not supported in nested gVisor.
+func HostSupportsMadvFree() (bool, error) {
+	page, err := unix.Mmap(-1, 0, os.Getpagesize(), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	if err != nil {
+		return false, fmt.Errorf("cannot map a page to probe madvise(MADV_FREE): %w", err)
+	}
+	supported := unix.Madvise(page, unix.MADV_FREE) == nil
+	if err := unix.Munmap(page); err != nil {
+		return false, fmt.Errorf("cannot unmap the page that probed madvise(MADV_FREE): %w", err)
+	}
+	return supported, nil
+}
+
 // isInstrumentationEnabled returns whether there are any
 // instrumentation-specific filters enabled.
 func isInstrumentationEnabled() bool {
@@ -134,6 +152,7 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "HostNetwork=%t ", opt.HostNetwork)
 	fmt.Fprintf(&sb, "HostNetworkRawSockets=%t ", opt.HostNetworkRawSockets)
 	fmt.Fprintf(&sb, "HostFS=%v ", opt.HostFS)
+	fmt.Fprintf(&sb, "NoMadvFree=%t ", opt.NoMadvFree)
 	fmt.Fprintf(&sb, "CheckpointDirectIO=%t ", opt.CheckpointDirectIO)
 	fmt.Fprintf(&sb, "ProfileEnable=%t ", opt.ProfileEnable)
 	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
@@ -231,6 +250,9 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	}
 	if opt.HostFS != HostFSNone {
 		s.Merge(hostFilesystemFilters(opt.HostFS, vars))
+	}
+	if opt.NoMadvFree {
+		s.Merge(madvDontNeedFilters())
 	}
 	if opt.CheckpointDirectIO {
 		s.Merge(checkpointAIOFilters())

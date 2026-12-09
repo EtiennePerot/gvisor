@@ -1552,11 +1552,19 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
 		}
+		madvFree, err := filter.HostSupportsMadvFree()
+		if err != nil {
+			return err
+		}
+		if !madvFree {
+			log.Infof("SECURITY: Host kernel does not support MADV_FREE, falling back to MADV_DONTNEED")
+		}
 		opts := filter.Options{
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
 			HostFS:                hostFS,
+			NoMadvFree:            !madvFree,
 			CheckpointDirectIO:    l.root.conf.Checkpointable == config.CheckpointableDirectIO,
 			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
