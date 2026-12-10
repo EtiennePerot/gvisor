@@ -135,6 +135,16 @@ func prepareCreateDMA(t *kernel.Task, object uint16, attrs []ib.UverbsAttr, uhwI
 	return &bufs, nil
 }
 
+// MinUHWOutSize implements rdmaproxy.UHWOutSizer.
+func (cxDriver) MinUHWOutSize(dma rdmaproxy.DmaKind, writeCmd uint32) int {
+	// Some mlx5 drivers write the four-byte CQ or PD number even when
+	// the declared output length is shorter.
+	if dma == rdmaproxy.DmaCQCreate || (dma == rdmaproxy.DmaInvokeWrite && writeCmd == ib.IB_USER_VERBS_CMD_ALLOC_PD) {
+		return 4
+	}
+	return 0
+}
+
 // Schemas implements rdmaproxy.Driver.Schemas. It models the data-direct sysfs
 // path query and the mlx5 UAR (User Access Region) object. UAR alloc returns an mmap
 // offset that the app maps through the uverbs FD via the generic passthrough,

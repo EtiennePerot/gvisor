@@ -60,6 +60,13 @@ type Driver interface {
 	Schemas() map[uint32]*MethodSchema
 }
 
+// UHWOutSizer specifies the minimum staging allocation for a present,
+// non-null UHW_OUT pointer. The guest's declared length may be smaller.
+// For DmaInvokeWrite, writeCmd identifies the legacy command.
+type UHWOutSizer interface {
+	MinUHWOutSize(dma DmaKind, writeCmd uint32) int
+}
+
 // driverRegistry holds Drivers registered by per-vendor packages keyed by
 // Driver.Name() (which must match the host PCI driver name).
 type driverRegistry struct {
