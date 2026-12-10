@@ -49,3 +49,23 @@ func dropAllCapsInChild() unix.Errno {
 	var data [2]linux.CapUserData
 	return hostsyscall.RawSyscallErrno(unix.SYS_CAPSET, uintptr(unsafe.Pointer(&header)), uintptr(unsafe.Pointer(&data[0])), 0)
 }
+
+// hasCapSysPtrace reports whether the current thread has `CAP_SYS_PTRACE`
+// in its effective capset.
+func hasCapSysPtrace() bool {
+	header := linux.CapUserHeader{Version: linux.LINUX_CAPABILITY_VERSION_3}
+	var data [2]linux.CapUserData
+	if errno := hostsyscall.RawSyscallErrno(unix.SYS_CAPGET, uintptr(unsafe.Pointer(&header)), uintptr(unsafe.Pointer(&data[0])), 0); errno != 0 {
+		return false
+	}
+	return data[0].Effective&(uint32(1)<<uint(linux.CAP_SYS_PTRACE)) != 0
+}
+
+// disableDumpableInChild marks the current process non-dumpable.
+// Safe to call in a child process after fork().
+//
+//go:nosplit
+//go:norace
+func disableDumpableInChild() unix.Errno {
+	return hostsyscall.RawSyscallErrno(unix.SYS_PRCTL, linux.PR_SET_DUMPABLE, linux.SUID_DUMP_DISABLE, 0)
+}
