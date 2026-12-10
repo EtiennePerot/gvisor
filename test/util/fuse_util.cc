@@ -94,13 +94,32 @@ void RunFuseServer(
         {.fd = stop_fd, .events = POLLIN},
     };
     ASSERT_THAT(RetryEINTR(poll)(fds, 2, -1), SyscallSucceeds());
-    if (fds[1].revents & POLLIN) break;
+    if ((fds[1].revents & POLLIN) && !(fds[0].revents & POLLIN)) break;
     const auto res = RetryEINTR(read)(fd.get(), req_buf, sizeof(req_buf));
     if (res < 0 && errno == EAGAIN) continue;
     ASSERT_THAT(
         res, SyscallSucceedsWithValue(::testing::Ge(sizeof(fuse_in_header))));
     const auto& in = *reinterpret_cast<fuse_in_header*>(req_buf);
-    if (in.opcode == FUSE_FORGET) continue;
+    ASSERT_EQ(static_cast<size_t>(res), in.len);
+    if (in.opcode == FUSE_FORGET) {
+      EXPECT_NE(in.nodeid, 0U);
+      continue;
+    }
+    if (in.opcode == FUSE_BATCH_FORGET) {
+      ASSERT_GE(in.len, sizeof(fuse_in_header) + sizeof(fuse_batch_forget_in));
+      const auto& batch =
+          *reinterpret_cast<const fuse_batch_forget_in*>(&in + 1);
+      ASSERT_GE(
+          (in.len - sizeof(fuse_in_header) - sizeof(fuse_batch_forget_in)) /
+              sizeof(fuse_forget_one),
+          batch.count);
+      const auto* forgets =
+          reinterpret_cast<const fuse_forget_one*>(&batch + 1);
+      for (uint32_t i = 0; i < batch.count; ++i) {
+        EXPECT_NE(forgets[i].nodeid, 0U);
+      }
+      continue;
+    }
     SCOPED_TRACE(absl::StrFormat("FUSE opcode %u", in.opcode));
     if (!respond(fd.get(), in)) break;
   }
