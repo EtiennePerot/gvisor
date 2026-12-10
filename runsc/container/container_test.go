@@ -6824,6 +6824,123 @@ func TestTarRootfsUpperLayerACL(t *testing.T) {
 	}
 }
 
+// TestTarRootfsUpperLayerSparse verifies that sparse regular files in the
+// overlay's tmpfs upper layer are serialized sparsely and restored without
+// materializing holes.
+func TestTarRootfsUpperLayerSparse(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.Overlay2.Set("root:memory")
+
+	spec, _ := sleepSpecConf(t)
+	spec.Root.Readonly = false
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	const (
+		sparsePath = "/sparse-test.bin"
+		sparseSize = 64 << 20 // 64 MiB
+	)
+	// Create a 64 MiB sparse file with a small write at 1 MiB.
+	cmd := fmt.Sprintf("dd if=/dev/zero of=%s bs=1 count=0 seek=%d && printf 'SPARSE_OK' | dd of=%s bs=1 seek=1048576 conv=notrunc", sparsePath, sparseSize, sparsePath)
+	if out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", cmd); err != nil {
+		t.Fatalf("error creating sparse file: %v, output: %s", err, out)
+	}
+
+	tarFile, err := os.CreateTemp(testutil.TmpDir(), "tarfile-sparse-*.tar")
+	if err != nil {
+		t.Fatalf("error creating temp file: %v", err)
+	}
+	defer os.Remove(tarFile.Name())
+	defer tarFile.Close()
+	if err := cont.TarRootfsUpperLayer(tarFile); err != nil {
+		t.Fatalf("error serializing rootfs upper layer to tar: %v", err)
+	}
+
+	st, err := os.Stat(tarFile.Name())
+	if err != nil {
+		t.Fatalf("error stating tar file: %v", err)
+	}
+	if st.Size() >= 4<<20 {
+		t.Fatalf("sparse tar archive size = %d bytes, want < 4 MiB for 64 MiB sparse file", st.Size())
+	}
+
+	if out, err := exec.Command("tar", "-tvf", tarFile.Name()).CombinedOutput(); err != nil {
+		t.Fatalf("tar -tvf failed: %v, output: %s", err, out)
+	} else if !strings.Contains(string(out), fmt.Sprintf(" %d ", sparseSize)) {
+		t.Errorf("tar -tvf output does not report logical size %d: %s", sparseSize, out)
+	}
+
+	// Restore into a new container and verify size and contents.
+	spec.Annotations[specutils.AnnotationRootfsUpperTar] = tarFile.Name()
+	conf.AllowRootfsTarAnnotation = true
+	_, bundleDir2, cleanup2, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up restored container: %v", err)
+	}
+	defer cleanup2()
+
+	args2 := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir2,
+	}
+	newCont, err := New(conf, args2)
+	if err != nil {
+		t.Fatalf("error creating restored container: %v", err)
+	}
+	defer newCont.Destroy()
+	if err := newCont.Start(conf); err != nil {
+		t.Fatalf("error starting restored container: %v", err)
+	}
+
+	out, err := executeCombinedOutput(conf, newCont, nil, "/bin/sh", "-c",
+		fmt.Sprintf("stat -c %%s %s && dd if=%s bs=1 skip=1048576 count=9 2>/dev/null", sparsePath, sparsePath))
+	if err != nil {
+		t.Fatalf("error verifying restored sparse file: %v, output: %s", err, out)
+	}
+	wantOut := fmt.Sprintf("%d\nSPARSE_OK", sparseSize)
+	if strings.TrimSpace(string(out)) != wantOut {
+		t.Errorf("restored sparse file check = %q, want %q", string(out), wantOut)
+	}
+
+	// Verify that re-archiving the restored container stays sparse (confirming
+	// restore did not materialize the holes).
+	tarFile2, err := os.CreateTemp(testutil.TmpDir(), "tarfile-sparse-2-*.tar")
+	if err != nil {
+		t.Fatalf("error creating temp file: %v", err)
+	}
+	defer os.Remove(tarFile2.Name())
+	defer tarFile2.Close()
+	if err := newCont.TarRootfsUpperLayer(tarFile2); err != nil {
+		t.Fatalf("error re-serializing restored rootfs upper layer: %v", err)
+	}
+	st2, err := os.Stat(tarFile2.Name())
+	if err != nil {
+		t.Fatalf("error stating second tar file: %v", err)
+	}
+	if st2.Size() >= 4<<20 {
+		t.Errorf("re-archived sparse tar size = %d bytes, want < 4 MiB", st2.Size())
+	}
+}
+
 func TestSpecValidationIgnore(t *testing.T) {
 	conf := testutil.TestConfig(t)
 	if err := conf.RestoreSpecValidation.Set("ignore"); err != nil {

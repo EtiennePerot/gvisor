@@ -471,7 +471,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		if tmpfsOpts.SourceTarFSCheckpoint {
 			cb = &fsckptTarReaderCallbacks{fs: &fs}
 		} else {
-			cb = tarDefaultReaderCallbacks{}
+			cb = &tarDefaultReaderCallbacks{}
 		}
 		timeUntarStart := time.Now()
 		if err := fs.tarRead(ctx, tmpfsOpts.SourceTar, cb); err != nil {

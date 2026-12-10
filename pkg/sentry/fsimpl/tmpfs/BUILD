@@ -97,6 +97,7 @@ go_library(
         "socket_file.go",
         "symlink.go",
         "tar.go",
+        "tar_sparse.go",
         "tmpfs.go",
     ],
     imports = [
