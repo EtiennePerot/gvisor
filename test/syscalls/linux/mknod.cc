@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -22,16 +23,25 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <functional>
+#include <string>
+
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
 #include "test/util/mount_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -178,6 +188,101 @@ TEST(MknodTest, MknodAtEmptyPath) {
       ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_RDONLY | O_DIRECTORY, 0666));
   EXPECT_THAT(mknodat(fd.get(), "", S_IFREG | 0777, 0),
               SyscallFailsWithErrno(ENOENT));
+}
+
+// Races create() against open(O_CREAT | extra_open_flags) on the same new name,
+// for many names. create() makes a file of type created_type at the given
+// path, and fails with errno exists_errno if the path exists. Exactly one of
+// the two calls must create the file.
+void RaceCreateWithOpenCreate(const std::function<int(const char*)>& create,
+                              mode_t created_type, int exists_errno,
+                              int extra_open_flags) {
+  // The gVisor FUSE implementation cannot open FIFOs and socket files.
+  SKIP_IF(absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) == "TRUE");
+
+  constexpr int kNames = 300;
+
+  // Use relative paths, because an absolute path may be too long for a Unix
+  // socket address.
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(chdir(dir.path().c_str()), SyscallSucceeds());
+  auto restore_cwd = Cleanup([] {
+    EXPECT_THAT(chdir(GetAbsoluteTestTmpdir().c_str()), SyscallSucceeds());
+  });
+
+  // A save after each system call makes the test much slower.
+  const DisableSave disable_save;
+  for (int i = 0; i < kNames; i++) {
+    const std::string name = absl::StrFormat("f%d", i);
+    std::atomic<bool> opener_ready(false);
+    std::atomic<bool> start(false);
+    int open_fd = -1;
+    int open_errno = 0;
+    ScopedThread opener([&] {
+      opener_ready.store(true);
+      while (!start.load()) {
+      }
+      open_fd = open(name.c_str(),
+                     O_CREAT | O_WRONLY | O_NONBLOCK | extra_open_flags, 0644);
+      open_errno = errno;
+    });
+    while (!opener_ready.load()) {
+    }
+    start.store(true);
+    const int create_ret = create(name.c_str());
+    const int create_errno = errno;
+    opener.Join();
+    FileDescriptor fd(open_fd);
+
+    struct stat st;
+    ASSERT_THAT(stat(name.c_str(), &st), SyscallSucceeds()) << name;
+    if (create_ret == 0) {
+      // open() found the file that create() made. With O_EXCL, that is an
+      // error. Otherwise, opening a FIFO without a reader, or a socket file,
+      // for writing fails with ENXIO.
+      EXPECT_EQ(open_fd, -1) << name;
+      EXPECT_EQ(open_errno, (extra_open_flags & O_EXCL) ? EEXIST : ENXIO)
+          << name;
+      EXPECT_EQ(st.st_mode & S_IFMT, created_type) << name;
+    } else {
+      // open() created a regular file before create() ran.
+      EXPECT_EQ(create_errno, exists_errno) << name;
+      EXPECT_GE(open_fd, 0) << name << ": errno " << open_errno;
+      EXPECT_EQ(st.st_mode & S_IFMT, S_IFREG) << name;
+    }
+    ASSERT_THAT(unlink(name.c_str()), SyscallSucceeds()) << name;
+  }
+}
+
+int Mkfifo(const char* path) { return mkfifo(path, 0644); }
+
+// Binds a new Unix socket to path.
+int BindUnixSocket(const char* path) {
+  int sk = socket(AF_UNIX, SOCK_STREAM, 0);
+  TEST_PCHECK(sk >= 0);
+  struct sockaddr_un addr = {.sun_family = AF_UNIX};
+  absl::SNPrintF(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+  const int ret = bind(sk, (struct sockaddr*)&addr, sizeof(addr));
+  const int bind_errno = errno;
+  close(sk);
+  errno = bind_errno;
+  return ret;
+}
+
+TEST(MknodTest, FifoRacesWithOpenCreate) {
+  RaceCreateWithOpenCreate(Mkfifo, S_IFIFO, EEXIST, 0);
+}
+
+TEST(MknodTest, FifoRacesWithOpenCreateExclusive) {
+  RaceCreateWithOpenCreate(Mkfifo, S_IFIFO, EEXIST, O_EXCL);
+}
+
+TEST(MknodTest, SocketBindRacesWithOpenCreate) {
+  RaceCreateWithOpenCreate(BindUnixSocket, S_IFSOCK, EADDRINUSE, 0);
+}
+
+TEST(MknodTest, SocketBindRacesWithOpenCreateExclusive) {
+  RaceCreateWithOpenCreate(BindUnixSocket, S_IFSOCK, EADDRINUSE, O_EXCL);
 }
 
 }  // namespace
