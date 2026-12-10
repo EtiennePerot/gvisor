@@ -50,6 +50,21 @@ type xlat struct {
 	outBuf []byte
 }
 
+// stagePtrOut keeps the declared length in the forwarded attribute and limits
+// guest copy-back to that length. minSize covers fixed-width driver writes.
+func stagePtrOut(a *ib.UverbsAttr, minSize int) (xlat, []byte) {
+	x := xlat{attr: a, orig: a.Data}
+	size := max(int(a.Len), minSize)
+	if size == 0 || (minSize != 0 && a.Data == 0) {
+		a.Data = 0
+		return x, nil
+	}
+	scratch := make([]byte, size)
+	a.Data = sentryDataPtr(scratch)
+	x.outBuf = scratch[:a.Len]
+	return x, scratch
+}
+
 // Ioctl implements vfs.FileDescriptionImpl.Ioctl.
 func (fd *uverbsFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
 	cmd := args[1].Uint()
@@ -112,6 +127,15 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 	// xlats records every rewritten data field for restore / copy-back.
 	var xlats []xlat
 
+	var writeCmd uint32
+	if schema.Dma == DmaInvokeWrite {
+		writeCmd = invokeWriteCmd(attrs)
+	}
+	var minUHWOut int
+	if sizer, ok := fd.driver.(UHWOutSizer); ok {
+		minUHWOut = sizer.MinUHWOutSize(schema.Dma, writeCmd)
+	}
+
 	// Translate each attribute strictly by its schema-declared type.
 	for i := range attrs {
 		a := &attrs[i]
@@ -139,21 +163,15 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 			}
 
 		case AttrPtrOut:
-			// Always a guest pointer; stage an output buffer of the declared
-			// length and copy it back after the call.
-			if a.Len == 0 {
-				// No output buffer: forward a null pointer rather than the
-				// guest's raw data value, restored on copy-out.
-				xlats = append(xlats, xlat{attr: a, orig: a.Data})
-				a.Data = 0
-				break
+			var minSize int
+			if a.AttrID == ib.UVERBS_ATTR_UHW_OUT {
+				minSize = minUHWOut
 			}
-			// Note that Len is uint16, so the slice allocation below is
-			// bounded to 64 KiB.
-			sb := make([]byte, a.Len)
-			xlats = append(xlats, xlat{attr: a, orig: a.Data, outBuf: sb})
-			a.Data = sentryDataPtr(sb)
-			staged[a.AttrID] = sb
+			x, scratch := stagePtrOut(a, minSize)
+			xlats = append(xlats, x)
+			if scratch != nil {
+				staged[a.AttrID] = scratch
+			}
 
 		case AttrInline:
 			// Left in place for a method-specific handler; must be inline so
@@ -258,8 +276,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 		// REG_MR mirrors its guest pages, DEREG_MR releases its mirror
 		// post-call, CREATE_COMP_CHANNEL wraps its response fd post-call,
 		// allowlisted commands forward as-is, and the rest are rejected.
-		cmd := invokeWriteCmd(attrs)
-		switch classifyInvokeWrite(cmd) {
+		switch classifyInvokeWrite(writeCmd) {
 		case invokeWriteRegMR:
 			mp, err := fd.prepareInvokeWriteRegMR(t, staged)
 			if err != nil {
@@ -283,7 +300,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 			}
 		case invokeWriteOpaque:
 		default: // invokeWriteRejected
-			log.Warningf("rdmaproxy: unsupported INVOKE_WRITE cmd=%#x", cmd)
+			log.Warningf("rdmaproxy: unsupported INVOKE_WRITE cmd=%#x", writeCmd)
 			return 0, linuxerr.EINVAL
 		}
 	}
@@ -363,7 +380,7 @@ func (fd *uverbsFD) handleRDMAVerbsIoctl(t *kernel.Task, argPtr hostarch.Addr) (
 				asyncFDCleanup.Add(undo)
 			}
 		case DmaInvokeWrite:
-			switch invokeWriteCmd(attrs) {
+			switch writeCmd {
 			case ib.IB_USER_VERBS_CMD_CREATE_COMP_CHANNEL:
 				undo, err := fd.wrapCompChannelFD(t, staged[ib.UVERBS_ATTR_CORE_OUT])
 				if err != nil {
