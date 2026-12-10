@@ -195,7 +195,8 @@ type MemoryFile struct {
 	savable atomicbitops.Bool
 
 	// destroyed is set by Destroy to instruct the releaser goroutine to
-	// release all MemoryFile resources and exit. destroyed is protected by mu.
+	// release all MemoryFile resources and exit, and to make later allocations
+	// fail. destroyed is protected by mu.
 	destroyed bool
 
 	// stopNotifyPressure stops memory cgroup pressure level
@@ -237,7 +238,8 @@ const (
 //
 // +stateify savable
 type chunkInfo struct {
-	// mapping is the start address of a mapping of the chunk.
+	// mapping is the start address of a mapping of the chunk, or 0 if the
+	// chunk has no mapping.
 	//
 	// mapping is immutable.
 	mapping uintptr `state:"nosave"`
@@ -528,14 +530,23 @@ func (f *MemoryFile) releaserDestroyLocked() {
 	// Ensure that any attempts to use f.file.Fd() fail instead of getting a fd
 	// that has possibly been reassigned.
 	f.file = nil
+	// Chunk slices are immutable, so publish a copy without mappings before
+	// unmapping the chunks.
 	chunks := f.chunksLoad()
+	unmapped := slices.Clone(chunks)
+	for i := range unmapped {
+		unmapped[i].mapping = 0
+	}
+	f.chunks.Store(&unmapped)
 	for i := range chunks {
 		chunk := &chunks[i]
+		if chunk.mapping == 0 {
+			continue
+		}
 		_, _, errno := unix.Syscall(unix.SYS_MUNMAP, chunk.mapping, chunkSize, 0)
 		if errno != 0 {
 			log.Warningf("Failed to unmap mapping %#x for MemoryFile chunk %d: %v", chunk.mapping, i, errno)
 		}
-		chunk.mapping = 0
 	}
 }
 
@@ -770,6 +781,10 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if f.destroyed {
+		return memmap.FileRange{}, linuxerr.ENOMEM
+	}
 
 	if alloc.willCommit {
 		// Try to recycle waste pages, since this avoids the overhead of
