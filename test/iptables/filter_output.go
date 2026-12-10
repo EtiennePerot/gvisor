@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"syscall"
 
 	"gvisor.dev/gvisor/test/netutils"
 )
@@ -51,6 +52,10 @@ func init() {
 	RegisterTestCase(&FilterOutputDropSrcPorts{})
 	RegisterTestCase(&FilterOutputAcceptInvertPorts{})
 	RegisterTestCase(&FilterOutputOwnerNilAccept{})
+	RegisterTestCase(&FilterOutputSocketOwner{})
+	RegisterTestCase(&FilterOutputInvertSocketOwner{})
+	RegisterTestCase(&FilterOutputInvertSocketOwnerRST{})
+	RegisterTestCase(&FilterOutputSocketOwnerSave{})
 }
 
 // multiportPortCountLimit is the maximum number of
@@ -1111,5 +1116,161 @@ func (*FilterOutputOwnerNilAccept) ContainerAction(ctx context.Context, ip net.I
 
 // LocalAction implements TestCase.LocalAction.
 func (*FilterOutputOwnerNilAccept) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	return nil
+}
+
+// FilterOutputSocketOwner tests that "-m owner --socket-exists" matches
+// packets sent by a socket.
+type FilterOutputSocketOwner struct{ baseCase }
+
+var _ TestCase = (*FilterOutputSocketOwner)(nil)
+
+// Name implements TestCase.Name.
+func (*FilterOutputSocketOwner) Name() string {
+	return "FilterOutputSocketOwner"
+}
+
+// ContainerAction implements TestCase.ContainerAction.
+func (*FilterOutputSocketOwner) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	if err := filterTable(ipv6, "-A", "OUTPUT", "-p", "tcp", "-m", "owner", "--socket-exists", "-j", "DROP"); err != nil {
+		return err
+	}
+
+	timedCtx, cancel := context.WithTimeout(ctx, NegativeTimeout)
+	defer cancel()
+	if err := netutils.ListenTCP(timedCtx, acceptPort, ipv6); err == nil {
+		return fmt.Errorf("connection on port %d should be dropped, but got accepted", acceptPort)
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("error reading: %v", err)
+	}
+
+	return nil
+}
+
+// LocalAction implements TestCase.LocalAction.
+func (*FilterOutputSocketOwner) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	timedCtx, cancel := context.WithTimeout(ctx, NegativeTimeout)
+	defer cancel()
+	if err := netutils.ConnectTCP(timedCtx, ip, acceptPort, ipv6); err == nil {
+		return fmt.Errorf("connection destined to port %d should be dropped, but got accepted", acceptPort)
+	}
+
+	return nil
+}
+
+// FilterOutputInvertSocketOwner tests that "-m owner ! --socket-exists" does
+// not match packets sent by a socket.
+type FilterOutputInvertSocketOwner struct{ baseCase }
+
+var _ TestCase = (*FilterOutputInvertSocketOwner)(nil)
+
+// Name implements TestCase.Name.
+func (*FilterOutputInvertSocketOwner) Name() string {
+	return "FilterOutputInvertSocketOwner"
+}
+
+// ContainerAction implements TestCase.ContainerAction.
+func (*FilterOutputInvertSocketOwner) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	if err := filterTable(ipv6, "-A", "OUTPUT", "-p", "tcp", "-m", "owner", "!", "--socket-exists", "-j", "DROP"); err != nil {
+		return err
+	}
+
+	return netutils.ListenTCP(ctx, acceptPort, ipv6)
+}
+
+// LocalAction implements TestCase.LocalAction.
+func (*FilterOutputInvertSocketOwner) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	return netutils.ConnectTCP(ctx, ip, acceptPort, ipv6)
+}
+
+// FilterOutputInvertSocketOwnerRST tests that "-m owner ! --socket-exists"
+// does not match an IPv4 TCP RST that the stack sends for a closed port. As on
+// Linux, such a packet has a socket but no owner.
+type FilterOutputInvertSocketOwnerRST struct{ containerCase }
+
+var _ TestCase = (*FilterOutputInvertSocketOwnerRST)(nil)
+
+// Name implements TestCase.Name.
+func (*FilterOutputInvertSocketOwnerRST) Name() string {
+	return "FilterOutputInvertSocketOwnerRST"
+}
+
+// ContainerAction implements TestCase.ContainerAction.
+func (*FilterOutputInvertSocketOwnerRST) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	if err := filterTable(ipv6, "-A", "OUTPUT", "-p", "tcp", "-m", "owner", "!", "--socket-exists", "-j", "DROP"); err != nil {
+		return err
+	}
+
+	timedCtx, cancel := context.WithTimeout(ctx, NegativeTimeout)
+	defer cancel()
+	localIP := "127.0.0.1"
+	if ipv6 {
+		localIP = "::1"
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(timedCtx, "tcp", net.JoinHostPort(localIP, fmt.Sprintf("%d", acceptPort)))
+	if conn != nil {
+		conn.Close()
+		return fmt.Errorf("expected connection to fail, but succeeded")
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return fmt.Errorf("got error %v, want %v", err, syscall.ECONNREFUSED)
+	}
+
+	return nil
+}
+
+// LocalAction implements TestCase.LocalAction.
+func (*FilterOutputInvertSocketOwnerRST) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	return nil
+}
+
+// FilterOutputSocketOwnerSave tests that "--socket-exists" and its negation
+// are listed by iptables-save and that rules using them can be deleted by
+// their specification.
+type FilterOutputSocketOwnerSave struct{ containerCase }
+
+var _ TestCase = (*FilterOutputSocketOwnerSave)(nil)
+
+// Name implements TestCase.Name.
+func (*FilterOutputSocketOwnerSave) Name() string {
+	return "FilterOutputSocketOwnerSave"
+}
+
+// ContainerAction implements TestCase.ContainerAction.
+func (*FilterOutputSocketOwnerSave) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	rules := [][]string{
+		{"-p", "tcp", "-m", "owner", "--socket-exists", "-j", "ACCEPT"},
+		{"-p", "tcp", "-m", "owner", "!", "--socket-exists", "-j", "ACCEPT"},
+	}
+	for _, rule := range rules {
+		if err := filterTable(ipv6, append([]string{"-A", "OUTPUT"}, rule...)...); err != nil {
+			return err
+		}
+	}
+
+	saved, err := saveTable(ipv6, "filter")
+	if err != nil {
+		return err
+	}
+	for _, want := range []string{
+		"-A OUTPUT -p tcp -m owner --socket-exists -j ACCEPT\n",
+		"-A OUTPUT -p tcp -m owner ! --socket-exists -j ACCEPT\n",
+	} {
+		if !strings.Contains(saved, want) {
+			return fmt.Errorf("iptables-save output does not contain %q:\n%s", want, saved)
+		}
+	}
+
+	for _, rule := range rules {
+		if err := filterTable(ipv6, append([]string{"-D", "OUTPUT"}, rule...)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LocalAction implements TestCase.LocalAction.
+func (*FilterOutputSocketOwnerSave) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
 	return nil
 }

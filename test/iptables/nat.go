@@ -58,6 +58,8 @@ func init() {
 	RegisterTestCase(&NATPostSNATUDP{withPort: true})
 	RegisterTestCase(&NATPostSNATTCP{})
 	RegisterTestCase(&NATPostSNATTCP{withPort: true})
+	RegisterTestCase(&NATPostSNATTCPOwner{})
+	RegisterTestCase(&NATPostSNATTCPOwner{noMatch: true})
 	RegisterTestCase(&NATOutDNAT{})
 	RegisterTestCase(&NATOutDNATAddrOnly{})
 	RegisterTestCase(&NATOutDNATPortOnly{})
@@ -1072,6 +1074,79 @@ func (t *NATPostSNATTCP) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) 
 		if got, want := remote.Port(), uint16(snatPort); got != want {
 			return fmt.Errorf("got remote port = %d, want = %d", got, want)
 		}
+	}
+	return nil
+}
+
+// NATPostSNATTCPOwner tests that an owner match in POSTROUTING is evaluated:
+// "--socket-exists" matches a connection from a socket, so the SNAT rule
+// changes its source port, and "--uid-owner" with another UID doesn't match,
+// so the connection keeps its port.
+type NATPostSNATTCPOwner struct {
+	localCase
+	noMatch bool
+}
+
+var _ TestCase = (*NATPostSNATTCPOwner)(nil)
+
+// Name implements TestCase.Name.
+func (t *NATPostSNATTCPOwner) Name() string {
+	if t.noMatch {
+		return "NATPostSNATTCPOwnerNoMatch"
+	}
+	return "NATPostSNATTCPOwner"
+}
+
+// ContainerAction implements TestCase.ContainerAction.
+func (t *NATPostSNATTCPOwner) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	addrs, err := netutils.GetInterfaceAddrs(ipv6)
+	if err != nil {
+		return err
+	}
+	var source string
+	for _, addr := range addrs {
+		if addr.To4() != nil {
+			if !ipv6 {
+				source = addr.String()
+			}
+		} else if ipv6 && addr.IsGlobalUnicast() {
+			source = fmt.Sprintf("[%s]", addr)
+		}
+	}
+	if source == "" {
+		return fmt.Errorf("can't find any interface address to use")
+	}
+	source += fmt.Sprintf(":%d", snatPort)
+
+	owner := []string{"--socket-exists"}
+	if t.noMatch {
+		owner = []string{"--uid-owner", "4242"}
+	}
+	const chain = "OWNER_POSTRT"
+	args := append([]string{"-A", chain, "-p", "tcp", "-m", "owner"}, owner...)
+	rules := [][]string{
+		{"-N", chain},
+		append(args, "-j", "SNAT", "--to-source", source),
+		{"-A", "POSTROUTING", "-j", chain},
+	}
+	if err := natTableRules(ipv6, rules); err != nil {
+		return err
+	}
+	return netutils.ConnectTCP(ctx, ip, acceptPort, ipv6)
+}
+
+// LocalAction implements TestCase.LocalAction.
+func (t *NATPostSNATTCPOwner) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	remote, err := netutils.ListenTCPFrom(ctx, acceptPort, ipv6)
+	if err != nil {
+		return err
+	}
+	got := remote.Port()
+	if t.noMatch && got == uint16(snatPort) {
+		return fmt.Errorf("got remote port = %d, want a port other than %d", got, snatPort)
+	}
+	if !t.noMatch && got != uint16(snatPort) {
+		return fmt.Errorf("got remote port = %d, want = %d", got, snatPort)
 	}
 	return nil
 }

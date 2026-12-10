@@ -15,10 +15,13 @@
 package netfilter
 
 import (
+	"bytes"
+	"fmt"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/marshal"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -395,6 +398,72 @@ func TestCheckTargetHooks(t *testing.T) {
 			},
 			want: syserr.ErrInvalidArgument,
 		},
+		{
+			name: "owner on input",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&acceptTarget{}, &OwnerMatcherV1{}), // Rule 0: Input
+					makeRule(&acceptTarget{}),                    // Rule 1: Input underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Input: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Input: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "owner revision 0 on forward",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&acceptTarget{}, &OwnerMatcher{}), // Rule 0: Forward
+					makeRule(&acceptTarget{}),                  // Rule 1: Forward underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Forward: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Forward: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "owner on output and postrouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&acceptTarget{}, &OwnerMatcherV1{}), // Rule 0: Output
+					makeRule(&acceptTarget{}),                    // Rule 1: Output underflow
+					makeRule(&acceptTarget{}, &OwnerMatcher{}),   // Rule 2: Postrouting
+					makeRule(&acceptTarget{}),                    // Rule 3: Postrouting underflow
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Output: 0, stack.Postrouting: 2}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Output: 1, stack.Postrouting: 3}),
+			},
+		},
+		{
+			name: "owner in user chain from prerouting",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&JumpTarget{RuleNum: 3}),            // Rule 0: Prerouting -> jump to Rule 3
+					makeRule(&acceptTarget{}),                    // Rule 1: Prerouting underflow
+					makeRule(&userChainTarget{}),                 // Rule 2: user chain header
+					makeRule(&returnTarget{}, &OwnerMatcherV1{}), // Rule 3: user chain rule
+					makeRule(&returnTarget{}),                    // Rule 4: user chain return
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Prerouting: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Prerouting: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
+		{
+			name: "owner on a jump from input",
+			table: stack.Table{
+				Rules: []stack.Rule{
+					makeRule(&JumpTarget{RuleNum: 3}, &OwnerMatcherV1{}), // Rule 0: Input -> jump to Rule 3
+					makeRule(&acceptTarget{}),                            // Rule 1: Input underflow
+					makeRule(&userChainTarget{}),                         // Rule 2: user chain header
+					makeRule(&returnTarget{}),                            // Rule 3: user chain return
+				},
+				BuiltinChains: makeHookEntries(map[stack.Hook]int{stack.Input: 0}),
+				Underflows:    makeHookEntries(map[stack.Hook]int{stack.Input: 1}),
+			},
+			want: syserr.ErrInvalidArgument,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if err := checkTargetHooks(test.table, false); err != test.want {
@@ -728,5 +797,160 @@ func TestSetEntriesLoopOrder(t *testing.T) {
 				t.Fatalf("SetEntries expected %v, got %v", syserr.ErrLinkLoop, err)
 			}
 		})
+	}
+}
+
+type testIDMapper struct{}
+
+// MapToKUID implements IDMapper.MapToKUID.
+func (testIDMapper) MapToKUID(uid auth.UID) auth.KUID { return auth.KUID(uid) }
+
+// MapToKGID implements IDMapper.MapToKGID.
+func (testIDMapper) MapToKGID(gid auth.GID) auth.KGID { return auth.KGID(gid) }
+
+type testPacketOwner struct{ uid, gid uint32 }
+
+// KUID implements tcpip.PacketOwner.KUID.
+func (o testPacketOwner) KUID() uint32 { return o.uid }
+
+// KGID implements tcpip.PacketOwner.KGID.
+func (o testPacketOwner) KGID() uint32 { return o.gid }
+
+func TestOwnerMatcherV1Match(t *testing.T) {
+	const uid, gid = 4242, 4343
+	type packet int
+	const (
+		forwarded packet = iota
+		noOwner
+		ownerMatches
+		ownerDiffers
+	)
+	for _, test := range []struct {
+		name   string
+		match  uint8
+		invert uint8
+		pkt    packet
+		want   bool
+	}{
+		{name: "--socket-exists, forwarded", match: linux.XT_OWNER_SOCKET, pkt: forwarded, want: false},
+		{name: "--socket-exists, no owner", match: linux.XT_OWNER_SOCKET, pkt: noOwner, want: true},
+		{name: "--socket-exists, socket", match: linux.XT_OWNER_SOCKET, pkt: ownerDiffers, want: true},
+		{name: "! --socket-exists, forwarded", match: linux.XT_OWNER_SOCKET, invert: linux.XT_OWNER_SOCKET, pkt: forwarded, want: true},
+		{name: "! --socket-exists, no owner", match: linux.XT_OWNER_SOCKET, invert: linux.XT_OWNER_SOCKET, pkt: noOwner, want: false},
+		{name: "! --socket-exists, socket", match: linux.XT_OWNER_SOCKET, invert: linux.XT_OWNER_SOCKET, pkt: ownerMatches, want: false},
+		{name: "--uid-owner, forwarded", match: linux.XT_OWNER_UID, pkt: forwarded, want: false},
+		{name: "--uid-owner, no owner", match: linux.XT_OWNER_UID, pkt: noOwner, want: false},
+		{name: "--uid-owner, matching socket", match: linux.XT_OWNER_UID, pkt: ownerMatches, want: true},
+		{name: "--uid-owner, other socket", match: linux.XT_OWNER_UID, pkt: ownerDiffers, want: false},
+		{name: "! --uid-owner, no owner", match: linux.XT_OWNER_UID, invert: linux.XT_OWNER_UID, pkt: noOwner, want: true},
+		{name: "! --uid-owner, other socket", match: linux.XT_OWNER_UID, invert: linux.XT_OWNER_UID, pkt: ownerDiffers, want: true},
+		{name: "--gid-owner, no owner", match: linux.XT_OWNER_GID, pkt: noOwner, want: false},
+		{name: "! --gid-owner, matching socket", match: linux.XT_OWNER_GID, invert: linux.XT_OWNER_GID, pkt: ownerMatches, want: false},
+		{name: "--socket-exists --uid-owner, no owner", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, pkt: noOwner, want: false},
+		{name: "--socket-exists --uid-owner, matching socket", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, pkt: ownerMatches, want: true},
+		{name: "! --socket-exists ! --uid-owner, other socket", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, invert: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, pkt: ownerDiffers, want: false},
+		{name: "--socket-exists --uid-owner, other socket", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, pkt: ownerDiffers, want: false},
+		{name: "! --socket-exists --uid-owner, forwarded", match: linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID, invert: linux.XT_OWNER_SOCKET, pkt: forwarded, want: false},
+	} {
+		for _, hook := range []stack.Hook{stack.Output, stack.Postrouting} {
+			if test.pkt == forwarded && hook == stack.Output {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s, %v", test.name, hook), func(t *testing.T) {
+				info := linux.XTOwnerMatchInfo{
+					UIDMin: uid, UIDMax: uid,
+					GIDMin: gid, GIDMax: gid,
+					Match: test.match, Invert: test.invert,
+				}
+				matchers, err := parseMatchers(testIDMapper{}, nil, emptyIPv4Filter, testEntryMatch(matcherNameOwner, 1, &info))
+				if err != nil {
+					t.Fatalf("parseMatchers(%+v) failed: %v", info, err)
+				}
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{IsForwardedPacket: test.pkt == forwarded})
+				defer pkt.DecRef()
+				switch test.pkt {
+				case ownerMatches:
+					pkt.Owner = testPacketOwner{uid: uid, gid: gid}
+				case ownerDiffers:
+					pkt.Owner = testPacketOwner{uid: uid + 1, gid: gid + 1}
+				}
+				if got, hotdrop := matchers[0].Match(hook, pkt, "", ""); got != test.want || hotdrop {
+					t.Errorf("Match() = (%t, hotdrop %t), want (%t, hotdrop false)", got, hotdrop, test.want)
+				}
+			})
+		}
+	}
+}
+
+func TestOwnerMatcherHooks(t *testing.T) {
+	const uid = 4242
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{})
+	defer pkt.DecRef()
+	pkt.Owner = testPacketOwner{uid: uid}
+	for _, matcher := range []stack.Matcher{
+		&OwnerMatcher{uid: uid, matchUID: true},
+		&OwnerMatcherV1{uid: uid, match: linux.XT_OWNER_UID},
+	} {
+		for hook := stack.Hook(0); hook < stack.NumHooks; hook++ {
+			supported := hook == stack.Output || hook == stack.Postrouting
+			if got, hotdrop := matcher.Match(hook, pkt, "", ""); got != supported || hotdrop == supported {
+				t.Errorf("%T.Match(%v) = (%t, hotdrop %t), want (%t, hotdrop %t)", matcher, hook, got, hotdrop, supported, !supported)
+			}
+		}
+	}
+}
+
+func testEntryMatch(name string, revision uint8, data marshal.Marshallable) []byte {
+	buf := marshalEntryMatch(name, marshal.Marshal(data))
+	var entry linux.XTEntryMatch
+	entry.UnmarshalUnsafe(buf)
+	entry.Revision = revision
+	entry.MarshalUnsafe(buf)
+	return buf
+}
+
+func TestMatchRoundTrip(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		buf  []byte
+	}{
+		{
+			name: "owner --socket-exists",
+			buf:  testEntryMatch(matcherNameOwner, 1, &linux.XTOwnerMatchInfo{Match: linux.XT_OWNER_SOCKET}),
+		},
+		{
+			name: "owner ! --socket-exists --uid-owner ! --gid-owner",
+			buf: testEntryMatch(matcherNameOwner, 1, &linux.XTOwnerMatchInfo{
+				UIDMin: 4242, UIDMax: 4242,
+				GIDMin: 4343, GIDMax: 4343,
+				Match:  linux.XT_OWNER_SOCKET | linux.XT_OWNER_UID | linux.XT_OWNER_GID,
+				Invert: linux.XT_OWNER_SOCKET | linux.XT_OWNER_GID,
+			}),
+		},
+		{
+			name: "mark",
+			buf:  testEntryMatch(matcherNameMark, markRevision, &linux.XTMarkMtinfo1{Mark: 1, Mask: 0xffffffff}),
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			matchers, err := parseMatchers(testIDMapper{}, nil, emptyIPv4Filter, test.buf)
+			if err != nil {
+				t.Fatalf("parseMatchers(%x) failed: %v", test.buf, err)
+			}
+			if got := marshalMatcher(matchers[0]); !bytes.Equal(got, test.buf) {
+				t.Errorf("marshalMatcher(parseMatchers(%x)) = %x", test.buf, got)
+			}
+		})
+	}
+}
+
+func TestOwnerMatchUnsupportedFlags(t *testing.T) {
+	for _, info := range []linux.XTOwnerMatchInfo{
+		{UIDMin: 4242, UIDMax: 4242, Match: linux.XT_OWNER_UID | 1<<4},
+		{GIDMin: 4343, GIDMax: 4343, Match: linux.XT_OWNER_GID | linux.XT_OWNER_SUPPL_GROUPS},
+	} {
+		if _, err := parseMatchers(testIDMapper{}, nil, emptyIPv4Filter, testEntryMatch(matcherNameOwner, 1, &info)); err == nil {
+			t.Errorf("parseMatchers(%+v) succeeded, want an error", info)
+		}
 	}
 }

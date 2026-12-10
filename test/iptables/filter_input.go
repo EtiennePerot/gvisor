@@ -64,6 +64,7 @@ func init() {
 	RegisterTestCase(&FilterInputDropAllSrcPorts{})
 	RegisterTestCase(&FilterInputDropAllExceptOneDstPort{})
 	RegisterTestCase(&FilterInputCommentMatch{})
+	RegisterTestCase(&FilterInputOwnerReject{})
 }
 
 // FilterInputDropUDP tests that we can drop UDP traffic.
@@ -1274,4 +1275,39 @@ func (*FilterInputCommentMatch) ContainerAction(ctx context.Context, ip net.IP, 
 // LocalAction implements TestCase.LocalAction.
 func (*FilterInputCommentMatch) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
 	return netutils.SendUDPLoop(ctx, ip, dropPort, ipv6)
+}
+
+// FilterInputOwnerReject tests that an owner match is rejected in INPUT, also
+// when INPUT reaches it through a user chain, and accepted in OUTPUT.
+type FilterInputOwnerReject struct{ containerCase }
+
+var _ TestCase = (*FilterInputOwnerReject)(nil)
+
+// Name implements TestCase.Name.
+func (*FilterInputOwnerReject) Name() string {
+	return "FilterInputOwnerReject"
+}
+
+// ContainerAction implements TestCase.ContainerAction.
+func (*FilterInputOwnerReject) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	if err := filterTable(ipv6, "-A", "INPUT", "-m", "owner", "--uid-owner", "0", "-j", "ACCEPT"); err == nil {
+		return fmt.Errorf("expected error installing owner match in INPUT, but succeeded")
+	}
+
+	const chain = "owner-chain"
+	if err := filterTableRules(ipv6, [][]string{
+		{"-N", chain},
+		{"-A", chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"},
+	}); err != nil {
+		return err
+	}
+	if err := filterTable(ipv6, "-A", "INPUT", "-j", chain); err == nil {
+		return fmt.Errorf("expected error jumping from INPUT to a chain with an owner match, but succeeded")
+	}
+	return filterTable(ipv6, "-A", "OUTPUT", "-j", chain)
+}
+
+// LocalAction implements TestCase.LocalAction.
+func (*FilterInputOwnerReject) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	return nil
 }

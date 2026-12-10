@@ -51,6 +51,25 @@ func tableCmd(ipv6 bool, table string, args []string) error {
 	return nil
 }
 
+// saveTable returns the output of `ip{6}tables-save -t table`.
+func saveTable(ipv6 bool, table string) (string, error) {
+	binary := "iptables-legacy-save"
+	if ipv6 {
+		binary = "ip6tables-legacy-save"
+	}
+	if NFT {
+		binary = "iptables-nft-save"
+		if ipv6 {
+			binary = "ip6tables-nft-save"
+		}
+	}
+	out, err := exec.Command(binary, "-t", table).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("error running %s -t %s\nerror: %v\noutput: %s", binary, table, err, string(out))
+	}
+	return string(out), nil
+}
+
 // filterTableRules is like filterTable, but runs multiple iptables commands.
 func filterTableRules(ipv6 bool, argsList [][]string) error {
 	return tableRules(ipv6, "filter", argsList)

@@ -108,7 +108,14 @@ func skipIfNFTMode(test TestCase, ipv6 bool) (reason string, skip bool) {
 		"FilterOutputInvertGIDOwner",
 		"FilterOutputInvertUIDOwner",
 		"FilterOutputInvertUIDAndGIDOwner",
-		"FilterOutputOwnerNilAccept":
+		"FilterOutputOwnerNilAccept",
+		"FilterOutputSocketOwner",
+		"FilterOutputInvertSocketOwner",
+		"FilterOutputInvertSocketOwnerRST",
+		"FilterOutputSocketOwnerSave",
+		"FilterInputOwnerReject",
+		"NATPostSNATTCPOwner",
+		"NATPostSNATTCPOwnerNoMatch":
 
 		return "owner match is not supported in nftables compat yet", true
 
@@ -326,6 +333,30 @@ func TestFilterOutputInvertUIDAndGIDOwner(t *testing.T) {
 
 func TestFilterOutputOwnerNilAccept(t *testing.T) {
 	singleTest(t, &FilterOutputOwnerNilAccept{})
+}
+
+func TestFilterOutputSocketOwner(t *testing.T) {
+	singleTest(t, &FilterOutputSocketOwner{})
+}
+
+func TestFilterOutputInvertSocketOwner(t *testing.T) {
+	singleTest(t, &FilterOutputInvertSocketOwner{})
+}
+
+// TestFilterOutputInvertSocketOwnerRST runs only over IPv4. Linux sends an
+// IPv6 RST for a closed port without a socket.
+func TestFilterOutputInvertSocketOwnerRST(t *testing.T) {
+	test := &FilterOutputInvertSocketOwnerRST{}
+	t.Run("IPv4", func(t *testing.T) {
+		if reason, skip := skipIfNFTMode(test, false); isNFTMode() && skip {
+			t.Skip(reason)
+		}
+		iptablesTest(t, test, false)
+	})
+}
+
+func TestFilterOutputSocketOwnerSave(t *testing.T) {
+	singleTest(t, &FilterOutputSocketOwnerSave{})
 }
 
 func TestFilterOutputInterfaceAccept(t *testing.T) {
@@ -572,6 +603,14 @@ func TestNATPostSNATTCPWithPort(t *testing.T) {
 	singleTest(t, &NATPostSNATTCP{withPort: true})
 }
 
+func TestNATPostSNATTCPOwner(t *testing.T) {
+	singleTest(t, &NATPostSNATTCPOwner{})
+}
+
+func TestNATPostSNATTCPOwnerNoMatch(t *testing.T) {
+	singleTest(t, &NATPostSNATTCPOwner{noMatch: true})
+}
+
 func TestFilterInputDropAllSrcPorts(t *testing.T) {
 	singleTest(t, &FilterInputDropAllSrcPorts{})
 }
@@ -609,6 +648,10 @@ func TestFilterInputRejectTCPResetUnmatched(t *testing.T) {
 
 func TestFilterInputCommentMatch(t *testing.T) {
 	singleTest(t, &FilterInputCommentMatch{})
+}
+
+func TestFilterInputOwnerReject(t *testing.T) {
+	singleTest(t, &FilterInputOwnerReject{})
 }
 
 func TestNATPostMasqueradeUDP(t *testing.T) {
