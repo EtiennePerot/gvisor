@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -101,8 +102,8 @@ func (r *Run) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomman
 	waitStatus := args[1].(*unix.WaitStatus)
 
 	if conf.Rootless {
-		if conf.Network == config.NetworkSandbox {
-			return util.Errorf("sandbox network isn't supported with --rootless, use --network=none or --network=host")
+		if _, err := sandbox.ResolvePasstBinary(conf); err != nil {
+			return util.Errorf("%v", err)
 		}
 
 		if err := specutils.MaybeRunAsRoot(); err != nil {

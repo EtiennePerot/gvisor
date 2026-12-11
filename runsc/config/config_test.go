@@ -150,7 +150,30 @@ func TestFromFlags(t *testing.T) {
 	if c.Netgofer != NetgoferModeProxyLoopback || !c.Netgofer.Enabled() || !c.Netgofer.AllowLoopback() {
 		t.Errorf("Netgofer=%v Enabled()=%v AllowLoopback()=%v, want NetgoferModeProxyLoopback, true, true", c.Netgofer, c.Netgofer.Enabled(), c.Netgofer.AllowLoopback())
 	}
+	if err := testFlags.Lookup("netgofer").Value.Set("proxy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := testFlags.Lookup("passt-binary").Value.Set("/usr/bin/passt"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.Netgofer != NetgoferModeProxy {
+		t.Errorf("PasstBinary=%q Netgofer=%v, want %q and %v", c.PasstBinary, c.Netgofer, want, NetgoferModeProxy)
+	}
 	if err := testFlags.Lookup("netgofer").Value.Set("off"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.UseNetworkProxy() {
+		t.Errorf("PasstBinary=%q UseNetworkProxy()=%v, want %q and false", c.PasstBinary, c.UseNetworkProxy(), want)
+	}
+	if err := testFlags.Lookup("passt-binary").Value.Set(""); err != nil {
 		t.Fatal(err)
 	}
 	if err := testFlags.Lookup("rdmaproxy").Value.Set("true"); err != nil {
@@ -567,6 +590,13 @@ func TestValidationFail(t *testing.T) {
 			},
 			error: "netgofer and network-proxy-path flags cannot both be set",
 		},
+		{
+			name: "passt-binary:relative",
+			flags: map[string]string{
+				"passt-binary": "passt",
+			},
+			error: "passt-binary must be an absolute path",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -803,6 +833,11 @@ func TestOverrideAllowlist(t *testing.T) {
 		{
 			flag:  "network-proxy-path",
 			value: "/run/netproxy.sock",
+			error: "flag override disabled",
+		},
+		{
+			flag:  "passt-binary",
+			value: "/tmp/passt",
 			error: "flag override disabled",
 		},
 		{
