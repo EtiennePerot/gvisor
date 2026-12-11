@@ -244,9 +244,6 @@ type Loader struct {
 	// restore is allowed to proceed in the background while the sandbox runs.
 	restoreDone *sync.Cond
 
-	// resumeWG tracks active background checkpoint resume goroutines.
-	resumeWG sync.WaitGroup
-
 	// sandboxID is the ID for the whole sandbox.
 	sandboxID string
 
@@ -366,6 +363,8 @@ type Loader struct {
 	restoreErr error
 
 	// resumeOp tracks the active or most recent checkpoint resume attempt.
+	// While holding saveMu, each save waits for the previous resume to finish,
+	// so at most one resumeOp is active.
 	// +checklocks:mu
 	resumeOp *resumeOp
 	// resumeDisabled stops new checkpoint resume work during Destroy.
@@ -1211,8 +1210,9 @@ func (l *Loader) Destroy() {
 		l.cgroup2Mount.DecRef(ctx)
 		l.cgroup2Mount = nil
 	}
-	// Stop new checkpoint resume goroutines before waiting for active ones.
+	// Stop new checkpoint resumes, so that lastResume stays the last one.
 	l.resumeDisabled = true
+	lastResume := l.resumeOp
 	l.mu.Unlock()
 
 	// Wake up all checkpoint waiters. This must be done before the controller
@@ -1225,8 +1225,12 @@ func (l *Loader) Destroy() {
 	// profiling operations.
 	l.ctrl.stop()
 
-	// Wait for active checkpoint resume to finish before releasing the kernel.
-	l.resumeWG.Wait()
+	// Wait for the last checkpoint resume to stop using the kernel before
+	// releasing it. Resume hooks run as sandbox tasks, so they have already
+	// exited if all tasks have.
+	if lastResume != nil {
+		<-lastResume.done
+	}
 
 	// Release all kernel resources. This is only safe after we can no longer
 	// save/restore.
@@ -2338,14 +2342,21 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 func (l *Loader) waitRestore() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.state == restored || l.state == restoreFailed {
-		return l.restoreErr
-	}
-	if l.state != restoringUnstarted && l.state != restoringStarted {
+	if l.state == created || l.state == started {
 		return fmt.Errorf("sandbox is not being restored, cannot wait for restore: state=%s", l.state)
 	}
-	log.Infof("Waiting for the sandbox to restore")
-	l.restoreDone.Wait()
+	return l.waitRestoreLocked()
+}
+
+// waitRestoreLocked waits until no restore is in progress and returns the
+// restore error, if any.
+//
+// +checklocks:l.mu
+func (l *Loader) waitRestoreLocked() error {
+	for l.state == restoringUnstarted || l.state == restoringStarted {
+		log.Infof("Waiting for the sandbox to restore")
+		l.restoreDone.Wait()
+	}
 	return l.restoreErr
 }
 
@@ -2353,6 +2364,7 @@ var errLoaderDestroyed = errors.New("Loader destroyed")
 
 // resumeOp tracks one asynchronous checkpoint resume attempt.
 type resumeOp struct {
+	// done is closed when the resume no longer uses the kernel.
 	done chan struct{}
 	err  error
 }
@@ -2372,14 +2384,14 @@ func (l *Loader) waitRestoreIfInProgress() error {
 	if l.state == created || l.state == restoringUnstarted {
 		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
 	}
-	for l.state == restoringStarted {
-		log.Infof("Waiting for the sandbox to restore")
-		l.restoreDone.Wait()
-	}
-	return l.restoreErr
+	return l.waitRestoreLocked()
 }
 
 // startAsyncResume starts a background checkpoint resume goroutine.
+//
+// Preconditions: The previous resume, if any, has finished.
+//
+// +checklocks:l.saveMu
 // +checklocksexclude:l.mu
 func (l *Loader) startAsyncResume() error {
 	l.mu.Lock()
@@ -2389,8 +2401,6 @@ func (l *Loader) startAsyncResume() error {
 	}
 	op := &resumeOp{done: make(chan struct{})}
 	l.resumeOp = op
-	// Add to resumeWG before unlocking so Destroy waits for it.
-	l.resumeWG.Add(1)
 	l.mu.Unlock()
 	go l.resume(op)
 	return nil

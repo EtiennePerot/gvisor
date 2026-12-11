@@ -3153,7 +3153,10 @@ func TestWaitResumeDestroyWhenNoResumes(t *testing.T) {
 	if err := l.waitResumeForSave(); err != errLoaderDestroyed {
 		t.Fatalf("waitResumeForSave() = %v, want %v", err, errLoaderDestroyed)
 	}
-	if err := l.startAsyncResume(); err != errLoaderDestroyed {
+	l.saveMu.Lock()
+	err := l.startAsyncResume()
+	l.saveMu.Unlock()
+	if err != errLoaderDestroyed {
 		t.Fatalf("startAsyncResume() = %v, want %v", err, errLoaderDestroyed)
 	}
 }
@@ -3310,7 +3313,7 @@ func TestSaveWithOptsRestoringUnstartedFailsFast(t *testing.T) {
 	}
 }
 
-// TestDestroyWaitsForResumeAndKeepsError checks Destroy waits on WG.
+// TestDestroyWaitsForResumeAndKeepsError checks Destroy waits for resume.
 func TestDestroyWaitsForResumeAndKeepsError(t *testing.T) {
 	l, _ := startTestLoader(t)
 
@@ -3318,18 +3321,13 @@ func TestDestroyWaitsForResumeAndKeepsError(t *testing.T) {
 	l.noRootContainer.stop()
 	l.WaitExit()
 
-	// Simulate an active background resume blocked on release.
-	release := make(chan struct{})
+	// Simulate an active background resume. Only Destroy receives from
+	// op.done, so a send on it completes only while Destroy waits for it.
 	wantErr := fmt.Errorf("resume failed")
 	op := startTestResumeOp(l)
-	l.resumeWG.Add(1)
-	go func() {
-		defer l.resumeWG.Done()
-		<-release
-		op.finish(wantErr)
-	}()
+	op.err = wantErr
 
-	// Observe ctrl.stop() running before Destroy waits for resumeWG.
+	// Observe ctrl.stop() running before Destroy waits for the resume.
 	ctrlStopped := make(chan struct{})
 	l.ctrl.srv.Register(&testCtrlStopper{stopped: ctrlStopped})
 
@@ -3338,20 +3336,17 @@ func TestDestroyWaitsForResumeAndKeepsError(t *testing.T) {
 		l.Destroy()
 		close(destroyDone)
 	}()
-
-	// Confirm the control listener stops before the worker finishes.
 	<-ctrlStopped
-	select {
-	case <-destroyDone:
-		close(release)
-		t.Fatal("Destroy() returned before background resume exited")
-	default:
-	}
 
-	// Release the worker and verify Destroy finishes keeping its real error.
-	close(release)
+	select {
+	case op.done <- struct{}{}:
+	case <-destroyDone:
+		t.Fatal("Destroy() returned before background resume exited")
+	}
 	<-destroyDone
 
+	// Destroy keeps the resume error.
+	close(op.done)
 	if got := l.waitResume(); got != wantErr {
 		t.Fatalf("waitResume() after Destroy = %v, want %v", got, wantErr)
 	}

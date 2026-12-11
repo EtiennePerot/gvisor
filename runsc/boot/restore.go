@@ -983,16 +983,15 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 
 // resume runs post checkpoint resume work.
 func (l *Loader) resume(op *resumeOp) {
-	defer l.resumeWG.Done()
 	err := control.PostResume(l.k, nil /* timeline */)
 	// Record checkpoint completion before unblocking the next save.
 	l.k.OnCheckpointAttempt(err)
-	op.finish(err)
 	if err != nil {
 		log.Warningf("Killing the sandbox after resume work failed: %v", err)
 		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
 		l.stopIfKilled()
 	}
+	op.finish(err)
 }
 
 func procFiles(conf *config.Config) []string {
