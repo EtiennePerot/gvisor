@@ -177,7 +177,7 @@ func TestWaitMinInt16NotWoken(t *testing.T) {
 func TestUnregister(t *testing.T) {
 	ctx := contexttest.Context(t)
 	r := NewRegistry(auth.NewRootUserNamespace())
-	set, err := r.FindOrCreate(ctx, 123, 2, linux.FileMode(0x600), true, true, true)
+	set, err := r.FindOrCreate(ctx, 123, 2, linux.FileMode(0600), true, true, true)
 
 	if err != nil {
 		t.Fatalf("FindOrCreate() failed, err: %v", err)
@@ -201,12 +201,19 @@ func TestUnregister(t *testing.T) {
 	}
 	set.mu.Lock()
 	dead := set.dead
+	waitersEmpty := set.sems[0].waiters.Front() == nil
 	set.mu.Unlock()
 	if !dead {
 		t.Fatalf("set is not dead: %+v", set)
 	}
 	if got := r.FindByID(set.obj.ID); got != nil {
 		t.Fatalf("FindById(%d) failed, got: %+v, expected: nil", set.obj.ID, got)
+	}
+	if !waitersEmpty {
+		t.Error("semaphore still has waiters after removal")
+	}
+	if _, err := set.CountNegativeWaiters(0, creds); err != linuxerr.EIDRM {
+		t.Errorf("CountNegativeWaiters after removal: got %v, want EIDRM", err)
 	}
 	for i, ch := range chs {
 		if !signalled(ch) {
