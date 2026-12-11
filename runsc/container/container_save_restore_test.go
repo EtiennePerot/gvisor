@@ -1347,6 +1347,90 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
 	}
 }
 
+// TestCheckpointRestoreHostSocket tests that a host Unix socket passed to the
+// container works after restore, when its host FD number in the sandbox
+// changes.
+func TestCheckpointRestoreHostSocket(t *testing.T) {
+	trigger := filepath.Join(makeTempDir(t, "host-socket"), "trigger")
+	spec, conf := sleepSpecConf(t)
+	spec.Process.Args = []string{"/bin/bash", "-c", fmt.Sprintf("while [ ! -e %q ]; do sleep 0.1; done; echo restored >&5; exec sleep 1000", trigger)}
+	bundleDir := setupBundle(t, conf, spec)
+
+	socketPair := func() (*os.File, *os.File) {
+		t.Helper()
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+		if err != nil {
+			t.Fatalf("unix.Socketpair failed: %v", err)
+		}
+		local := os.NewFile(uintptr(fds[0]), "local")
+		remote := os.NewFile(uintptr(fds[1]), "remote")
+		t.Cleanup(func() {
+			local.Close()
+			remote.Close()
+		})
+		return local, remote
+	}
+	_, remote := socketPair()
+	cont := startContainer(t, conf, spec, bundleDir, func(args *Args) {
+		args.PassFiles = map[int]*os.File{5: remote}
+	})
+
+	oldHostFD := passedHostFD(t, cont, 5)
+
+	dir := checkpointDir(t)
+	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+		t.Fatalf("error checkpointing container: %v", err)
+	}
+	cont.Destroy()
+
+	// Give the restored sandbox another file, so that the host FD number of
+	// the socket changes.
+	conf.FinalMetricsLog = filepath.Join(t.TempDir(), "final-metrics")
+	local, remote := socketPair()
+	cont2 := newContainer(t, conf, spec, bundleDir, func(args *Args) {
+		args.ID = cont.ID
+		args.PassFiles = map[int]*os.File{5: remote}
+	})
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring container: %v", err)
+	}
+	if newHostFD := passedHostFD(t, cont2, 5); newHostFD == oldHostFD {
+		t.Fatalf("host FD number of the socket did not change on restore (%s), so the test does not check that it is remapped", newHostFD)
+	}
+	if ws, err := execute(conf, cont2, "/usr/bin/touch", trigger); err != nil || ws.ExitStatus() != 0 {
+		t.Fatalf("touch %q = (%v, %v), want success", trigger, ws, err)
+	}
+	if err := local.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline failed: %v", err)
+	}
+	buf := make([]byte, 64)
+	n, err := local.Read(buf)
+	if err != nil {
+		t.Fatalf("reading from the socket failed: %v", err)
+	}
+	if got, want := string(buf[:n]), "restored\n"; got != want {
+		t.Errorf("read %q from the socket, want %q", got, want)
+	}
+}
+
+// passedHostFD returns the host FD number that the sandbox of c received for
+// the passed file with the given guest FD, from the sandbox command line.
+func passedHostFD(t *testing.T, c *Container, guestFD int) string {
+	t.Helper()
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", c.Sandbox.Getpid()))
+	if err != nil {
+		t.Fatalf("reading the sandbox command line failed: %v", err)
+	}
+	suffix := fmt.Sprintf(":%d", guestFD)
+	for _, arg := range strings.Split(string(cmdline), "\x00") {
+		if v, ok := strings.CutPrefix(arg, "--pass-fd="); ok && strings.HasSuffix(v, suffix) {
+			return strings.TrimSuffix(v, suffix)
+		}
+	}
+	t.Fatalf("no --pass-fd for guest FD %d in the sandbox command line %q", guestFD, cmdline)
+	return ""
+}
+
 // TestCheckpointRestoreCreateMountPoint tests that mountpoints created during
 // container creation are re-created after checkpoint/restore.
 func TestCheckpointRestoreCreateMountPoint(t *testing.T) {

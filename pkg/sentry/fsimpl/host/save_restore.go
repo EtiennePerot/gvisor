@@ -78,7 +78,7 @@ func (i *inode) beforeSave() {
 func (i *inode) afterLoad(ctx context.Context) {
 	if !i.restorable {
 		log.Infof("Skipping host FD (%+v) that is not restorable", i.restoreKey)
-		i.hostFD = -1
+		i.invalidateHostFD()
 		return
 	}
 
@@ -92,10 +92,15 @@ func (i *inode) afterLoad(ctx context.Context) {
 	if i.ReadRefs() == 0 {
 		// The inode was released before save. Only i.mmapFile, which can
 		// still have pinned pages, may use fd.
-		i.hostFD = -1
+		i.invalidateHostFD()
 		return
 	}
 	i.hostFD = fd
+	if i.hostSender != nil {
+		if err := i.hostSender.SetFD(fd); err != nil {
+			panic(fmt.Sprintf("host.inode.afterLoad: failed to set the endpoint of host FD %d: %v", fd, err))
+		}
+	}
 
 	if i.epollable {
 		if err := unix.SetNonblock(i.hostFD, true); err != nil {

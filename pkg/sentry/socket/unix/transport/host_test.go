@@ -47,8 +47,11 @@ func TestSCMSenderBeforeSaveIdempotent(t *testing.T) {
 
 	// First beforeSave cleans up the host FD and sets ep.fd = -1.
 	ep.beforeSave()
-	if ep.fd != -1 {
-		t.Fatalf("after beforeSave, ep.fd = %d, want -1", ep.fd)
+	ep.mu.RLock()
+	fd := ep.fd
+	ep.mu.RUnlock()
+	if fd != -1 {
+		t.Fatalf("after beforeSave, ep.fd = %d, want -1", fd)
 	}
 
 	// Second beforeSave must be idempotent and must not panic on fdnotifier.RemoveFD(-1).
@@ -124,8 +127,11 @@ func TestSeveredRecvSend(t *testing.T) {
 	}
 
 	ep.beforeSave()
-	if ep.fd != -1 {
-		t.Fatalf("after beforeSave, ep.fd = %d, want -1", ep.fd)
+	ep.mu.RLock()
+	fd := ep.fd
+	ep.mu.RUnlock()
+	if fd != -1 {
+		t.Fatalf("after beforeSave, ep.fd = %d, want -1", fd)
 	}
 
 	buf := [][]byte{make([]byte, 8)}
