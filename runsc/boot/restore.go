@@ -501,19 +501,11 @@ func (r *restorer) restore(l *Loader) error {
 				}
 			}
 		}
-		borrowedFDs := make(map[int]struct{})
-		for _, cont := range r.containers {
-			for _, customFD := range cont.passFDs {
-				borrowedFDs[customFD.host.FD()] = struct{}{}
-			}
-		}
 		closedFDs := make(map[int]struct{})
 		for _, rawFD := range restoreMnts.fdmap {
-			if _, borrowed := borrowedFDs[rawFD]; !borrowed {
-				if _, closed := closedFDs[rawFD]; !closed {
-					closedFDs[rawFD] = struct{}{}
-					_ = unix.Close(rawFD)
-				}
+			if _, closed := closedFDs[rawFD]; !closed {
+				closedFDs[rawFD] = struct{}{}
+				_ = unix.Close(rawFD)
 			}
 		}
 	})
@@ -536,7 +528,7 @@ func (r *restorer) restore(l *Loader) error {
 		}
 		for _, customFD := range cont.passFDs {
 			key := host.MakeResourceID(cont.containerName, customFD.guest)
-			restoreMnts.fdmap[key] = customFD.host.FD()
+			restoreMnts.fdmap[key] = customFD.host.Release()
 		}
 	}
 
