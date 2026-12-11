@@ -145,7 +145,9 @@ type inode struct {
 	// restore, it must be remapped using restoreKey and
 	// vfs.CtxRestoreFilesystemFDMap from the restore context.
 	//
-	// This field is initialized at creation time and is immutable.
+	// This field is initialized at creation time. It changes only on restore
+	// and when the inode is released. It is -1 after the inode is released,
+	// and after a restore that does not restore it.
 	hostFD int `state:"nosave"`
 
 	// restoreKey is used to identify the `hostFD` after a restore is performed.
@@ -735,7 +737,8 @@ func (i *inode) DecRef(ctx context.Context) {
 			if i.epollable {
 				fdnotifier.RemoveFD(int32(i.hostFD))
 			}
-			// i.hostFD will be closed by i.mmapFile.
+			// i.mmapFile closes the host FD.
+			i.hostFD = -1
 		}
 		// We can't rely on fdnotifier when closing the fd, because the event may race
 		// with fdnotifier.RemoveFD. Instead, notify the queue explicitly.
@@ -1191,9 +1194,9 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
 func (i *inode) InvalidateUnsavable(ctx context.Context) error {
-	// If i.hostFD becomes -1 after restore, mappings of i.mmapFile will fail
-	// all accesses but otherwise be valid, so we don't need to invalidate them
-	// before saving.
+	// If i.mmapFile has no host FD after restore, mappings of i.mmapFile will
+	// fail all accesses but otherwise be valid, so we don't need to invalidate
+	// them before saving.
 	return nil
 }
 

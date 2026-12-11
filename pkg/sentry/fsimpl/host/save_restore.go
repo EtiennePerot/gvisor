@@ -88,8 +88,14 @@ func (i *inode) afterLoad(ctx context.Context) {
 		panic(fmt.Sprintf("no host FD available for %q, map: %#v", i.restoreKey, fdmap))
 	}
 	log.Debugf("Remapping host FD from %d to %d", i.hostFD, fd)
-	i.hostFD = fd
 	i.mmapFile.SetFD(fd)
+	if i.ReadRefs() == 0 {
+		// The inode was released before save. Only i.mmapFile, which can
+		// still have pinned pages, may use fd.
+		i.hostFD = -1
+		return
+	}
+	i.hostFD = fd
 
 	if i.epollable {
 		if err := unix.SetNonblock(i.hostFD, true); err != nil {
