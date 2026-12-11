@@ -17,11 +17,6 @@ filegroup(
 )
 
 config_setting(
-    name = "plugin_tldk_condition",
-    values = {"define": "plugin_tldk=true"},
-)
-
-config_setting(
     name = "musl",
     constraint_values = ["@llvm//constraints/libc:musl"],
 )
@@ -100,7 +95,7 @@ mkdir -p $$INSTALLDIR/lib $$INSTALLDIR/include
 cp -L libtldk.a $$INSTALLDIR/lib/libpluginstack.a
 """,
     target_compatible_with = select({
-        ":plugin_tldk_condition": [
+        "@//external/tools/plugin-stack:plugin_tldk": [
             "@platforms//cpu:x86_64",
             "@platforms//os:linux",
         ],
