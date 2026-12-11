@@ -116,8 +116,8 @@ func TestIdleWaitersNotStuck(t *testing.T) {
 	}()
 
 	idle := []string{
-		"pkg/sleep.(*Sleeper).Fetch",
-		"pkg/syncevent.(*Waiter).WaitAndAckAll",
+		"sleep.(*Sleeper).Fetch",
+		"syncevent.(*Waiter).WaitAndAckAll",
 	}
 	var stacks string
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
