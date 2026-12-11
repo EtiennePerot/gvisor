@@ -16,6 +16,7 @@ package container
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -51,10 +52,18 @@ const (
 	exitWaitTimeout = 5 * time.Second
 )
 
+// Values of --boot-profile.
+const (
+	bootProfileNone  = ""
+	bootProfileTrace = "trace"
+	bootProfilePprof = "pprof"
+)
+
 var (
 	// testPlatforms must be provided by the BUILD rule, or defaults to systrap.
 	testPlatforms = flag.String("test_platforms", "systrap", "Platforms to test with.")
-	bootOutputDir = flag.String("boot-output-dir", "", "If set, write flags.json and per-boot boot-<NNNN>.timeline.json files under <dir>/<variant>/. The variant directory must be absent or empty.")
+	bootOutputDir = flag.String("boot-output-dir", "", "If set, write flags.json and per-boot artifacts (boot-<NNNN>.timeline.json plus profiles selected by --boot-profile) under <dir>/<variant>/. The path must not contain '%', and the variant directory must be absent or empty.")
+	bootProfile   = flag.String("boot-profile", "", `Profile to save for each measured boot (requires --boot-output-dir): "" (none), "trace" (Go execution trace), or "pprof" (Go heap, block, and mutex profiles).`)
 )
 
 // excludedSnapshotFlags holds runsc config flags with per-run or per-boot
@@ -82,6 +91,7 @@ var excludedSnapshotFlags = map[string]bool{
 type bootOpts struct {
 	outDir     string
 	bootIdx    int
+	profile    string
 	enablePerf bool
 }
 
@@ -94,13 +104,61 @@ type bootTimelineRecord struct {
 	Timeline        *timing.ExportedTimeline `json:"timeline"`
 }
 
-// bootFlagsSnapshot records a variant's canonical base runsc flags (with
-// excludedSnapshotFlags stripped) so override_flags and runsc_flags hashes stay
-// identical across runs.
+// bootFlagsSnapshot records a variant's canonical measured-boot runsc flags
+// (with excludedSnapshotFlags stripped) so override_flags and runsc_flags
+// hashes stay identical across runs.
 type bootFlagsSnapshot struct {
 	Variant       string            `json:"variant"`
 	OverrideFlags map[string]string `json:"override_flags"`
 	RunscFlags    map[string]string `json:"runsc_flags"`
+}
+
+// validateBootOutputFlags checks that --boot-output-dir does not contain '%'
+// (which runsc expands as log-path tokens such as %COMMAND%), that
+// --boot-profile is "", "trace", or "pprof", and that "trace" and "pprof" are
+// used with --boot-output-dir.
+func validateBootOutputFlags(outDir, profile string) error {
+	if strings.Contains(outDir, "%") {
+		return fmt.Errorf("--boot-output-dir=%q must not contain '%%' (runsc expands log-path tokens)", outDir)
+	}
+	switch profile {
+	case bootProfileNone:
+		return nil
+	case bootProfileTrace, bootProfilePprof:
+		if outDir == "" {
+			return fmt.Errorf("--boot-profile=%q requires --boot-output-dir", profile)
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid --boot-profile=%q: want %q, %q, or %q", profile, bootProfileNone, bootProfileTrace, bootProfilePprof)
+	}
+}
+
+// configureBootOutputs sets the profiling flags and output paths in conf for
+// one boot in the given --boot-profile mode. It returns the timeline path and
+// the profile paths that Sentry writes; the gofer writes each profile to
+// <path>.gofer.<cid>. It does nothing if outDir is empty.
+//
+// Only "pprof" sets ProfileEnable: runsc requires --profile=true for heap,
+// block, and mutex profiles but not for --trace, and --profile=true changes
+// how Sentry boots, including its seccomp filters and heap sampling.
+func configureBootOutputs(conf *config.Config, outDir string, idx int, profile string) (timelinePath string, profilePaths []string) {
+	if outDir == "" {
+		return "", nil
+	}
+	prefix := filepath.Join(outDir, fmt.Sprintf("boot-%04d", idx))
+	switch profile {
+	case bootProfileTrace:
+		conf.TraceFile = prefix + ".trace"
+		profilePaths = []string{conf.TraceFile}
+	case bootProfilePprof:
+		conf.ProfileEnable = true
+		conf.ProfileHeap = prefix + ".heap.pprof"
+		conf.ProfileBlock = prefix + ".block.pprof"
+		conf.ProfileMutex = prefix + ".mutex.pprof"
+		profilePaths = []string{conf.ProfileHeap, conf.ProfileBlock, conf.ProfileMutex}
+	}
+	return prefix + ".timeline.json", profilePaths
 }
 
 func snapshotBootFlags(variant string, conf *config.Config) (bootFlagsSnapshot, error) {
@@ -202,6 +260,58 @@ func writeBootTimeline(path string, r bootResult) error {
 		return fmt.Errorf("marshal boot timeline: %w", err)
 	}
 	return writeNewFile(path, data)
+}
+
+// verifyProfileOutput checks the profile file at path. For "trace", the file
+// must start with Go's trace header and have data after it (the rest of the
+// trace is not parsed). For "pprof", it must be a complete, non-empty gzip
+// stream.
+func verifyProfileOutput(path, profile string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open profile %q: %w", path, err)
+	}
+	defer f.Close()
+	switch profile {
+	case bootProfileTrace:
+		// Go writes a 16-byte header ("go 1.N trace" padded with NUL bytes)
+		// when tracing starts, so also require data after the header to confirm
+		// that trace events were written.
+		const traceHeaderSize = 16
+		fi, err := f.Stat()
+		if err != nil {
+			return fmt.Errorf("stat profile %q: %w", path, err)
+		}
+		if fi.Size() <= traceHeaderSize {
+			return fmt.Errorf("trace %q is empty or header-only (size=%d)", path, fi.Size())
+		}
+		var hdr [traceHeaderSize]byte
+		if _, err := io.ReadFull(f, hdr[:]); err != nil {
+			return fmt.Errorf("read trace header %q: %w", path, err)
+		}
+		if !bytes.HasPrefix(hdr[:], []byte("go 1.")) || !bytes.Contains(hdr[:], []byte(" trace\x00")) {
+			return fmt.Errorf("trace %q has unexpected header %q (size=%d)", path, hdr[:], fi.Size())
+		}
+		return nil
+	case bootProfilePprof:
+		gr, err := gzip.NewReader(f)
+		if err != nil {
+			return fmt.Errorf("gzip header %q: %w", path, err)
+		}
+		n, err := io.Copy(io.Discard, gr)
+		if cerr := gr.Close(); err == nil && cerr != nil {
+			err = cerr
+		}
+		if err != nil {
+			return fmt.Errorf("decompress pprof %q: %w", path, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("pprof %q decompressed to 0 bytes", path)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported profile mode %q for %q", profile, path)
+	}
 }
 
 func TestMain(m *testing.M) {
@@ -435,15 +545,11 @@ func loadSandboxPIDs(rootDir, cid string) (sentryPID int, sentryID uint64, gofer
 // bootMinimal boots the minimal container at root once via the `runsc` CLI
 // (`create`, `start`, and `delete --force`), runs it to completion, and returns
 // the host timestamps and startup timeline that the sandbox exported.
+//
+// Preconditions: opts.outDir, if set, is an existing directory.
 func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) bootResult {
 	tb.Helper()
-	var timelinePath string
-	if opts.outDir != "" {
-		if err := os.MkdirAll(opts.outDir, 0755); err != nil {
-			tb.Fatalf("MkdirAll(%q): %v", opts.outDir, err)
-		}
-		timelinePath = filepath.Join(opts.outDir, fmt.Sprintf("boot-%04d.timeline.json", opts.bootIdx))
-	}
+	timelinePath, profilePaths := configureBootOutputs(&conf, opts.outDir, opts.bootIdx, opts.profile)
 	spec := minimalSpec(root, &conf)
 	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, &conf)
 	if err != nil {
@@ -568,6 +674,17 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 	}
 	if err := specutils.WaitForNonChildExit(goferPID, goferID, exitWaitTimeout); err != nil {
 		tb.Fatalf("waiting for gofer pid %d: %v (create.stderr: %s)", goferPID, err, readCreateStderr())
+	}
+
+	// Check that Sentry and the gofer each wrote valid profile output. The gofer
+	// writes to <path>.gofer.<cid>.
+	for _, p := range profilePaths {
+		if err := verifyProfileOutput(p, opts.profile); err != nil {
+			tb.Fatalf("sentry profile output: %v (create.stderr: %s)", err, readCreateStderr())
+		}
+		if err := verifyProfileOutput(p+".gofer."+cid, opts.profile); err != nil {
+			tb.Fatalf("gofer profile output: %v (create.stderr: %s)", err, readCreateStderr())
+		}
 	}
 
 	tl, err := timing.ReadExportedTimeline(conf.BootTimesLog)
@@ -748,13 +865,19 @@ func runSubBenchmark(parent *testing.B, name string, fn func(*testing.B)) {
 // Boot.
 //
 // Pass --boot-output-dir to write per-variant flags.json and per-boot
-// boot-<NNNN>.timeline.json files, and set PERF_CTL_FIFO and PERF_ACK_FIFO to
-// enable external `perf` recording only during measured boots.
+// boot-<NNNN>.timeline.json files (plus Go traces or pprof profiles via
+// --boot-profile=trace|pprof), and set PERF_CTL_FIFO and PERF_ACK_FIFO to
+// enable external `perf` recording only during measured boots. Profiling with
+// --boot-profile or perf slows down boot, so only compare timings between runs
+// with the same profiling settings.
 func BenchmarkSandboxBoot(b *testing.B) {
 	benchmarkSandboxBoot(b, testutil.ConfigForBenchmark)
 }
 
 func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config) {
+	if err := validateBootOutputFlags(*bootOutputDir, *bootProfile); err != nil {
+		b.Fatal(err)
+	}
 	root := setupMinimalRootfs(b)
 	for _, bc := range bootConfigs(b, func() *config.Config { return newConf(b) }) {
 		b.Run(bc.Name, func(b *testing.B) {
@@ -791,7 +914,13 @@ func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config)
 				runIdx := len(runs)
 				runs = append(runs, nil)
 				if variantOutDir != "" && !wroteFlags {
-					if err := writeBootFlagsSnapshot(variantOutDir, bc.Name, &conf); err != nil {
+					// Snapshot the measured-boot config so non-path flags set
+					// by --boot-profile (such as --profile=true for "pprof")
+					// appear in flags.json, while conf stays unprofiled for
+					// the warm-up boot.
+					snapshotConf := conf
+					configureBootOutputs(&snapshotConf, variantOutDir, 0, *bootProfile)
+					if err := writeBootFlagsSnapshot(variantOutDir, bc.Name, &snapshotConf); err != nil {
 						b.Fatalf("writeBootFlagsSnapshot: %v", err)
 					}
 					wroteFlags = true
@@ -810,6 +939,7 @@ func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config)
 					results = append(results, bootMinimal(b, conf, root, bootOpts{
 						outDir:     variantOutDir,
 						bootIdx:    idx,
+						profile:    *bootProfile,
 						enablePerf: true,
 					}))
 					if b.Failed() {
