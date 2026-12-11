@@ -20,23 +20,38 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
 // InvalidateUnsavable invokes memmap.Mappable.InvalidateUnsavable on all
-// Mappables mapped by mm.
+// Mappables mapped by mm that are not already in invalidated, recording each
+// invalidated Mappable in invalidated.
+//
+// Preconditions:
+//   - The kernel must be paused.
+//   - invalidated must be non-nil and scoped to a single paused save; reusing
+//     it after tasks resume would skip newly created translations.
 //
 // +checklocksexclude:mm.mappingMu
-func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context) error {
+func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context, invalidated map[memmap.Mappable]struct{}) error {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
+	var prev memmap.Mappable
 	for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
-		if vma := vseg.ValuePtr(); vma.mappable != nil {
-			if err := vma.mappable.InvalidateUnsavable(ctx); err != nil {
-				return err
-			}
+		m := vseg.ValuePtr().mappable
+		if m == nil || m == prev {
+			continue
 		}
+		prev = m
+		if _, ok := invalidated[m]; ok {
+			continue
+		}
+		if err := m.InvalidateUnsavable(ctx); err != nil {
+			return err
+		}
+		invalidated[m] = struct{}{}
 	}
 	return nil
 }

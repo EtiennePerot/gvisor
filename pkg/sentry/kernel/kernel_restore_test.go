@@ -23,7 +23,15 @@ import (
 	"testing/synctest"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 )
 
@@ -138,4 +146,134 @@ func TestWaitForNextCheckpoint(t *testing.T) {
 			t.Errorf("WaitForCheckpoint() = %v, want %v", got, want)
 		}
 	})
+}
+
+type countingInvalidateMappable struct {
+	*mm.SpecialMappable
+	calls int
+	err   error
+}
+
+func (m *countingInvalidateMappable) InvalidateUnsavable(ctx context.Context) error {
+	m.calls++
+	return m.err
+}
+
+func TestInvalidateUnsavableMappingsDeduplicates(t *testing.T) {
+	ctx := contexttest.Context(t)
+	p := platform.FromContext(ctx)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	lim := limits.FromContext(ctx)
+	pageSize := uint64(hostarch.PageSize)
+
+	newMM := func() *mm.MemoryManager {
+		t.Helper()
+		m, err := mm.NewMemoryManager(p, mf)
+		if err != nil {
+			t.Fatalf("NewMemoryManager: %v", err)
+		}
+		if _, err := m.SetMmapLayout(&arch.Context64{}, lim); err != nil {
+			m.DecUsers(ctx)
+			t.Fatalf("SetMmapLayout: %v", err)
+		}
+		return m
+	}
+	newMappable := func(name string) *countingInvalidateMappable {
+		t.Helper()
+		fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+		if err != nil {
+			t.Fatalf("Allocate: %v", err)
+		}
+		return &countingInvalidateMappable{
+			SpecialMappable: mm.NewSpecialMappable(name, mf, fr),
+		}
+	}
+	mapPage := func(memMgr *mm.MemoryManager, m *countingInvalidateMappable, perms hostarch.AccessType) {
+		t.Helper()
+		opts := memmap.MMapOpts{
+			Length:   pageSize,
+			Private:  true,
+			Perms:    perms,
+			MaxPerms: hostarch.AnyAccess,
+		}
+		if m != nil {
+			opts.MappingIdentity = m
+			opts.Mappable = m
+		}
+		if _, err := memMgr.MMap(ctx, opts); err != nil {
+			t.Fatalf("MMap: %v", err)
+		}
+	}
+
+	mShared := newMappable("shared")
+	defer mShared.DecRef(ctx)
+	mOnly1 := newMappable("only1")
+	defer mOnly1.DecRef(ctx)
+	mOnly2 := newMappable("only2")
+	defer mOnly2.DecRef(ctx)
+	mOnlyExec := newMappable("only_exec")
+	defer mOnlyExec.DecRef(ctx)
+
+	mm1 := newMM()
+	defer mm1.DecUsers(ctx)
+	// Exercise consecutive duplicates (m == prev), an interleaved anonymous
+	// VMA (m == nil), and non-adjacent duplicates separated by mOnly1
+	// (invalidated map lookup).
+	mapPage(mm1, mShared, hostarch.Read)
+	mapPage(mm1, mShared, hostarch.ReadWrite)
+	mapPage(mm1, nil, hostarch.ReadWrite)
+	mapPage(mm1, mShared, hostarch.Read)
+	mapPage(mm1, mOnly1, hostarch.Read)
+	mapPage(mm1, mShared, hostarch.ReadWrite)
+
+	mm2 := newMM()
+	defer mm2.DecUsers(ctx)
+	mapPage(mm2, mShared, hostarch.Read)
+	mapPage(mm2, mShared, hostarch.ReadWrite)
+	mapPage(mm2, mOnly2, hostarch.Read)
+
+	mmExec := newMM()
+	defer mmExec.DecUsers(ctx)
+	mapPage(mmExec, mShared, hostarch.Read)
+	mapPage(mmExec, mOnlyExec, hostarch.Read)
+
+	t1 := &Task{image: TaskImage{MemoryManager: mm1}}
+	t1Sibling := &Task{image: TaskImage{MemoryManager: mm1}}
+	t2 := &Task{
+		image:    TaskImage{MemoryManager: mm2},
+		runState: &runExecveAfterSiblingExitStop{image: &TaskImage{MemoryManager: mmExec}},
+	}
+	tZombie := &Task{}
+
+	k := &Kernel{
+		tasks: &TaskSet{
+			Root: &PIDNamespace{
+				tids: map[*Task]ThreadID{
+					t1:        1,
+					t1Sibling: 2,
+					t2:        3,
+					tZombie:   4,
+				},
+			},
+		},
+	}
+
+	if err := k.invalidateUnsavableMappings(ctx); err != nil {
+		t.Fatalf("invalidateUnsavableMappings got err %v want nil", err)
+	}
+	if mShared.calls != 1 || mOnly1.calls != 1 || mOnly2.calls != 1 || mOnlyExec.calls != 1 {
+		t.Fatalf("calls = (shared=%d, only1=%d, only2=%d, exec=%d), want (1, 1, 1, 1)",
+			mShared.calls, mOnly1.calls, mOnly2.calls, mOnlyExec.calls)
+	}
+
+	wantErr := errors.New("invalidate failed")
+	mOnlyExec.err = wantErr
+	if err := k.invalidateUnsavableMappings(ctx); err != wantErr {
+		t.Fatalf("invalidateUnsavableMappings with failing mappable got err %v want %v", err, wantErr)
+	}
+
+	emptyKernel := &Kernel{tasks: &TaskSet{}}
+	if err := emptyKernel.invalidateUnsavableMappings(ctx); err != nil {
+		t.Fatalf("invalidateUnsavableMappings with nil Root got err %v want nil", err)
+	}
 }
