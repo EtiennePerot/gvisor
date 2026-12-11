@@ -31,11 +31,13 @@ import (
 	task "github.com/containerd/containerd/api/runtime/task/v3"
 	coreevents "github.com/containerd/containerd/v2/core/events"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/containerd/v2/pkg/protobuf/types"
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	"github.com/containerd/errdefs"
 	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/shim/v1/extension"
 	"gvisor.dev/gvisor/pkg/shim/v1/proc"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 	"gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions"
@@ -271,13 +273,13 @@ func (nopPlatform) CopyConsole(_ context.Context, cons console.Console, _, _, _,
 func (nopPlatform) ShutdownConsole(context.Context, console.Console) error { return nil }
 func (nopPlatform) Close() error                                           { return nil }
 
-// TestCheckProcessesOOMExitStatus verifies the exit status published on init
+// TestHandleExitOOMExitStatus verifies the exit status published on init
 // process exit when the container was OOM-killed. When the memcg kill lands on
 // the sentry, `runsc wait` cannot recover the real signal status and reports
 // the synthetic proc.InternalErrorCode; since the cgroup confirms an OOM kill,
 // the shim must publish 128+SIGKILL (137) instead so tooling keyed on the
 // standard OOM exit code works. A real exit status must never be overridden.
-func TestCheckProcessesOOMExitStatus(t *testing.T) {
+func TestHandleExitOOMExitStatus(t *testing.T) {
 	const sigkillStatus = 137 // 128 + SIGKILL
 	for _, tc := range []struct {
 		name        string
@@ -337,11 +339,15 @@ func TestCheckProcessesOOMExitStatus(t *testing.T) {
 				},
 			}
 
-			s.checkProcesses(context.Background(), proc.Exit{
+			containerID, p := s.findProcess(cid)
+			if p == nil {
+				t.Fatalf("findProcess(%q) found no process", cid)
+			}
+			s.handleExit(context.Background(), proc.Exit{
 				Timestamp: time.Now(),
 				ID:        cid,
 				Status:    tc.exitStatus,
-			})
+			}, containerID, p)
 
 			if got := init.ExitStatus(); got != tc.wantStatus {
 				t.Errorf("init.ExitStatus() = %d, want %d", got, tc.wantStatus)
@@ -378,6 +384,132 @@ func TestCheckProcessesOOMExitStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestInitExitDoesNotBlockOtherContainers verifies that a slow init exit, here
+// a `runsc kill --all` that does not return, does not delay the exit events of
+// other containers served by the same shim. With shim grouping, that is every
+// container in the pod, including the exec'd processes of probes.
+func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
+	dir := t.TempDir()
+	enteredFIFO := filepath.Join(dir, "entered.fifo")
+	releaseFIFO := filepath.Join(dir, "release.fifo")
+	for _, fifo := range []string{enteredFIFO, releaseFIFO} {
+		if err := unix.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatalf("Mkfifo(%q): %v", fifo, err)
+		}
+	}
+	// The runtime of container "slow" blocks in `runsc kill` until released.
+	slowScript := filepath.Join(dir, "slow-runsc")
+	slowBody := fmt.Sprintf("#!/bin/sh\nfor arg do\ncase \"$arg\" in\nkill)\nprintf 'x' >%q\ncat %q >/dev/null\nexit 0\n;;\nesac\ndone\nexit 0\n", enteredFIFO, releaseFIFO)
+	if err := os.WriteFile(slowScript, []byte(slowBody), 0o755); err != nil {
+		t.Fatalf("WriteFile(slow-runsc): %v", err)
+	}
+	fastScript := filepath.Join(dir, "fast-runsc")
+	if err := os.WriteFile(fastScript, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(fast-runsc): %v", err)
+	}
+
+	newContainer := func(id, command string) *Container {
+		init := proc.New(id, &runsccmd.Runsc{Command: command, Root: dir}, stdio.Stdio{})
+		init.Platform = nopPlatform{}
+		return &Container{ID: id, Bundle: dir, task: init, processes: make(map[string]extension.Process)}
+	}
+	fast := newContainer("fast", fastScript)
+	// Creating an exec process does not run the runtime; only starting it does.
+	if _, err := fast.Exec(t.Context(), &task.ExecProcessRequest{
+		ID:     "fast",
+		ExecID: "fast-exec",
+		Spec:   &types.Any{Value: []byte("{}")},
+	}); err != nil {
+		t.Fatalf("Exec(fast-exec): %v", err)
+	}
+	ec := make(chan proc.Exit, 3)
+	s := &runscService{
+		events: make(chan any, 8),
+		ec:     ec,
+		containers: map[string]*Container{
+			"slow": newContainer("slow", slowScript),
+			"fast": fast,
+		},
+		oomPoller: &fakeOOMPoller{},
+	}
+	go s.processExits(t.Context())
+	t.Cleanup(func() { close(ec) })
+
+	// Exit "slow" and wait until its exit handling is stuck in `runsc kill`.
+	ec <- proc.Exit{Timestamp: time.Now(), ID: "slow", Status: 0}
+	entered := make(chan error, 1)
+	go func() {
+		f, err := os.Open(enteredFIFO)
+		if err == nil {
+			var buf [1]byte
+			_, err = f.Read(buf[:])
+			f.Close()
+		}
+		entered <- err
+	}()
+	select {
+	case err := <-entered:
+		if err != nil {
+			t.Fatalf("waiting for runsc kill of slow: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("exit handling of slow did not reach runsc kill")
+	}
+	// release unblocks the `runsc kill` of "slow". It polls with a non-blocking
+	// open rather than blocking: the script may not have opened the FIFO yet,
+	// and if the test fails first, t.Context() is canceled before cleanups run,
+	// which kills the script and leaves no reader to wait for.
+	release := sync.OnceValue(func() error {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			f, err := os.OpenFile(releaseFIFO, os.O_WRONLY|unix.O_NONBLOCK, 0)
+			if err == nil {
+				return f.Close()
+			}
+			if !errors.Is(err, unix.ENXIO) || time.Now().After(deadline) {
+				return err
+			}
+			if t.Context().Err() != nil {
+				// Cleanup after a failure: the canceled runtime call has
+				// killed the script, so no reader will show up.
+				return nil
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	t.Cleanup(func() { _ = release() })
+
+	waitExit := func(wantContainer, wantID string) {
+		t.Helper()
+		select {
+		case ev := <-s.events:
+			exit, ok := ev.(*apievents.TaskExit)
+			if !ok {
+				t.Fatalf("got event %T (%v), want *TaskExit for %q/%q", ev, ev, wantContainer, wantID)
+			}
+			if exit.ContainerID != wantContainer || exit.ID != wantID {
+				t.Fatalf("got TaskExit for %q/%q, want %q/%q", exit.ContainerID, exit.ID, wantContainer, wantID)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no TaskExit for %q/%q", wantContainer, wantID)
+		}
+	}
+
+	// While "slow" is stuck, the exits of "fast" must still be published: its
+	// exec exit, which is handled inline, and its init exit, which is handled
+	// on its own goroutine like the one of "slow".
+	ec <- proc.Exit{Timestamp: time.Now(), ID: "fast-exec", Status: 0}
+	waitExit("fast", "fast-exec")
+	ec <- proc.Exit{Timestamp: time.Now(), ID: "fast", Status: 0}
+	waitExit("fast", "fast")
+
+	// Once released, "slow" publishes its own exit.
+	if err := release(); err != nil {
+		t.Fatalf("releasing runsc kill of slow: %v", err)
+	}
+	waitExit("slow", "slow")
 }
 
 func TestContainerUpdateNilResources(t *testing.T) {
