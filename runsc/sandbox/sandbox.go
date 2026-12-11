@@ -2007,6 +2007,13 @@ func (s *Sandbox) WaitCheckpoint() error {
 	return s.call(sentryapi.ContMgrWaitCheckpoint, nil, nil)
 }
 
+// WaitResume waits for the latest checkpoint resume to complete.
+// For a checkpoint taken while paused, Resume runs and reports deferred work.
+func (s *Sandbox) WaitResume() error {
+	log.Debugf("Waiting for resume to complete in sandbox %q", s.ID)
+	return s.call(sentryapi.ContMgrWaitResume, nil /* arg */, nil /* result */)
+}
+
 // WaitRestore waits for the Kernel to have been successfully restored.
 func (s *Sandbox) WaitRestore() error {
 	log.Debugf("Waiting for restore to complete in sandbox %q", s.ID)

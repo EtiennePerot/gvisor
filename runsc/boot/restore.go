@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"math/bits"
 	"os"
@@ -923,7 +924,10 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	defer func() {
 		// This closure is required to capture the final value of err.
 		if err == nil && saveOpts.Resume {
-			go l.postResume()
+			if resumeErr := l.startAsyncResume(); resumeErr != nil {
+				err = resumeErr
+				l.k.OnCheckpointAttempt(err)
+			}
 		} else {
 			l.k.OnCheckpointAttempt(err)
 		}
@@ -931,6 +935,16 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 			l.k.SignalAllFSSaveWaiters(err)
 		}
 	}()
+
+	if err := l.waitRestoreIfInProgress(); err != nil {
+		return err
+	}
+	if err := l.waitResumeForSave(); err != nil {
+		if errors.Is(err, errLoaderDestroyed) {
+			return err
+		}
+		return fmt.Errorf("previous resume failed: %w", err)
+	}
 
 	hostFS, err := l.hostFSAccessForSave()
 	if err != nil {
@@ -975,13 +989,17 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	return control.Save(l.k, l.watchdog, saveOpts, execOpts)
 }
 
-// postResume runs post-resume work and then completes the checkpoint attempt.
-func (l *Loader) postResume() {
-	err := control.PostResume(l.k, nil)
+// resume runs post checkpoint resume work.
+func (l *Loader) resume(op *resumeOp) {
+	defer l.resumeWG.Done()
+	err := control.PostResume(l.k, nil /* timeline */)
+	// Record checkpoint completion before unblocking the next save.
 	l.k.OnCheckpointAttempt(err)
+	op.finish(err)
 	if err != nil {
-		log.Warningf("Killing the sandbox after post resume work failed: %v", err)
+		log.Warningf("Killing the sandbox after resume work failed: %v", err)
 		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.stopIfKilled()
 	}
 }
 
