@@ -147,7 +147,9 @@ type inode struct {
 	//
 	// This field is initialized at creation time. It changes only on restore
 	// and when the inode is released. It is -1 after the inode is released,
-	// and after a restore that does not restore it.
+	// and after a restore that does not restore it. The Sentry's seccomp
+	// filters do not allow some syscalls, such as ioctl(2) and statx(2), on a
+	// negative FD, so code that makes these syscalls must check for -1 first.
 	hostFD int `state:"nosave"`
 
 	// restoreKey is used to identify the `hostFD` after a restore is performed.
@@ -471,6 +473,9 @@ func (i *inode) CheckPermissions(ctx context.Context, creds *auth.Credentials, a
 
 // Mode implements kernfs.Inode.Mode.
 func (i *inode) Mode() linux.FileMode {
+	if i.hostFD < 0 {
+		return linux.FileMode(i.ftype)
+	}
 	var s unix.Stat_t
 	if err := i.stat(&s); err != nil {
 		// Retrieving the mode from the host fd using fstat(2) should not fail.
@@ -498,11 +503,15 @@ func (i *inode) Stat(ctx context.Context, vfsfs *vfs.Filesystem, opts vfs.StatOp
 	if opts.Sync&linux.AT_STATX_SYNC_TYPE == linux.AT_STATX_SYNC_TYPE {
 		return linux.Statx{}, linuxerr.EINVAL
 	}
+	fd := i.hostFD
+	if fd < 0 {
+		return linux.Statx{}, linuxerr.EBADF
+	}
 
 	// Limit our host call only to known flags.
 	mask := opts.Mask & linux.STATX_ALL
 	var s unix.Statx_t
-	err := unix.Statx(i.hostFD, "", int(unix.AT_EMPTY_PATH|opts.Sync), int(mask), &s)
+	err := unix.Statx(fd, "", int(unix.AT_EMPTY_PATH|opts.Sync), int(mask), &s)
 	if linuxerr.Equals(linuxerr.ENOSYS, err) {
 		// Fallback to fstat(2), if statx(2) is not supported on the host.
 		//
@@ -1228,7 +1237,13 @@ func (f *fileDescription) EventUnregister(e *waiter.Entry) {
 
 // Readiness uses the poll() syscall to check the status of the underlying FD.
 func (f *fileDescription) Readiness(mask waiter.EventMask) waiter.EventMask {
-	return fdnotifier.NonBlockingPoll(int32(f.inode.hostFD), mask)
+	fd := f.inode.hostFD
+	if fd < 0 {
+		// Report the file as ready and hung up, so that a waiter tries its
+		// operation and gets an error. There is no priority data.
+		return (waiter.ReadableEvents | waiter.WritableEvents | waiter.EventHUp | waiter.EventErr) & mask
+	}
+	return fdnotifier.NonBlockingPoll(int32(fd), mask)
 }
 
 // Epollable implements FileDescriptionImpl.Epollable.
