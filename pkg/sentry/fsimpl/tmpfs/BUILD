@@ -179,6 +179,7 @@ go_test(
         "//pkg/sentry/fsimpl/lock",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/pgalloc",
+        "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/usermem",
     ],

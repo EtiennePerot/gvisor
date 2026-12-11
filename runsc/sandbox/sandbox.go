@@ -1673,11 +1673,10 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		cmd.Args = append(cmd.Args, "--profiling-metrics-fd-lossy=false")
 	}
 
-	totalSysMem, err := hostos.TotalSystemMemory()
+	mem, err := hostos.TotalSystemMemory()
 	if err != nil {
 		return err
 	}
-	cmd.Args = append(cmd.Args, "--total-host-memory", strconv.FormatUint(totalSysMem, 10))
 
 	cpuCgroup := s.CgroupJSON.Cgroup
 	if cpuCgroup == nil && conf.IgnoreCgroups {
@@ -1713,7 +1712,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		}
 	}
 
-	mem := totalSysMem
 	if s.CgroupJSON.Cgroup != nil {
 		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
 		if err != nil {

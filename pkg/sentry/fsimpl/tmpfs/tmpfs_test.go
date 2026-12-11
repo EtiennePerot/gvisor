@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -169,9 +170,17 @@ func newPipeFD(ctx context.Context, mode linux.FileMode) (*vfs.FileDescription, 
 	return fd, cleanup, nil
 }
 
+// setTotalMem sets the total memory that the Sentry reports for the duration
+// of the test.
+func setTotalMem(t *testing.T, mem uint64) {
+	t.Helper()
+	old := usage.MaximumTotalMemoryBytes
+	usage.MaximumTotalMemoryBytes = mem
+	t.Cleanup(func() { usage.MaximumTotalMemoryBytes = old })
+}
+
 func TestParseSize(t *testing.T) {
-	// 4 GiB of host memory
-	SetTotalHostMem(4096 * 1024 * 1024)
+	setTotalMem(t, 4096*1024*1024) // 4 GiB
 
 	tests := []struct {
 		s                  string
@@ -186,7 +195,7 @@ func TestParseSize(t *testing.T) {
 		{"5t", (5 * 1024 * 1024 * 1024 * 1024), false, false},
 		{"5P", (5 * 1024 * 1024 * 1024 * 1024 * 1024), false, false},
 		{"5e", (5 * 1024 * 1024 * 1024 * 1024 * 1024 * 1024), false, false},
-		{"5%", (5 * (totalHostMem / 100)), true, false},
+		{"5%", (5 * (usage.MaximumTotalMemoryBytes / 100)), true, false},
 		{"5e3", 0, false, true},
 		{"", 0, false, true},
 		{"9999999999999999P", 0, false, true},
@@ -214,8 +223,7 @@ func TestMountOptions(t *testing.T) {
 	ctx := contexttest.Context(t)
 	creds := auth.CredentialsFromContext(ctx)
 
-	// Ensure totalHostMem is set for default size calculation.
-	SetTotalHostMem(4096 * 1024 * 1024) // 4 GiB
+	setTotalMem(t, 4096*1024*1024) // 4 GiB
 
 	tests := []struct {
 		name       string
@@ -226,7 +234,7 @@ func TestMountOptions(t *testing.T) {
 		{
 			name:       "default size",
 			opts:       "",
-			wantBlocks: (totalHostMem / 2) >> hostarch.PageShift,
+			wantBlocks: (usage.MaximumTotalMemoryBytes / 2) >> hostarch.PageShift,
 			wantErr:    false,
 		},
 		{
@@ -266,7 +274,7 @@ func TestMountOptions(t *testing.T) {
 		{
 			name:       "huge always",
 			opts:       "huge=always",
-			wantBlocks: (totalHostMem / 2) >> hostarch.PageShift,
+			wantBlocks: (usage.MaximumTotalMemoryBytes / 2) >> hostarch.PageShift,
 			wantErr:    false,
 		},
 		{

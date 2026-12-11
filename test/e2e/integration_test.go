@@ -40,6 +40,7 @@ import (
 
 	"github.com/docker/docker/api/types/mount"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -347,6 +348,77 @@ func TestMemLimit(t *testing.T) {
 	}
 	if want := uint64(allocMemoryKb); got != want {
 		t.Errorf("MemTotal got: %d, want: %d", got, want)
+	}
+}
+
+// TestTmpfsDefaultLimitsMemLimit tests that the default size and inode limits
+// of a tmpfs mount are half of the total memory that /proc/meminfo reports when
+// the container has a memory limit.
+func TestTmpfsDefaultLimitsMemLimit(t *testing.T) {
+	ctx := t.Context()
+	d := dockerutil.MakeContainer(ctx, t)
+	defer d.CleanUp(ctx)
+
+	const memLimitKb = 512 * 1024
+	opts := dockerutil.RunOpts{
+		Image:  "basic/alpine",
+		Memory: memLimitKb * 1024, // In bytes.
+		Mounts: []mount.Mount{
+			{
+				// No size or nr_inodes option, so the default limits apply.
+				Type:   mount.TypeTmpfs,
+				Target: "/tmpfs",
+			},
+		},
+		// A percentage size is relative to the same total memory.
+		Tmpfs: map[string]string{"/tmpfs-pct": "size=25%"},
+	}
+	cmd := `echo "memtotal $(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"; ` +
+		`echo "size $(df -Pk /tmpfs | awk 'NR == 2 {print $2}')"; ` +
+		`echo "inodes $(df -Pi /tmpfs | awk 'NR == 2 {print $2}')"; ` +
+		`echo "pctsize $(df -Pk /tmpfs-pct | awk 'NR == 2 {print $2}')"; ` +
+		`echo "pctinodes $(df -Pi /tmpfs-pct | awk 'NR == 2 {print $2}')"`
+	out, err := d.Run(ctx, opts, "sh", "-c", cmd)
+	if err != nil {
+		t.Fatalf("docker run failed: %v", err)
+	}
+
+	// The output may contain a Docker warning about swap before the values.
+	keys := []string{"memtotal", "size", "inodes", "pctsize", "pctinodes"}
+	values := make(map[string]uint64)
+	for line := range strings.Lines(out) {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok || !slices.Contains(keys, key) {
+			continue
+		}
+		v, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			t.Fatalf("failed to parse %q: %v", line, err)
+		}
+		values[key] = v
+	}
+	for _, key := range keys {
+		if _, ok := values[key]; !ok {
+			t.Fatalf("%s not found in output: %q", key, out)
+		}
+	}
+	memTotal := values["memtotal"]
+	if memTotal != memLimitKb {
+		t.Fatalf("MemTotal is %d KiB, not the %d KiB memory limit", memTotal, memLimitKb)
+	}
+	if got, want := values["size"], memTotal/2; got != want {
+		t.Errorf("tmpfs size got: %d KiB, want: %d KiB", got, want)
+	}
+	wantInodes := memTotal * 1024 / uint64(hostarch.PageSize) / 2
+	if got := values["inodes"]; got != wantInodes {
+		t.Errorf("tmpfs inodes got: %d, want: %d", got, wantInodes)
+	}
+	if got, want := values["pctsize"], memTotal/4; got != want {
+		t.Errorf("tmpfs size=25%% got: %d KiB, want: %d KiB", got, want)
+	}
+	// An explicit size does not change the default inode limit.
+	if got := values["pctinodes"]; got != wantInodes {
+		t.Errorf("tmpfs size=25%% inodes got: %d, want: %d", got, wantInodes)
 	}
 }
 
