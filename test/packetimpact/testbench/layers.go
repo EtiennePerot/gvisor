@@ -18,7 +18,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -35,8 +34,10 @@ import (
 // Layer is the interface that all encapsulations must implement.
 //
 // A Layer is an encapsulation in a packet, such as TCP, IPv4, IPv6, etc. A
-// Layer contains all the fields of the encapsulation. Each field is a pointer
-// and may be nil.
+// Layer contains all the fields of the encapsulation. Apart from LayerBase,
+// fields are pointers to scalar or immutable values, byte slices, or pointers
+// to byte slices. Nil fields match any value. An invalid address also matches any
+// address, allowing a merge to replace a specified address with a wildcard.
 type Layer interface {
 	fmt.Stringer
 
@@ -103,7 +104,11 @@ func equalLayer(x, y Layer) bool {
 	if x == nil || y == nil {
 		return true
 	}
-	// opt ignores comparison pairs where either of the inputs is a nil.
+	return equalLayerValue(x, y)
+}
+
+func equalLayerValue(x, y any) bool {
+	// Ignore pairs where either input is nil.
 	opt := cmp.FilterValues(func(x, y any) bool {
 		for _, l := range []any{x, y} {
 			v := reflect.ValueOf(l)
@@ -113,7 +118,41 @@ func equalLayer(x, y Layer) bool {
 		}
 		return false
 	}, cmp.Ignore())
-	return cmp.Equal(x, y, opt, cmpopts.IgnoreTypes(LayerBase{}))
+	return cmp.Equal(x, y, opt, cmpopts.IgnoreTypes(LayerBase{}), cmp.Comparer(func(x, y netip.Addr) bool {
+		return !x.IsValid() || !y.IsValid() || x.Unmap() == y.Unmap()
+	}))
+}
+
+// cloneLayer copies a layer's fields without retaining links to adjacent layers.
+// Pointer values are copied as values; only byte slices need their backing
+// storage copied too. This preserves immutable values with unexported fields.
+func cloneLayer(l Layer) Layer {
+	v := reflect.ValueOf(l)
+	if v.IsNil() {
+		return l
+	}
+	v = v.Elem()
+	clone := reflect.New(v.Type())
+	for i := 0; i < v.NumField(); i++ {
+		if v.Type().Field(i).Anonymous {
+			continue
+		}
+		src, dst := v.Field(i), clone.Elem().Field(i)
+		if src.Kind() == reflect.Ptr {
+			if src.IsNil() {
+				continue
+			}
+			dst.Set(reflect.New(src.Type().Elem()))
+			src, dst = src.Elem(), dst.Elem()
+		}
+		if src.Kind() == reflect.Slice && !src.IsNil() {
+			dst.Set(reflect.MakeSlice(src.Type(), src.Len(), src.Len()))
+			reflect.Copy(dst, src)
+		} else {
+			dst.Set(src)
+		}
+	}
+	return clone.Interface().(Layer)
 }
 
 // mergeLayer merges y into x. Any fields for which y has a non-nil value, that
@@ -304,8 +343,8 @@ type IPv4 struct {
 	TTL            *uint8
 	Protocol       *uint8
 	Checksum       *uint16
-	SrcAddr        *net.IP
-	DstAddr        *net.IP
+	SrcAddr        *netip.Addr
+	DstAddr        *netip.Addr
 	Options        *header.IPv4Options
 }
 
@@ -381,17 +420,12 @@ func (l *IPv4) ToBytes() ([]byte, error) {
 			return nil, fmt.Errorf("ipv4 header's next layer is unrecognized: %#v", n)
 		}
 	}
-	if l.SrcAddr != nil && len(*l.SrcAddr) > 0 {
-		if len(*l.SrcAddr) != 4 {
-			return nil, fmt.Errorf("invalid IPv4 SrcAddr length: %d", len(*l.SrcAddr))
-		}
-		fields.SrcAddr = netip.AddrFrom4([4]byte(*l.SrcAddr))
+	var err error
+	if fields.SrcAddr, err = ipv4Address(l.SrcAddr); err != nil {
+		return nil, err
 	}
-	if l.DstAddr != nil && len(*l.DstAddr) > 0 {
-		if len(*l.DstAddr) != 4 {
-			return nil, fmt.Errorf("invalid IPv4 DstAddr length: %d", len(*l.DstAddr))
-		}
-		fields.DstAddr = netip.AddrFrom4([4]byte(*l.DstAddr))
+	if fields.DstAddr, err = ipv4Address(l.DstAddr); err != nil {
+		return nil, err
 	}
 
 	h.Encode(fields)
@@ -439,11 +473,26 @@ func TCPFlags(v header.TCPFlags) *header.TCPFlags {
 	return &v
 }
 
-// Address is a helper routine that allocates a new net.IP value to
-// store v and returns a pointer to it.
-func Address(v netip.Addr) *net.IP {
-	ret := net.IP(v.AsSlice())
-	return &ret
+// ipv4Address converts an optional layer address to its exact wire family.
+func ipv4Address(addr *netip.Addr) (netip.Addr, error) {
+	if addr == nil || !addr.IsValid() {
+		return netip.Addr{}, nil
+	}
+	if !addr.Is4() {
+		return netip.Addr{}, fmt.Errorf("IPv4 layer requires an IPv4 address, got %s", addr)
+	}
+	return *addr, nil
+}
+
+// ipv6Address converts an optional layer address to its exact wire family.
+func ipv6Address(addr *netip.Addr) (netip.Addr, error) {
+	if addr == nil || !addr.IsValid() {
+		return netip.Addr{}, nil
+	}
+	if !addr.Is6() || addr.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("IPv6 layer requires an unzoned IPv6 address, got %s", addr)
+	}
+	return *addr, nil
 }
 
 // parseIPv4 parses the bytes assuming that they start with an ipv4 header and
@@ -462,8 +511,8 @@ func parseIPv4(b []byte) (Layer, bodySizeHint, layerParser) {
 		TTL:            Uint8(h.TTL()),
 		Protocol:       Uint8(h.Protocol()),
 		Checksum:       Uint16(h.Checksum()),
-		SrcAddr:        Address(h.SourceAddress()),
-		DstAddr:        Address(h.DestinationAddress()),
+		SrcAddr:        new(h.SourceAddress()),
+		DstAddr:        new(h.DestinationAddress()),
 		Options:        &options,
 	}
 	var nextParser layerParser
@@ -509,8 +558,8 @@ type IPv6 struct {
 	PayloadLength *uint16
 	NextHeader    *uint8
 	HopLimit      *uint8
-	SrcAddr       *net.IP
-	DstAddr       *net.IP
+	SrcAddr       *netip.Addr
+	DstAddr       *netip.Addr
 }
 
 func (l *IPv6) String() string {
@@ -549,17 +598,12 @@ func (l *IPv6) ToBytes() ([]byte, error) {
 	if l.HopLimit != nil {
 		fields.HopLimit = *l.HopLimit
 	}
-	if l.SrcAddr != nil && len(*l.SrcAddr) > 0 {
-		if len(*l.SrcAddr) != 16 {
-			return nil, fmt.Errorf("invalid IPv6 SrcAddr length: %d", len(*l.SrcAddr))
-		}
-		fields.SrcAddr = netip.AddrFrom16([16]byte(*l.SrcAddr))
+	var err error
+	if fields.SrcAddr, err = ipv6Address(l.SrcAddr); err != nil {
+		return nil, err
 	}
-	if l.DstAddr != nil && len(*l.DstAddr) > 0 {
-		if len(*l.DstAddr) != 16 {
-			return nil, fmt.Errorf("invalid IPv6 DstAddr length: %d", len(*l.DstAddr))
-		}
-		fields.DstAddr = netip.AddrFrom16([16]byte(*l.DstAddr))
+	if fields.DstAddr, err = ipv6Address(l.DstAddr); err != nil {
+		return nil, err
 	}
 	h.Encode(fields)
 	return h, nil
@@ -597,8 +641,8 @@ func parseIPv6(b []byte) (Layer, bodySizeHint, layerParser) {
 		PayloadLength: Uint16(h.PayloadLength()),
 		NextHeader:    Uint8(h.NextHeader()),
 		HopLimit:      Uint8(h.HopLimit()),
-		SrcAddr:       Address(h.SourceAddress()),
-		DstAddr:       Address(h.DestinationAddress()),
+		SrcAddr:       new(h.SourceAddress()),
+		DstAddr:       new(h.DestinationAddress()),
 	}
 	nextParser := nextIPv6PayloadParser(h.NextHeader())
 	return &ipv6, bodySizeHint(h.PayloadLength()), nextParser
@@ -900,13 +944,21 @@ func (l *ICMPv6) ToBytes() ([]byte, error) {
 		// We need to search backwards to find the IPv6 header.
 		for layer := l.Prev(); layer != nil; layer = layer.Prev() {
 			if ipv6, ok := layer.(*IPv6); ok {
-				if ipv6.SrcAddr == nil || ipv6.DstAddr == nil || len(*ipv6.SrcAddr) != 16 || len(*ipv6.DstAddr) != 16 {
+				src, err := ipv6Address(ipv6.SrcAddr)
+				if err != nil {
+					return nil, err
+				}
+				dst, err := ipv6Address(ipv6.DstAddr)
+				if err != nil {
+					return nil, err
+				}
+				if !src.IsValid() || !dst.IsValid() {
 					return nil, fmt.Errorf("ICMPv6 checksum requires IPv6 source and destination addresses")
 				}
 				h.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
 					Header:      h[:header.ICMPv6PayloadOffset],
-					Src:         netip.AddrFrom16([16]byte(*ipv6.SrcAddr)),
-					Dst:         netip.AddrFrom16([16]byte(*ipv6.DstAddr)),
+					Src:         src,
+					Dst:         dst,
 					PayloadCsum: checksum.Checksum(l.Payload, 0 /* initial */),
 					PayloadLen:  len(l.Payload),
 				}))
@@ -1158,15 +1210,31 @@ func layerChecksum(l Layer, protoNumber tcpip.TransportProtocolNumber) (uint16, 
 	var xsum uint16
 	switch p := l.Prev().(type) {
 	case *IPv4:
-		if p.SrcAddr == nil || p.DstAddr == nil || len(*p.SrcAddr) != 4 || len(*p.DstAddr) != 4 {
+		src, err := ipv4Address(p.SrcAddr)
+		if err != nil {
+			return 0, err
+		}
+		dst, err := ipv4Address(p.DstAddr)
+		if err != nil {
+			return 0, err
+		}
+		if !src.IsValid() || !dst.IsValid() {
 			return 0, fmt.Errorf("IPv4 checksum requires IPv4 source and destination addresses")
 		}
-		xsum = header.PseudoHeaderChecksum(protoNumber, netip.AddrFrom4([4]byte(*p.SrcAddr)), netip.AddrFrom4([4]byte(*p.DstAddr)), totalLength)
+		xsum = header.PseudoHeaderChecksum(protoNumber, src, dst, totalLength)
 	case *IPv6:
-		if p.SrcAddr == nil || p.DstAddr == nil || len(*p.SrcAddr) != 16 || len(*p.DstAddr) != 16 {
+		src, err := ipv6Address(p.SrcAddr)
+		if err != nil {
+			return 0, err
+		}
+		dst, err := ipv6Address(p.DstAddr)
+		if err != nil {
+			return 0, err
+		}
+		if !src.IsValid() || !dst.IsValid() {
 			return 0, fmt.Errorf("IPv6 checksum requires IPv6 source and destination addresses")
 		}
-		xsum = header.PseudoHeaderChecksum(protoNumber, netip.AddrFrom16([16]byte(*p.SrcAddr)), netip.AddrFrom16([16]byte(*p.DstAddr)), totalLength)
+		xsum = header.PseudoHeaderChecksum(protoNumber, src, dst, totalLength)
 	default:
 		// TODO(b/161246171): Support more protocols.
 		return 0, fmt.Errorf("checksum for protocol %d is not supported when previous layer is %T", protoNumber, p)
@@ -1412,8 +1480,8 @@ type layerDiffRow struct {
 	field, got, want string
 }
 
-// diffLayer extracts all differing fields between two layers.
-func diffLayer(got, want Layer) []layerDiffRow {
+// diffLayer formats the fields of two layers, optionally keeping only mismatches.
+func diffLayer(got, want Layer, mismatchesOnly bool) []layerDiffRow {
 	vGot := reflect.ValueOf(got).Elem()
 	vWant := reflect.ValueOf(want).Elem()
 	if vGot.Type() != vWant.Type() {
@@ -1429,6 +1497,9 @@ func diffLayer(got, want Layer) []layerDiffRow {
 		}
 		vGot := vGot.Field(i)
 		vWant := vWant.Field(i)
+		if mismatchesOnly && equalLayerValue(vGot.Interface(), vWant.Interface()) {
+			continue
+		}
 		gotString := ""
 		if !vGot.IsNil() {
 			gotString = fmt.Sprint(reflect.Indirect(vGot))
@@ -1515,22 +1586,11 @@ func (ls *Layers) diff(other Layers) string {
 			// Matching ls against other where both elements have the same type. Match
 			// each field pairwise and only report a diff if there is a mismatch,
 			// which is only when both sides are non-nil and have differring values.
-			diff := diffLayer((*ls)[i], other[i])
-			var layerDiffRows []layerDiffRow
-			for _, d := range diff {
-				if d.got == "" || d.want == "" || d.got == d.want {
-					continue
-				}
-				layerDiffRows = append(layerDiffRows, layerDiffRow{
-					d.field,
-					d.got,
-					d.want,
-				})
-			}
-			if len(layerDiffRows) > 0 {
+			diff := diffLayer((*ls)[i], other[i], true /* mismatchesOnly */)
+			if len(diff) > 0 {
 				allDiffs = append(allDiffs, layerDiff{
 					label: layerType((*ls)[i]),
-					rows:  layerDiffRows,
+					rows:  diff,
 				})
 			} else {
 				allDiffs = append(allDiffs, layerDiff{
@@ -1545,7 +1605,7 @@ func (ls *Layers) diff(other Layers) string {
 		allDiffs = append(allDiffs, layerDiff{
 			label: layerType((*ls)[i]) + " doesn't match " + layerType(other[i]),
 		})
-		diff := diffLayer((*ls)[i], (*ls)[i])
+		diff := diffLayer((*ls)[i], (*ls)[i], false /* mismatchesOnly */)
 		layerDiffRows := []layerDiffRow{}
 		for _, d := range diff {
 			if len(d.got) == 0 {
@@ -1563,7 +1623,7 @@ func (ls *Layers) diff(other Layers) string {
 		})
 
 		layerDiffRows = []layerDiffRow{}
-		diff = diffLayer(other[i], other[i])
+		diff = diffLayer(other[i], other[i], false /* mismatchesOnly */)
 		for _, d := range diff {
 			if len(d.want) == 0 {
 				continue
