@@ -108,9 +108,21 @@ static struct thread_context* thread_context_addr(uint32_t tcid) {
 void* memcpy(void* dest, const void* src, size_t n) {
   uint8_t* d = dest;
   const uint8_t* s = src;
+#if defined(__x86_64__)
+  // `rep movsb` copies `n` (`%rcx`) bytes from `s` (`%rsi`) to `d` (`%rdi`).
+  // It changes all three registers.
+  // Much faster than the single-byte-at-a-time copy below.
+  // `volatile` because GCC removes `asm` statements with unused outputs.
+  // `cld` clears the direction flag.
+  // If set, `rep movsb` walks down from `s` and `d`, outside both buffers.
+  // `cld` because the compiler may add `memcpy` calls under `__syshandler`,
+  // which runs with the application's direction flag.
+  asm volatile("cld; rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+#else
   for (size_t i = 0; i < n; i += 1) {
     d[i] = s[i];
   }
+#endif
   return dest;
 }
 
