@@ -27,7 +27,6 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -641,10 +640,12 @@ type Options struct {
 	// Platform constructors should record any relevant midpoints on it.
 	StartupTimer *timing.Timer
 
-	// PinRing is as an accumulator for host FDs that are expensive to release.
-	// It allows releasing them asynchronously.
-	// See `//pkg/pinring`.
-	PinRing *pinring.PinRing
+	// ParkFD should be called for host FDs that are slow to release,
+	// such that their release doesn't delay sandbox teardown.
+	// Does *not* take ownership of `hostFD`. May be nil.
+	// Platforms may call it only during construction. If they do,
+	// they must also set `platformdesc.Requirements.ParkedFDPredicate`.
+	ParkFD func(hostFD int)
 
 	// TSCOffset is an offset to apply to the guest TSC counter (currently KVM only).
 	TSCOffset uint64

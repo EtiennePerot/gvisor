@@ -18,7 +18,6 @@
 package kvm
 
 import (
-	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/timing"
 )
 
@@ -36,8 +35,8 @@ type Config struct {
 	// StartupTimer is used to track KVM initialization milestones.
 	StartupTimer *timing.Timer
 
-	// PinRing is used to pin the VM FD and to release it asynchronously.
-	PinRing *pinring.PinRing
+	// ParkFD records the VM FD. May be nil. See `platform.Options.ParkFD`.
+	ParkFD func(hostFD int)
 
 	// TSCOffset is the offset to apply to the guest TSC.
 	TSCOffset uint64

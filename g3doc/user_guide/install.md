@@ -2,7 +2,7 @@
 
 [TOC]
 
-> Note: gVisor supports x86\_64 and ARM64, and requires Linux 5.6+.
+> Note: gVisor supports x86\_64 and ARM64, and requires Linux 5.9+.
 
 ## Install from an `apt` repository {#apt}
 

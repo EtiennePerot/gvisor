@@ -68,7 +68,7 @@ dependencies are wrapped in a build container. It is possible to use
 
 Make sure the following dependencies are installed:
 
-*   Linux 5.6+
+*   Linux 5.9+
 *   [Docker version 17.09.0 or greater][docker]
 
 ### Building

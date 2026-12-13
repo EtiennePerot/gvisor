@@ -38,7 +38,6 @@ GAZELLE_PACKAGES = [
     "pkg/log",
     "pkg/marshal",
     "pkg/memutil",
-    "pkg/pinring",
     "pkg/rdma",
     "pkg/refs",
     "pkg/safemem",
