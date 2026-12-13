@@ -229,6 +229,31 @@ TEST(EpollTest, EpollPwait2Timeout) {
   EXPECT_GT(ns_elapsed(begin, end), kTimeoutNs - 1);
 }
 
+TEST(EpollTest, EpollPwait2InvalidTimeout) {
+  auto epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  // A ready event keeps the call from blocking if a negative timeout is
+  // mistaken for an infinite wait.
+  auto ready = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(1));
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), ready.get(), EPOLLIN, 0));
+  struct epoll_event event;
+  const struct timespec valid = {0, 999999999};
+  int ret = test_epoll_pwait2(epfd.get(), &event, 1, &valid, nullptr);
+  SKIP_IF(!IsRunningOnGvisor() && ret < 0 && errno == ENOSYS);
+  ASSERT_THAT(ret, SyscallSucceedsWithValue(1));
+
+  EXPECT_THAT(test_epoll_pwait2(-1, &event, 1, &valid, nullptr),
+              SyscallFailsWithErrno(EBADF));
+
+  const struct timespec invalid[] = {{-1, 0}, {1, -1}, {0, 1000000000}};
+  for (const auto& ts : invalid) {
+    EXPECT_THAT(test_epoll_pwait2(epfd.get(), &event, 1, &ts, nullptr),
+                SyscallFailsWithErrno(EINVAL));
+    // Timeout validation precedes the epoll descriptor lookup.
+    EXPECT_THAT(test_epoll_pwait2(-1, &event, 1, &ts, nullptr),
+                SyscallFailsWithErrno(EINVAL));
+  }
+}
+
 void* writer(void* arg) {
   int fd = *reinterpret_cast<int*>(arg);
   uint64_t tmp = 1;
