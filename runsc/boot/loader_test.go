@@ -132,7 +132,9 @@ func startGofer(root string, conf *config.Config) (int, func(), error) {
 	server.StartConnection(c)
 	// Closing the gofer socket will stop the gofer and exit goroutine above.
 	cleanup := func() {
-		if err := socket.Close(); err != nil {
+		// The gofer closes the socket itself once the sandbox releases its
+		// end, which makes Close return EBADF.
+		if err := socket.Close(); err != nil && err != unix.EBADF {
 			log.Warningf("Error closing gofer socket: %v", err)
 		}
 		server.Wait()
@@ -420,6 +422,8 @@ type CreateMountTestcase struct {
 	spec specs.Spec
 	// Paths that are expected to exist in the resulting fs.
 	expectedPaths []string
+	// Permission bits that paths are expected to have in the resulting fs.
+	expectedModes map[string]linux.FileMode
 }
 
 func createMountTestcases() []*CreateMountTestcase {
@@ -575,7 +579,51 @@ func createMountTestcases() []*CreateMountTestcase {
 			},
 			expectedPaths: []string{"/proc", "/sys", "/sys/bar", "/tmp", "/tmp/baz", "/dev/goo"},
 		},
+		{
+			name: "same destination with trailing slash",
+			spec: specs.Spec{
+				Root: &specs.Root{
+					Path:     os.TempDir(),
+					Readonly: true,
+				},
+				Mounts: []specs.Mount{
+					{
+						Destination: "/proc",
+						Type:        "tmpfs",
+					},
+					{
+						Destination: "/vol",
+						Type:        "tmpfs",
+					},
+					{
+						Destination: "/vol/cache/",
+						Type:        "tmpfs",
+					},
+					{
+						Destination: "/vol/cache",
+						Type:        "tmpfs",
+					},
+				},
+			},
+			expectedPaths: []string{"/proc", "/vol", "/vol/cache"},
+		},
 	}
+
+	// Of many mounts at one destination, the last one in the spec is visible.
+	// Use many, so that a sort that is not stable can reorder them.
+	sameDest := []specs.Mount{{Destination: "/proc", Type: "tmpfs"}}
+	for range 20 {
+		sameDest = append(sameDest, specs.Mount{Destination: "/vol", Type: "tmpfs"})
+	}
+	sameDest = append(sameDest, specs.Mount{Destination: "/vol", Type: "tmpfs", Options: []string{"mode=0700"}})
+	testCases = append(testCases, &CreateMountTestcase{
+		name: "last of many mounts at one destination",
+		spec: specs.Spec{
+			Root:   &specs.Root{Path: os.TempDir(), Readonly: true},
+			Mounts: sameDest,
+		},
+		expectedModes: map[string]linux.FileMode{"/vol": 0700},
+	})
 
 	return testCases
 }
@@ -605,6 +653,7 @@ func TestCreateMountNamespace(t *testing.T) {
 			if err != nil {
 				t.Fatalf("mountAll: %v", err)
 			}
+			defer mns.DecRef(ctx)
 
 			root := mns.Root(ctx)
 			defer root.DecRef(ctx)
@@ -619,6 +668,14 @@ func TestCreateMountNamespace(t *testing.T) {
 					t.Errorf("expected path %v to exist with spec %v, but got error %v", p, tc.spec, err)
 				} else {
 					d.DecRef(ctx)
+				}
+			}
+			for p, want := range tc.expectedModes {
+				stat, err := l.k.VFS().StatAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(p)}, &vfs.StatOptions{Mask: linux.STATX_MODE})
+				if err != nil {
+					t.Errorf("stat %v: %v", p, err)
+				} else if got := linux.FileMode(stat.Mode) & linux.PermissionsMask; got != want {
+					t.Errorf("mode of %v = %#o, want %#o", p, got, want)
 				}
 			}
 		})
