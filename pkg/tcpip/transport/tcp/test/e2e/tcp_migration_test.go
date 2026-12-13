@@ -17,6 +17,7 @@ package tcp_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -37,6 +38,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	testcontext "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -873,5 +875,309 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 				),
 			)
 		})
+	}
+}
+
+// TestTCPMigrationGSOChange checks that a connected endpoint that restores
+// onto a NIC with different GSO support sends packets that match the new NIC.
+func TestTCPMigrationGSOChange(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		srcHostGSO bool
+		dstGSO     stack.SupportedGSO
+		dstMTU     uint32
+		wantGSO    stack.GSOType
+	}{
+		{
+			name:       "NoGSOToGVisorGSO",
+			srcHostGSO: false,
+			dstGSO:     stack.GVisorGSOSupported,
+			dstMTU:     e2e.DefaultMTU,
+			wantGSO:    stack.GSOGvisor,
+		},
+		{
+			name:       "NoGSOToHostGSO",
+			srcHostGSO: false,
+			dstGSO:     stack.HostGSOSupported,
+			dstMTU:     e2e.DefaultMTU,
+			wantGSO:    stack.GSOTCPv4,
+		},
+		{
+			name:       "NoGSOToHostGSOSmallMTU",
+			srcHostGSO: false,
+			dstGSO:     stack.HostGSOSupported,
+			dstMTU:     500,
+			wantGSO:    stack.GSOTCPv4,
+		},
+		{
+			name:       "HostGSOToNoGSO",
+			srcHostGSO: true,
+			dstGSO:     stack.GSONotSupported,
+			dstMTU:     e2e.DefaultMTU,
+			wantGSO:    stack.GSONone,
+		},
+		{
+			name:       "HostGSOToGVisorGSO",
+			srcHostGSO: true,
+			dstGSO:     stack.GVisorGSOSupported,
+			dstMTU:     e2e.DefaultMTU,
+			wantGSO:    stack.GSOGvisor,
+		},
+		{
+			name:       "HostGSOToHostGSO",
+			srcHostGSO: true,
+			dstGSO:     stack.HostGSOSupported,
+			dstMTU:     e2e.DefaultMTU,
+			wantGSO:    stack.GSOTCPv4,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testcontext.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			c.SetGSOEnabled(tc.srcHostGSO)
+
+			c.Stack().SetAllowLiveTCPMigration(true)
+			c.Stack().SetRemoveConf(true)
+
+			c.CreateConnected(testcontext.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+
+			var buf bytes.Buffer
+			if _, err := state.Save(t.Context(), &buf, c.Stack()); err != nil {
+				t.Fatalf("Save failed: %v", err)
+			}
+
+			restoredStack := stack.New(stack.Options{
+				TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+			})
+			restoredStack.SetAllowLiveTCPMigration(true)
+			defer restoredStack.Destroy()
+
+			if _, err := state.Load(t.Context(), bytes.NewReader(buf.Bytes()), restoredStack); err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+
+			ep := channel.New(1000, tc.dstMTU, "")
+			ep.SupportedGSOKind = tc.dstGSO
+			defer ep.Close()
+			if err := restoredStack.CreateNIC(1, ep); err != nil {
+				t.Fatalf("CreateNIC failed: %v", err)
+			}
+			if err := restoredStack.AddProtocolAddress(1, tcpip.ProtocolAddress{
+				Protocol:          header.IPv4ProtocolNumber,
+				AddressWithPrefix: testcontext.StackAddrWithPrefix,
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress failed: %v", err)
+			}
+			restoredStack.SetRouteTable([]tcpip.Route{
+				{
+					Destination: header.IPv4EmptySubnet,
+					NIC:         1,
+				},
+			})
+
+			restoredStack.Restore()
+			eps := restoredStack.RegisteredEndpoints()
+			if len(eps) != 1 {
+				t.Fatalf("len(restoredStack.RegisteredEndpoints()) = %d, want 1", len(eps))
+			}
+			restoredEP, ok := eps[0].(tcpip.Endpoint)
+			if !ok {
+				t.Fatalf("restoredStack.RegisteredEndpoints()[0] = %T, want tcpip.Endpoint", eps[0])
+			}
+			mss, err := restoredEP.GetSockOptInt(tcpip.MaxSegOption)
+			if err != nil {
+				t.Fatalf("GetSockOptInt(MaxSegOption) failed: %v", err)
+			}
+			if maxMSS := int(tc.dstMTU) - header.IPv4MinimumSize - header.TCPMinimumSize; mss > maxMSS {
+				t.Fatalf("MSS = %d, want <= %d for MTU %d", mss, maxMSS, tc.dstMTU)
+			}
+
+			payload := bytes.Repeat([]byte{'a'}, 2*int(e2e.DefaultMTU))
+			var r bytes.Reader
+			r.Reset(payload)
+			if _, err := restoredEP.Write(&r, tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("restoredEP.Write failed: %v", err)
+			}
+
+			n, total, largest := 0, 0, 0
+			for pkt := ep.Read(); pkt != nil; pkt = ep.Read() {
+				n++
+				gso := pkt.GSOOptions
+				size := pkt.Data().Size()
+				total += size
+				largest = max(largest, size)
+				pkt.DecRef()
+				switch {
+				case gso.Type != tc.wantGSO:
+					t.Errorf("packet %d: GSO type = %v, want %v", n, gso.Type, tc.wantGSO)
+				case gso.Type != stack.GSOTCPv4 && size > mss:
+					// Without host GSO, the stack splits payloads into
+					// segments of at most one MSS.
+					t.Errorf("packet %d: payload size = %d, want <= MSS %d", n, size, mss)
+				case gso.Type != stack.GSONone && int(gso.MSS) != mss:
+					t.Errorf("packet %d: GSO MSS = %d, want %d", n, gso.MSS, mss)
+				}
+			}
+			if total <= mss {
+				t.Errorf("sent %d payload bytes in %d packets, want more than MSS %d", total, n, mss)
+			}
+			if tc.wantGSO == stack.GSOTCPv4 && largest <= mss {
+				t.Errorf("largest payload size = %d, want > MSS %d with host GSO", largest, mss)
+			}
+		})
+	}
+}
+
+// TestTCPMigrationSmallerMTUSACKRecovery checks that a connected endpoint that
+// restores onto a NIC with a smaller MTU uses its new MSS to detect loss from
+// SACK blocks.
+func TestTCPMigrationSmallerMTUSACKRecovery(t *testing.T) {
+	const (
+		peerMSS = 1460
+		dstMTU  = 500
+		numSegs = 6
+	)
+	c := testcontext.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	e2e.SetStackSACKPermitted(t, c, true)
+	// Detect loss with SACK blocks only, not with RACK. The endpoint keeps
+	// this setting across save and restore.
+	e2e.SetStackTCPRecovery(t, c, 0)
+	// Keep the retransmission timer from resending segments during the
+	// test. The endpoint also keeps this setting across save and restore.
+	minRTO := tcpip.TCPMinRTOOption(time.Minute)
+	if err := c.Stack().SetTransportProtocolOption(header.TCPProtocolNumber, &minRTO); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%T(%v)) failed: %v", minRTO, minRTO, err)
+	}
+	c.Stack().SetAllowLiveTCPMigration(true)
+	c.Stack().SetRemoveConf(true)
+
+	synOpts := make([]byte, header.TCPOptionsMaximumSize)
+	offset := header.EncodeMSSOption(peerMSS, synOpts)
+	offset += header.EncodeSACKPermittedOption(synOpts[offset:])
+	offset += header.AddTCPOptionPadding(synOpts, offset)
+	c.CreateConnectedWithRawOptions(testcontext.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */, synOpts[:offset])
+
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, c.Stack()); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	restoredStack := stack.New(stack.Options{
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+	})
+	restoredStack.SetAllowLiveTCPMigration(true)
+	defer restoredStack.Destroy()
+
+	if _, err := state.Load(t.Context(), bytes.NewReader(buf.Bytes()), restoredStack); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	ep := channel.New(1000, dstMTU, "")
+	defer ep.Close()
+	if err := restoredStack.CreateNIC(1, ep); err != nil {
+		t.Fatalf("CreateNIC failed: %v", err)
+	}
+	if err := restoredStack.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          header.IPv4ProtocolNumber,
+		AddressWithPrefix: testcontext.StackAddrWithPrefix,
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress failed: %v", err)
+	}
+	restoredStack.SetRouteTable([]tcpip.Route{
+		{
+			Destination: header.IPv4EmptySubnet,
+			NIC:         1,
+		},
+	})
+
+	restoredStack.Restore()
+	eps := restoredStack.RegisteredEndpoints()
+	if len(eps) != 1 {
+		t.Fatalf("len(restoredStack.RegisteredEndpoints()) = %d, want 1", len(eps))
+	}
+	restoredEP, ok := eps[0].(tcpip.Endpoint)
+	if !ok {
+		t.Fatalf("restoredStack.RegisteredEndpoints()[0] = %T, want tcpip.Endpoint", eps[0])
+	}
+	mss, err := restoredEP.GetSockOptInt(tcpip.MaxSegOption)
+	if err != nil {
+		t.Fatalf("GetSockOptInt(MaxSegOption) failed: %v", err)
+	}
+	if maxMSS := dstMTU - header.IPv4MinimumSize - header.TCPMinimumSize; mss > maxMSS {
+		t.Fatalf("MSS = %d, want <= %d for MTU %d", mss, maxMSS, dstMTU)
+	}
+
+	payload := bytes.Repeat([]byte{'a'}, numSegs*mss)
+	var r bytes.Reader
+	r.Reset(payload)
+	if _, err := restoredEP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("restoredEP.Write failed: %v", err)
+	}
+	var seqs [numSegs]seqnum.Value
+	for i := range seqs {
+		pkt := ep.Read()
+		if pkt == nil {
+			t.Fatalf("got %d packets, want %d", i, numSegs)
+		}
+		seqs[i] = seqnum.Value(header.TCP(pkt.TransportHeader().Slice()).SequenceNumber())
+		size := pkt.Data().Size()
+		pkt.DecRef()
+		if size != mss {
+			t.Fatalf("packet %d: payload size = %d, want %d", i, size, mss)
+		}
+	}
+
+	sendAck := func(ackNum seqnum.Value, blocks []header.SACKBlock) {
+		t.Helper()
+		opts := make([]byte, header.TCPOptionsMaximumSize)
+		offset := 0
+		if len(blocks) > 0 {
+			offset += header.EncodeNOP(opts[offset:])
+			offset += header.EncodeNOP(opts[offset:])
+			offset += header.EncodeSACKBlocks(blocks, opts[offset:])
+		}
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: c.BuildSegment(nil, &testcontext.Headers{
+				SrcPort: testcontext.TestPort,
+				DstPort: c.Port,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  testcontext.TestInitialSequenceNumber + 1,
+				AckNum:  ackNum,
+				RcvWnd:  30000,
+				TCPOpts: opts[:offset],
+			}),
+		})
+		ep.InjectInbound(ipv4.ProtocolNumber, pkt)
+		pkt.DecRef()
+	}
+	// Acknowledge the first segment. Then SACK the three segments after
+	// the second one. More than two MSS of SACKed data above the second
+	// segment mark it as lost.
+	sendAck(seqs[1], nil)
+	sendAck(seqs[1], []header.SACKBlock{{Start: seqs[2], End: seqs[5]}})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	pkt := ep.ReadContext(ctx)
+	if pkt == nil {
+		t.Fatalf("timed out waiting for the retransmission of the second segment")
+	}
+	seq := seqnum.Value(header.TCP(pkt.TransportHeader().Slice()).SequenceNumber())
+	pkt.DecRef()
+	if seq != seqs[1] {
+		t.Fatalf("retransmitted segment sequence number = %d, want %d", seq, seqs[1])
+	}
+	// The sender can send the retransmission before it increments the
+	// counter.
+	if err := testutil.Poll(func() error {
+		if got := restoredStack.Stats().TCP.FastRetransmit.Value(); got != 1 {
+			return fmt.Errorf("FastRetransmit = %d, want 1", got)
+		}
+		return nil
+	}, 1*time.Second); err != nil {
+		t.Error(err)
 	}
 }

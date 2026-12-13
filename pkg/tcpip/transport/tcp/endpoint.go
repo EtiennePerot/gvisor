@@ -2650,7 +2650,15 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 			}
 		}
 		e.segmentQueue.mu.Unlock()
+		// If the new route supports GSO, the GSO MSS starts at the saved
+		// maximum payload size, and updateMaxPayloadSize makes it smaller
+		// if the new route needs it. The SACK scoreboard uses the final
+		// maximum payload size as its SMSS.
+		if e.gso.Type != stack.GSONone {
+			e.gso.MSS = uint16(e.snd.MaxPayloadSize)
+		}
 		e.snd.updateMaxPayloadSize(int(e.route.MTU()), 0)
+		e.scoreboard.smss = uint16(e.snd.MaxPayloadSize)
 		e.setEndpointState(StateEstablished)
 		// Set the new auto tuned send buffer size after entering
 		// established state.
@@ -3445,6 +3453,8 @@ func (e *Endpoint) initGSO() {
 			Type:      stack.GSOGvisor,
 			NeedsCsum: false,
 		}
+	} else {
+		e.gso = stack.GSO{}
 	}
 }
 
