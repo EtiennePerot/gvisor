@@ -19,6 +19,7 @@ import (
 	gtime "time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -28,6 +29,16 @@ import (
 
 // ContMgrRootContainerStart starts a new sandbox with a root container.
 const ContMgrRootContainerStart = "containerManager.StartRoot"
+
+// StartRootArgs contains arguments to the StartRoot method.
+type StartRootArgs struct {
+	// CID is the ID of the root container.
+	CID string
+
+	// FilePayload may contain the Sentry's end of the FD parking socket.
+	// See `//runsc/fdparking`.
+	urpc.FilePayload
+}
 
 // ContMgrProcesses lists processes running in a container.
 const ContMgrProcesses = "containerManager.Processes"
@@ -117,10 +128,12 @@ type RestoreOpts struct {
 	// 2. optional checkpoint pages metadata file.
 	// 3. optional checkpoint pages file.
 	// 4. optional platform device file.
+	// 5. optional FD parking socket (Sentry's end). See `//runsc/fdparking`.
 	urpc.FilePayload
-	HavePagesFile  bool
-	HaveDeviceFile bool
-	Background     bool
+	HavePagesFile       bool
+	HaveDeviceFile      bool
+	HaveFDParkingSocket bool
+	Background          bool
 
 	// If UseCheckpointGofer is true, the first file in FilePayload is a Unix
 	// domain socket connected to a URPC server implementing

@@ -1019,7 +1019,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 
 		// The sandbox PID does not exist: passt mode must not use
 		// /proc/<pid>/ns/net.
-		if err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); err != nil {
+		if _, err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); err != nil {
 			t.Fatalf("setupNetwork() failed: %v", err)
 		}
 		if s.NetgoferPid.Load() <= 0 {
@@ -1057,7 +1057,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 		t.Cleanup(capture.close)
 		cli := startFakeURPCServer(t, capture.handle)
 
-		if err := s.setupNetwork(cli, unusedPID, nil, passtTestConf(), false, false); err != nil {
+		if _, err := s.setupNetwork(cli, unusedPID, nil, passtTestConf(), false, false); err != nil {
 			t.Fatalf("setupNetwork() failed: %v", err)
 		}
 		if cg.joins != 1 || cg.restores != 1 {
@@ -1080,7 +1080,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 		conf := passtTestConf()
 		conf.PCAP = pcapPath
 
-		if err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); err != nil {
+		if _, err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); err != nil {
 			t.Fatalf("setupNetwork(PCAP) failed: %v", err)
 		}
 		if !capture.gotPCAP {
@@ -1102,7 +1102,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 		// Using rolePasstFail verifies PCAP opens before passt starts.
 		useFakePasst(t, rolePasstFail)
 		conf.PCAP = symPath
-		if err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); !errors.Is(err, unix.ELOOP) {
+		if _, err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); !errors.Is(err, unix.ELOOP) {
 			t.Errorf("setupNetwork(symlink PCAP) = %v, want ELOOP", err)
 		}
 
@@ -1111,7 +1111,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 			t.Fatalf("unix.Mkfifo() failed: %v", err)
 		}
 		conf.PCAP = fifoPath
-		if err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); !errors.Is(err, unix.ENXIO) {
+		if _, err := s.setupNetwork(cli, unusedPID, nil, conf, false, false); !errors.Is(err, unix.ENXIO) {
 			t.Errorf("setupNetwork(FIFO PCAP) = %v, want ENXIO", err)
 		}
 	})
@@ -1125,7 +1125,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 		s := &Sandbox{ID: "test-passt-fails", PasstBinary: exe}
 		t.Cleanup(func() { s.stopNetgofer() })
 
-		err := s.setupNetwork(cli, unusedPID, nil, passtTestConf(), false, false)
+		_, err := s.setupNetwork(cli, unusedPID, nil, passtTestConf(), false, false)
 		if err == nil || !strings.Contains(err.Error(), "setup failed") {
 			t.Errorf("setupNetwork() = %v, want error containing %q", err, "setup failed")
 		}
@@ -1153,7 +1153,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 			return errors.New("injected SetNetworkArgs failure")
 		})
 
-		err := s.setupNetwork(cli, unusedPID, nil, passtTestConf(), false, false)
+		_, err := s.setupNetwork(cli, unusedPID, nil, passtTestConf(), false, false)
 		if err == nil || !strings.Contains(err.Error(), "injected SetNetworkArgs failure") {
 			t.Errorf("setupNetwork() = %v, want error containing %q", err, "injected SetNetworkArgs failure")
 		}
@@ -1191,7 +1191,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 				s := &Sandbox{ID: "test-passt-conflict", PasstBinary: exe}
 				t.Cleanup(func() { s.stopNetgofer() })
 
-				err := s.setupNetwork(cli, unusedPID, nil, conf, false, false)
+				_, err := s.setupNetwork(cli, unusedPID, nil, conf, false, false)
 				if err == nil || !strings.Contains(err.Error(), "cannot be combined with") {
 					t.Errorf("setupNetwork() = %v, want error containing %q", err, "cannot be combined with")
 				}

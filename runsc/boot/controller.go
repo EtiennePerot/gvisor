@@ -152,8 +152,11 @@ type containerManager struct {
 }
 
 // StartRoot will start the root container process.
-func (cm *containerManager) StartRoot(cid *string, _ *struct{}) error {
-	log.Debugf("containerManager.StartRoot, cid: %s", *cid)
+func (cm *containerManager) StartRoot(args *sentryapi.StartRootArgs, _ *struct{}) error {
+	log.Debugf("containerManager.StartRoot, cid: %s", args.CID)
+	if len(args.Files) > 0 {
+		cm.l.parkedFDs.setSocket(args.Files[0])
+	}
 	cm.l.mu.Lock()
 	state := cm.l.state
 	cm.l.mu.Unlock()
@@ -369,6 +372,11 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	timer.Reached("cm.Restore RPC")
 	log.Debugf("containerManager.Restore")
 
+	if o.HaveFDParkingSocket && len(o.Files) > 0 {
+		last := len(o.Files) - 1
+		cm.l.parkedFDs.setSocket(o.Files[last])
+		o.Files = o.Files[:last]
+	}
 	cm.l.mu.Lock()
 	cu := cleanup.Make(cm.l.mu.Unlock)
 	defer cu.Clean()
@@ -1028,8 +1036,6 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 			}
 			f := dupedFDs[fdIdx]
 			fdIdx++
-			cm.l.pinRing.Add(f.FD())
-
 			isSocket, err := fdbased.IsSocketFD(f.FD())
 			if err != nil {
 				return err

@@ -30,6 +30,7 @@ import (
 
 	"github.com/docker/docker/api/types/mount"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
 	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
@@ -214,6 +215,9 @@ func testSandboxPostureDocker(t *testing.T, conf *config.Config, runOpts dockeru
 	if !conf.IgnoreCgroups {
 		checkCgroupConfinement(t, pid, shimPID)
 	}
+	if conf.Network == config.NetworkSandbox {
+		checkLinkSocketsParked(t, pid)
+	}
 
 	// Check the threads a second time after forcing the sandbox to create more
 	// of them. The processes are backgrounded with their stdio redirected so
@@ -251,6 +255,64 @@ func checkThreads(t *testing.T, when string, pid int, p *sandboxposture.Posture)
 	}
 	t.Errorf("Sandbox %d has threads whose posture differs from the process's, %s:\n  %s",
 		pid, when, strings.Join(p.Threads.Divergences, "\n  "))
+}
+
+// openFiles returns the files that the FDs of the process in the /proc
+// directory `dir` refer to.
+func openFiles(dir string) map[string]bool {
+	files := make(map[string]bool)
+	entries, _ := os.ReadDir(filepath.Join(dir, "fd"))
+	for _, entry := range entries {
+		if file, err := os.Readlink(filepath.Join(dir, "fd", entry.Name())); err == nil {
+			files[file] = true
+		}
+	}
+	return files
+}
+
+// checkLinkSocketsParked requires that the FD parking sidecar of the sandbox
+// process `pid` holds every `AF_PACKET` socket that the sandbox process
+// holds.
+func checkLinkSocketsParked(t *testing.T, pid int) {
+	t.Helper()
+	// Columns: sk RefCnt Type Proto Iface R Rmem User Inode.
+	packet, err := os.ReadFile(procPath(strconv.Itoa(pid), "net", "packet"))
+	if err != nil {
+		t.Fatalf("Listing the packet sockets of sandbox %d: %v", pid, err)
+	}
+	// The network namespace can have packet sockets of other processes, such
+	// as dockerd's.
+	sandboxFiles := openFiles(procPath(strconv.Itoa(pid)))
+	var sockets []string
+	for _, line := range strings.Split(strings.TrimSpace(string(packet)), "\n")[1:] {
+		fields := strings.Fields(line)
+		if socket := fmt.Sprintf("socket:[%s]", fields[len(fields)-1]); sandboxFiles[socket] {
+			sockets = append(sockets, socket)
+		}
+	}
+	if len(sockets) == 0 {
+		t.Fatalf("Sandbox %d holds no packet socket", pid)
+	}
+	infos, _ := filepath.Glob(procPath("[0-9]*", "fdinfo", "3"))
+	for _, info := range infos {
+		data, err := os.ReadFile(info)
+		if err != nil || !strings.Contains(string(data), fmt.Sprintf("\nPid:\t%d\n", pid)) {
+			continue
+		}
+		dir := filepath.Dir(filepath.Dir(info))
+		exe, err := os.Readlink(filepath.Join(dir, "exe"))
+		if err != nil || filepath.Base(strings.TrimSuffix(exe, " (deleted)")) != "runsc-fd-parking" {
+			continue
+		}
+		held := openFiles(dir)
+		for _, socket := range sockets {
+			if !held[socket] {
+				t.Errorf("FD parking sidecar %s of sandbox %d does not hold %s; it holds %v", filepath.Base(dir), pid, socket, held)
+			}
+		}
+		return
+	}
+	t.Errorf("Sandbox %d has no FD parking sidecar to hold %v", pid, sockets)
 }
 
 // errNotYet is returned by a poll check that hasn't been satisfied.
