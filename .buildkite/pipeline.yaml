@@ -253,6 +253,7 @@ steps:
     retry:
       <<: *retry_settings
     label: ":screwdriver: GPU Tests"
+    parallelism: 2
     commands:
       - make sudo TARGETS=//tools/gpu:main ARGS="install --latest"
       - make gpu-all-tests
@@ -269,6 +270,7 @@ steps:
   - <<: *common
     <<: *gpu_test
     label: ":female_supervillain: COS GPU Tests"
+    parallelism: 2
     commands:
       - make cos-gpu-all-tests
     agents:

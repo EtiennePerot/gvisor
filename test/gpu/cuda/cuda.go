@@ -353,10 +353,11 @@ func (r *requiresFeatures) WillFail(ctx context.Context, env *TestEnvironment) s
 
 // IsExpectedFailure implements `Compatibility.IsExpectedFailure`.
 func (r *requiresFeatures) IsExpectedFailure(ctx context.Context, env *TestEnvironment, logs string, exitCode int) error {
-	if slices.Contains(r.features, FeatureGL) && !env.Features[FeatureGL] && strings.Contains(logs, `code=999(cudaErrorUnknown) "cudaGraphicsGLRegisterBuffer(&cuda_vbo_resource, vbo, cudaGraphicsMapFlagsNone)"`) {
-		// Some GL-requiring tests such as `5_Domain_Specific/postProcessGL`
-		// and `5_Domain_Specific/fluidsGL` will incorrectly detect that GL
-		// is supported, and fail with this error message rather than waiving.
+	if slices.Contains(r.features, FeatureGL) && !env.Features[FeatureGL] && strings.Contains(logs, `code=999(cudaErrorUnknown) "cudaGraphicsGLRegisterBuffer(`) {
+		// Some GL-requiring tests such as `5_Domain_Specific/fluidsGL` will
+		// incorrectly detect that GL is supported, and fail with a
+		// cudaErrorUnknown error from cudaGraphicsGLRegisterBuffer rather
+		// than waiving.
 		return nil
 	}
 	if exitCode != exitCodeWaived {

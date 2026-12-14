@@ -135,6 +135,10 @@ type RunOpts struct {
 	Annotations map[string]string
 }
 
+// shardedTests holds the names of the tests that passed testutil.ShouldRun
+// on this shard. The keys are test names; the values are empty structs.
+var shardedTests sync.Map
+
 func ensureShouldRun(logger testutil.Logger) {
 	// Only apply sharding to test loggers (*testing.T / *testing.B) that support Skipf.
 	// Non-test loggers (like testutil.DefaultLogger used by test/runtimes/runner/lib/lib.go)
@@ -145,9 +149,24 @@ func ensureShouldRun(logger testutil.Logger) {
 	if !ok {
 		return
 	}
-	if !testutil.ShouldRun(logger.Name()) {
-		s.Skipf("Skipping test %q for shard %d of %d", logger.Name(), testutil.Partition(), testutil.TotalPartitions())
+	name := logger.Name()
+	// A subtest that makes its first container after its parent or another
+	// ancestor made one on this shard runs on this shard. The other shards
+	// skip that ancestor. A parallel subtest that starts before its ancestor
+	// makes a container can run on two shards: the shard of the ancestor and
+	// the shard of its own name.
+	for i := 0; i < len(name); i++ {
+		if name[i] != '/' {
+			continue
+		}
+		if _, ok := shardedTests.Load(name[:i]); ok {
+			return
+		}
 	}
+	if !testutil.ShouldRun(name) {
+		s.Skipf("Skipping test %q for shard %d of %d", name, testutil.Partition(), testutil.TotalPartitions())
+	}
+	shardedTests.Store(name, struct{}{})
 }
 
 func makeContainer(ctx context.Context, logger testutil.Logger, runtime string) *Container {

@@ -54,6 +54,13 @@ go_test(
 )
 
 go_test(
+    name = "shard_test",
+    size = "small",
+    srcs = ["shard_test.go"],
+    deps = [":dockerutil"],
+)
+
+go_test(
     name = "profile_test",
     size = "large",
     srcs = [

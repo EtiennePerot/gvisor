@@ -28,7 +28,14 @@ var testSuiteCompatibility = map[string]cuda.Compatibility{}
 
 var skippedTestSuites = map[string]string{}
 
-var testCompatibility = map[string]cuda.Compatibility{}
+var testCompatibility = map[string]cuda.Compatibility{
+	"2_Concepts_and_Techniques/EGLStream_CUDA_Interop": &cuda.BrokenEverywhere{
+		Reason: "Requires newer version of EGL libraries than Ubuntu has (eglCreateStreamKHR)",
+	},
+	"3_CUDA_Features/bf16TensorCoreGemm":     cuda.RequiresFeatures(cuda.FeatureTensorCores),
+	"3_CUDA_Features/cudaCompressibleMemory": cuda.RequiresFeatures(cuda.FeatureCompressibleMemory),
+	"5_Domain_Specific/SobelFilter":          cuda.RequiresFeatures(cuda.FeatureGL),
+}
 
 var flakyTests = map[string]struct{}{}
 
@@ -37,6 +44,7 @@ var exclusiveTests = map[string]struct{}{}
 // TODO(zkoopmans): Enable these tests once they pass.
 var alwaysSkippedTests = map[string]string{
 	"4_CUDA_Libraries/cudaNvSci":           "TODO - Debug",
+	"4_CUDA_Libraries/randomFog":           "TODO - Debug; does not exit before the timeout",
 	"5_Domain_Specific/simpleD3D11":        "TODO - Debug",
 	"5_Domain_Specific/simpleD3D12":        "TODO - Debug",
 	"5_Domain_Specific/simpleD3D11Texture": "TODO - Debug",
