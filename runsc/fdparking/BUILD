@@ -32,10 +32,11 @@ freestanding_sidecar(
 go_test(
     name = "fdparking_test",
     size = "small",
+    timeout = "moderate",
     srcs = ["fdparking_test.go"],
     data = [":fdparking_binary"],
     deps = [
-        "//pkg/abi/linux",
+        "//pkg/seccomp",
         "//pkg/test/testutil",
         "@org_golang_x_sys//unix:go_default_library",
     ],

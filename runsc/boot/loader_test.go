@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -30,6 +31,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
@@ -146,6 +148,12 @@ func startGofer(root string, conf *config.Config) (int, func(), error) {
 // createLoader creates a Loader for spec. The root and each bind mount of
 // spec get a gofer.
 func createLoader(conf *config.Config, spec *specs.Spec) (*Loader, func(), error) {
+	return createLoaderWithArgs(conf, spec, func(*Args) {})
+}
+
+// createLoaderWithArgs is `createLoader`, with `setArgs` applied to the
+// arguments of the Loader.
+func createLoaderWithArgs(conf *config.Config, spec *specs.Spec, setArgs func(*Args)) (*Loader, func(), error) {
 	sock := fmt.Sprintf("\x00loader-test.%010d", rand.Int())
 	fd, err := server.CreateSocket(sock)
 	if err != nil {
@@ -204,6 +212,7 @@ func createLoader(conf *config.Config, spec *specs.Spec) (*Loader, func(), error
 		RootfsUpperTarFD: -1,
 		CPUDMALatencyFD:  -1,
 	}
+	setArgs(&args)
 	errCu.Release()
 	l, err := New(args)
 	if err != nil {
@@ -284,8 +293,7 @@ func TestStartSignal(t *testing.T) {
 	}
 
 	// Trigger the control server StartRoot method.
-	cid := "foo"
-	if err := l.ctrl.manager.StartRoot(&cid, nil); err != nil {
+	if err := l.ctrl.manager.StartRoot(&sentryapi.StartRootArgs{CID: "foo"}, nil); err != nil {
 		t.Errorf("error calling StartRoot: %v", err)
 	}
 
@@ -296,6 +304,63 @@ func TestStartSignal(t *testing.T) {
 		// OK.
 	case <-time.After(50 * time.Millisecond):
 		t.Errorf("WaitForStartSignal did not complete but it should have")
+	}
+}
+
+// TestStartRootParksCPUDMALatencyFD checks that the Loader sends its
+// `/dev/cpu_dma_latency` FD on the FD parking socket.
+func TestStartRootParksCPUDMALatencyFD(t *testing.T) {
+	// Using this pipe's write end as a stand-in for
+	// `/dev/cpu_dma_latency`.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("cannot create pipe: %v", err)
+	}
+	defer r.Close()
+	// The Loader takes ownership of the FD.
+	latencyFD, err := unix.Dup(int(w.Fd()))
+	w.Close()
+	if err != nil {
+		t.Fatalf("cannot dup pipe write end: %v", err)
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("cannot create socket pair: %v", err)
+	}
+
+	l, cleanup, err := createLoaderWithArgs(testConfig(), testSpec(), func(args *Args) {
+		args.CPUDMALatencyFD = latencyFD
+	})
+	if err != nil {
+		unix.Close(fds[0])
+		unix.Close(fds[1])
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	run := make(chan error, 1)
+	go func() {
+		l.WaitForStartSignal()
+		run <- l.Run()
+	}()
+	args := sentryapi.StartRootArgs{CID: "foo"}
+	args.Files = []*os.File{os.NewFile(uintptr(fds[0]), "socket")}
+	if err := l.ctrl.manager.StartRoot(&args, nil); err != nil {
+		t.Errorf("error calling StartRoot: %v", err)
+	}
+	if err := <-run; err != nil {
+		t.Errorf("error running container: %v", err)
+	}
+
+	// The pipe's write end is now in the sidecar's end of the socket, and
+	// nowhere else.
+	expectOpen(t, r)
+	unix.Close(fds[1])
+	expectEOF(t, r)
+
+	if status := l.WaitExit(); !status.Exited() || status.ExitStatus() != 0 {
+		t.Errorf("application exited with %s, want exit status 0", status)
 	}
 }
 
@@ -3435,4 +3500,163 @@ func TestWaitRestoreIfInProgressBlocksOnRestoringStarted(t *testing.T) {
 			t.Fatalf("waitRestoreIfInProgress() = %v, want nil", err)
 		}
 	})
+}
+
+// TestRejectedCallClosesFDParkingSocket checks that `StartRoot` and `Restore`
+// close the FD parking socket of a call that they reject after the Sentry has
+// sent its FDs.
+func TestRejectedCallClosesFDParkingSocket(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	l.parkedFDs.send()
+	l.mu.Lock()
+	l.state = started
+	l.mu.Unlock()
+	for name, call := range map[string]func(socket *os.File) error{
+		"StartRoot": func(socket *os.File) error {
+			var args sentryapi.StartRootArgs
+			args.Files = []*os.File{socket}
+			return l.ctrl.manager.StartRoot(&args, nil)
+		},
+		"Restore": func(socket *os.File) error {
+			opts := sentryapi.RestoreOpts{HaveFDParkingSocket: true}
+			opts.Files = []*os.File{socket}
+			return l.ctrl.manager.Restore(&opts, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+			if err != nil {
+				t.Fatalf("cannot create socket pair: %v", err)
+			}
+			sidecarEnd := os.NewFile(uintptr(fds[1]), "socket")
+			defer sidecarEnd.Close()
+			socket := os.NewFile(uintptr(fds[0]), "socket")
+			if err := call(socket); err == nil {
+				t.Fatalf("call succeeded in a started sandbox")
+			}
+			expectEOF(t, sidecarEnd)
+			runtime.KeepAlive(socket) // Keep open until then
+		})
+	}
+}
+
+// TestLocalRestoreReadersTakeFilesInOrder checks that the readers of local
+// checkpoint files take their files from the front of the `Restore` files,
+// in order, and leave the files that follow.
+func TestLocalRestoreReadersTakeFilesInOrder(t *testing.T) {
+	for _, havePagesFile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("HavePagesFile=%t", havePagesFile), func(t *testing.T) {
+			dir := t.TempDir()
+			open := func(name string) *os.File {
+				t.Helper()
+				filePath := filepath.Join(dir, name)
+				if err := os.WriteFile(filePath, []byte(name), 0600); err != nil {
+					t.Fatalf("cannot write %s: %v", name, err)
+				}
+				f, err := os.Open(filePath)
+				if err != nil {
+					t.Fatalf("cannot open %s: %v", name, err)
+				}
+				t.Cleanup(func() { f.Close() })
+				return f
+			}
+			next := open("next")
+			opts := sentryapi.RestoreOpts{HavePagesFile: havePagesFile}
+			opts.Files = []*os.File{open("state")}
+			if havePagesFile {
+				opts.Files = append(opts.Files, open("metadata"), open("pages"))
+			}
+			opts.Files = append(opts.Files, next)
+			stateFile, pagesMetadata, pagesFile, err := getRestoreReaders(&opts, 1 /* cpus */)
+			if err != nil {
+				t.Fatalf("getRestoreReaders() = %v", err)
+			}
+			defer stateFile.Close()
+			if len(opts.Files) != 1 || opts.Files[0] != next {
+				t.Errorf("getRestoreReaders left %d files, expected the file after the checkpoint files only", len(opts.Files))
+			}
+			expectContent := func(r io.Reader, want string) {
+				t.Helper()
+				if got, err := io.ReadAll(r); err != nil || string(got) != want {
+					t.Errorf("read (%q, %v), want %q", got, err, want)
+				}
+			}
+			expectContent(stateFile, "state")
+			if (pagesMetadata != nil) != havePagesFile || (pagesFile != nil) != havePagesFile {
+				t.Fatalf("pages readers (%v, %v), want them only with a pages file", pagesMetadata != nil, pagesFile != nil)
+			}
+			if havePagesFile {
+				defer pagesMetadata.Close()
+				defer pagesFile.Close()
+				expectContent(pagesMetadata, "metadata")
+			}
+		})
+	}
+}
+
+// TestCheckpointGoferRestoreReaderTakesItsFile checks that the reader of a
+// checkpoint gofer takes one file from the front of the `Restore` files, and
+// leaves the file that follows.
+func TestCheckpointGoferRestoreReaderTakesItsFile(t *testing.T) {
+	dir := t.TempDir()
+	var files []*os.File
+	for _, name := range []string{"not a socket", "next"} {
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("cannot create %s: %v", name, err)
+		}
+		defer f.Close()
+		files = append(files, f)
+	}
+	opts := sentryapi.RestoreOpts{UseCheckpointGofer: true}
+	opts.Files = files
+	if _, _, _, err := getRestoreReaders(&opts, 1 /* cpus */); err == nil {
+		t.Fatalf("getRestoreReaders succeeded with a file that is not a socket")
+	}
+	if len(opts.Files) != 1 || opts.Files[0] != files[1] {
+		t.Errorf("getRestoreReaders left %d files, expected the file after the checkpoint gofer socket only", len(opts.Files))
+	}
+}
+
+// TestRestoreTakesFDParkingSocket checks that `Restore` takes the FD parking
+// socket out of its files, even if the restore later fails.
+func TestRestoreTakesFDParkingSocket(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("cannot create socket pair: %v", err)
+	}
+	state, err := os.CreateTemp(t.TempDir(), "state")
+	if err != nil {
+		t.Fatalf("cannot create state file: %v", err)
+	}
+	opts := sentryapi.RestoreOpts{HaveFDParkingSocket: true}
+	opts.Files = []*os.File{os.NewFile(uintptr(fds[0]), "socket"), state}
+	if err := l.ctrl.manager.Restore(&opts, nil); err == nil {
+		t.Fatalf("restoring from an empty state file succeeded")
+	}
+	if len(opts.Files) != 0 {
+		t.Errorf("Restore left %d files, expected it to take the socket and the state file", len(opts.Files))
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("cannot create pipe: %v", err)
+	}
+	defer r.Close()
+	l.parkedFDs.add(int(w.Fd()))
+	w.Close()
+	l.parkedFDs.send()
+	expectOpen(t, r)
+	unix.Close(fds[1])
+	expectEOF(t, r)
 }
