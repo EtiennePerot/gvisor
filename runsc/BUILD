@@ -1,3 +1,4 @@
+load("//external/tools/plugin-stack:defs.bzl", "plugin_build")
 load("//tools:defs.bzl", "go_binary", "go_cov", "go_test")
 load("//tools:deps.bzl", "deps_test")
 
@@ -31,6 +32,16 @@ go_binary(
         "//runsc/coretagprime",
         "//runsc/version",
     ],
+)
+
+plugin_build(
+    name = "runsc-plugin-stack-build",
+    srcs = [":runsc-plugin-stack"],
+    tags = [
+        "manual",
+        "network_plugins",
+    ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 go_binary(

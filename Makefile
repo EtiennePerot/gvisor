@@ -240,7 +240,7 @@ runsc: ## Builds the runsc binary.
 .PHONY: runsc
 
 runsc-plugin-stack:
-	@$(call build,-c opt $(PLUGIN_STACK_FLAGS) //runsc:runsc-plugin-stack)
+	@$(call build,//runsc:runsc-plugin-stack-build)
 .PHONY: runsc-plugin-stack
 
 debian: ## Builds the debian packages.
