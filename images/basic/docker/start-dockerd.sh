@@ -55,9 +55,8 @@ fi
 dev=$(ip route show default | sed 's/.*\sdev\s\(\S*\)\s.*$/\1/')
 addr=$(ip addr show dev "$dev"  | grep -w inet | sed 's/^\s*inet\s\(\S*\)\/.*$/\1/')
 
-# TODO(gvisor.dev/issues/14011): until we investigate/fix gVisor's handling of
-# forwarding fragmented packets, match the host MTU in nested dockerd to make
-# it more reliable.
+# Match the host MTU in nested dockerd, so that packets forwarded between the
+# nested bridge and the host interface fit both without fragmentation.
 mtu=$(ip -o link show dev "$dev" | sed -n 's/.*mtu \([0-9]*\).*/\1/p')
 
 IPTABLES="iptables"
