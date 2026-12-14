@@ -418,6 +418,27 @@ TEST_F(AIOTest, MremapExpansion) {
   dst.release();
 }
 
+// Tests that mremap cannot create a second mapping of an AIO context.
+TEST_F(AIOTest, MremapCopy) {
+  // Setup a context that is 128 entries deep.
+  ASSERT_THAT(SetupContext(128), SyscallSucceeds());
+  const size_t ctx_size =
+      ASSERT_NO_ERRNO_AND_VALUE(VmaSizeAt(reinterpret_cast<uintptr_t>(ctx_)));
+
+  // An old size of 0 requests a second mapping of the same pages.
+  EXPECT_THAT(
+      Mremap(reinterpret_cast<void*>(ctx_), 0, ctx_size, MREMAP_MAYMOVE, 0),
+      PosixErrorIs(EFAULT, _));
+
+  // The context is still at the same address.
+  struct iocb cb = CreateCallback();
+  struct iocb* cbs[1] = {&cb};
+  ASSERT_THAT(Submit(1, cbs), SyscallSucceedsWithValue(1));
+  struct io_event events[1];
+  ASSERT_THAT(GetEvents(1, 1, events, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(events[0].res, strlen(kData));
+}
+
 // Tests that AIO calls fail if context's address is inaccessible.
 TEST_F(AIOTest, Mprotect) {
   // Setup a context that is 128 entries deep.
