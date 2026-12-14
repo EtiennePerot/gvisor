@@ -24,7 +24,46 @@ import (
 
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 )
+
+func TestSharedBufferViewInHeadBlock(t *testing.T) {
+	backing := make([]byte, 4096)
+	var sb sharedBuffer
+	sb.init(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(backing)))
+
+	const n = 64
+	view, err := sb.view(n)
+	if err != nil {
+		t.Fatalf("view(%d) failed: %v", n, err)
+	}
+	// The view is the shared memory, not a copy.
+	view[3] = 0xaa
+	if backing[3] != 0xaa {
+		t.Errorf("write to view is not visible in shared memory")
+	}
+}
+
+func TestSharedBufferViewAcrossBlocks(t *testing.T) {
+	first := make([]byte, 16)
+	second := make([]byte, 112)
+	first[1] = 0x11
+	second[1] = 0x22
+	var sb sharedBuffer
+	sb.init(safemem.BlockSeqFromSlice([]safemem.Block{
+		safemem.BlockFromSafeSlice(first),
+		safemem.BlockFromSafeSlice(second),
+	}))
+
+	const n = 64
+	view, err := sb.view(n)
+	if err != nil {
+		t.Fatalf("view(%d) failed: %v", n, err)
+	}
+	if view[1] != 0x11 || view[len(first)+1] != 0x22 {
+		t.Errorf("view does not contain the bytes of both blocks")
+	}
+}
 
 func TestRoundUpPowerOfTwo(t *testing.T) {
 	tests := []struct {

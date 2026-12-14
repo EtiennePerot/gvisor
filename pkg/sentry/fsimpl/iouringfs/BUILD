@@ -39,5 +39,6 @@ go_test(
     deps = [
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
+        "//pkg/safemem",
     ],
 )
