@@ -29,8 +29,6 @@ SECTIONS
                 . = ALIGN(32);
                 *(.got*)
                 . = ALIGN(32);
-                *(.debug*)
-                . = ALIGN(32);
         } =0x00000000,
 
         /DISCARD/ : {

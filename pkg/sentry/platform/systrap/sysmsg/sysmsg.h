@@ -129,12 +129,12 @@ extern uint64_t __export_page_size;
 #define MSG_OFFSET_FROM_START \
   (__export_per_thread_mem_size - __export_page_size)
 #else
-#ifndef PAGE_SIZE
-#define PAGE_SIZE 4096
-#endif
+// The AMD64 Sentry uses a fixed 4 KiB page size for the per-thread layout.
+// Use an unsigned long for the address masks derived from the page size.
+#define SYSMSG_PAGE_SIZE 4096UL
 
-#define PER_THREAD_MEM_SIZE (8 * PAGE_SIZE)
-#define MSG_OFFSET_FROM_START (PER_THREAD_MEM_SIZE - PAGE_SIZE)
+#define PER_THREAD_MEM_SIZE (8 * SYSMSG_PAGE_SIZE)
+#define MSG_OFFSET_FROM_START (PER_THREAD_MEM_SIZE - SYSMSG_PAGE_SIZE)
 #endif
 
 // The spinning queue memory region is one page long, so the spinning queue
