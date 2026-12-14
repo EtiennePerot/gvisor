@@ -516,6 +516,14 @@ func testSymlink(ctx context.Context, t *testing.T, tester Tester, root lisafs.C
 	} else if gotTarget != target {
 		t.Errorf("readlink return incorrect target: expected %q, got %q", target, gotTarget)
 	}
+
+	unlinkFile(ctx, t, root, name, false)
+	if gotTarget, err := link.ReadLinkAt(ctx); err != unix.EINVAL {
+		t.Errorf("ReadLinkAt on deleted symlink returned (%q, %v), want EINVAL", gotTarget, err)
+	}
+	if xattrs, err := link.ListXattr(ctx, 128); err != unix.EINVAL {
+		t.Errorf("ListXattr on deleted symlink returned (%v, %v), want EINVAL", xattrs, err)
+	}
 }
 
 func testHardLink(ctx context.Context, t *testing.T, tester Tester, root lisafs.ClientFD) {
