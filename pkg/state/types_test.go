@@ -18,12 +18,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
+
+	"gvisor.dev/gvisor/pkg/state/wire"
 )
 
 func init() {
 	registerBinary((*binaryFailure)(nil))
+	Register((*zeroArrayHook)(nil))
 }
 
 var errBinary = errors.New("binary codec failed")
@@ -106,5 +110,70 @@ func TestLazyValidation(t *testing.T) {
 	_, err := Save(t.Context(), &buf, &duplicateFieldType{})
 	if err == nil || !strings.Contains(err.Error(), "duplicate field") {
 		t.Fatalf("Save = %v, want duplicate field error", err)
+	}
+}
+
+func TestZeroWireRepresentations(t *testing.T) {
+	for _, tc := range []struct {
+		ptr  any
+		full wire.Object
+	}{
+		{new(bool), wire.Bool(false)},
+		{new(int64), wire.Int(0)},
+		{new(uint32), wire.Uint(0)},
+		{new(float32), wire.Float32(0)},
+		{new(float64), wire.Float64(0)},
+		{new(complex64), (*wire.Complex64)(nil)},
+		{new(complex128), (*wire.Complex128)(nil)},
+		{new(string), (*wire.String)(nil)},
+		{new(*int), (*wire.Ref)(nil)},
+		{new([]int), (*wire.Slice)(nil)},
+		{new(map[int]int), (*wire.Ref)(nil)},
+		{new(any), (*wire.Interface)(nil)},
+		{new([2]int), (*wire.Array)(nil)},
+		{new([1][1]int), (*wire.Array)(nil)},
+	} {
+		v := reflect.ValueOf(tc.ptr).Elem()
+		t.Run(v.Type().String(), func(t *testing.T) {
+			var es encodeState
+			var got wire.Object
+			es.encodeObject(v, encodeDefault, &got)
+			if _, ok := got.(wire.Nil); !ok {
+				t.Errorf("default encoding: got %T, want wire.Nil", got)
+			}
+			es.encodeObject(v, encodeAsValue, &got)
+			if reflect.TypeOf(got) != reflect.TypeOf(tc.full) {
+				t.Errorf("full-value encoding: got %T, want %T", got, tc.full)
+			}
+		})
+	}
+}
+
+type zeroArrayHook struct {
+	value int64
+}
+
+func (*zeroArrayHook) StateTypeName() string                   { return "state.zeroArrayHook" }
+func (*zeroArrayHook) StateFields() []string                   { return []string{"value"} }
+func (*zeroArrayHook) StateSave(s Sink)                        { s.SaveValue(0, int64(7)) }
+func (h *zeroArrayHook) StateLoad(_ context.Context, s Source) { s.Load(0, &h.value) }
+
+func TestZeroArrayStructHook(t *testing.T) {
+	prev := GraphEngineEnabled()
+	EnableGraphEngine(false)
+	defer EnableGraphEngine(prev)
+
+	var root, restored [2][1]zeroArrayHook
+	var saved bytes.Buffer
+	if _, err := Save(t.Context(), &saved, &root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(t.Context(), &saved, &restored); err != nil {
+		t.Fatal(err)
+	}
+	for i, elem := range restored {
+		if got := elem[0].value; got != 7 {
+			t.Errorf("element [%d][0] = %d, want 7 from StateSave", i, got)
+		}
 	}
 }
