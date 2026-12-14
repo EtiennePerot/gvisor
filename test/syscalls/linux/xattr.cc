@@ -20,6 +20,7 @@
 #include <sched.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -42,6 +43,7 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
+#include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -931,6 +933,57 @@ TEST_F(XattrTest, TrustedNamespaceWithCapSysAdminInNewUserns) {
   // setxattr_in_new_userns() exits with 0 only if it sees an EPERM.
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << "status = " << status;
+}
+
+TEST_F(XattrTest, XattrOnReadOnlyMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // gVisor tmpfs and FUSE do not check mount writability on xattr writes.
+  SKIP_IF(IsRunningOnGvisor() &&
+          (ASSERT_NO_ERRNO_AND_VALUE(IsTmpfs(test_file_name_)) ||
+           absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) == "TRUE"));
+
+  TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  TempPath link = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateSymlinkTo(dir.path(), test_file_name_));
+
+  const std::string existing_val = "existing";
+  ASSERT_THAT(setxattr(file.path().c_str(), "user.test", existing_val.data(),
+                       existing_val.size(), /*flags=*/0),
+              SyscallSucceeds());
+
+  auto unmount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(dir.path(), dir.path(), "", MS_BIND, "", MNT_DETACH));
+  ASSERT_THAT(
+      mount(nullptr, dir.path().c_str(), nullptr,
+            MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            nullptr),
+      SyscallSucceeds());
+
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  for (const char* attr : {"user.test", "test"}) {
+    EXPECT_THAT(setxattr(file.path().c_str(), attr, "v", 1, /*flags=*/0),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(removexattr(file.path().c_str(), attr),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(fsetxattr(fd.get(), attr, "v", 1, /*flags=*/0),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(fremovexattr(fd.get(), attr), SyscallFailsWithErrno(EROFS));
+  }
+  char buf[32] = {};
+  EXPECT_THAT(getxattr(file.path().c_str(), "user.test", buf, sizeof(buf)),
+              SyscallSucceedsWithValue(existing_val.size()));
+  EXPECT_EQ(std::string(buf, existing_val.size()), existing_val);
+
+  // Symlink on the RO mount: l*xattr fails with EROFS, while following to the
+  // RW mount succeeds.
+  EXPECT_THAT(lsetxattr(link.path().c_str(), "test", nullptr, 0, /*flags=*/0),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(lremovexattr(link.path().c_str(), "test"),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(setxattr(link.path().c_str(), "user.test", "v", 1, /*flags=*/0),
+              SyscallSucceeds());
+  EXPECT_THAT(removexattr(link.path().c_str(), "user.test"), SyscallSucceeds());
 }
 
 }  // namespace

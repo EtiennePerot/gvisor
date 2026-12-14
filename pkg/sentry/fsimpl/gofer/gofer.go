@@ -2356,7 +2356,11 @@ func (d *dentry) getXattr(ctx context.Context, creds *auth.Credentials, opts *vf
 }
 
 // +checklocksread:d.inode.fs.renameMu
-func (d *dentry) setXattr(ctx context.Context, creds *auth.Credentials, opts *vfs.SetXattrOptions) error {
+func (d *dentry) setXattr(ctx context.Context, creds *auth.Credentials, opts *vfs.SetXattrOptions, mnt *vfs.Mount) error {
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
 	if d.inode.isSynthetic() {
 		return linuxerr.EPERM
 	}
@@ -2375,7 +2379,11 @@ func (d *dentry) setXattr(ctx context.Context, creds *auth.Credentials, opts *vf
 }
 
 // +checklocksread:d.inode.fs.renameMu
-func (d *dentry) removeXattr(ctx context.Context, creds *auth.Credentials, name string) error {
+func (d *dentry) removeXattr(ctx context.Context, creds *auth.Credentials, name string, mnt *vfs.Mount) error {
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
 	if d.inode.isSynthetic() {
 		return linuxerr.EPERM
 	}
@@ -2714,7 +2722,7 @@ func (fd *fileDescription) SetXattr(ctx context.Context, opts vfs.SetXattrOption
 	d := fd.dentry()
 	d.inode.fs.renameMu.RLock()
 	defer d.inode.fs.renameMu.RUnlock()
-	return d.setXattr(ctx, auth.CredentialsFromContext(ctx), &opts)
+	return d.setXattr(ctx, auth.CredentialsFromContext(ctx), &opts, fd.vfsfd.Mount())
 }
 
 // RemoveXattr implements vfs.FileDescriptionImpl.RemoveXattr.
@@ -2722,7 +2730,7 @@ func (fd *fileDescription) RemoveXattr(ctx context.Context, name string) error {
 	d := fd.dentry()
 	d.inode.fs.renameMu.RLock()
 	defer d.inode.fs.renameMu.RUnlock()
-	return d.removeXattr(ctx, auth.CredentialsFromContext(ctx), name)
+	return d.removeXattr(ctx, auth.CredentialsFromContext(ctx), name, fd.vfsfd.Mount())
 }
 
 // LockBSD implements vfs.FileDescriptionImpl.LockBSD.
