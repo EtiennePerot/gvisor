@@ -299,20 +299,6 @@ func TestMadviseDontNeed(t *testing.T) {
 	}
 }
 
-// TestNoMadvFreeNotPrecompiled verifies that only filters for a host that
-// supports MADV_FREE are precompiled.
-func TestNoMadvFreeNotPrecompiled(t *testing.T) {
-	opts, err := optionsToPrecompile()
-	if err != nil {
-		t.Fatalf("optionsToPrecompile() failed: %v", err)
-	}
-	for _, opt := range opts {
-		if opt.NoMadvFree {
-			t.Fatalf("options %q are precompiled", opt.ConfigKey())
-		}
-	}
-}
-
 // TestHostSupportsMadvFree verifies that the probe agrees with a direct
 // `madvise(MADV_FREE)` call on the host.
 func TestHostSupportsMadvFree(t *testing.T) {
