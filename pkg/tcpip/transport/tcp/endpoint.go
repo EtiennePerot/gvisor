@@ -3299,7 +3299,7 @@ func (e *Endpoint) maxReceiveBufferSize() int {
 	var rs tcpip.TCPReceiveBufferSizeRangeOption
 	if err := e.stack.TransportProtocolOption(ProtocolNumber, &rs); err != nil {
 		// As a fallback return the hardcoded max buffer size.
-		return MaxBufferSize
+		return MaxReceiveBufferSize
 	}
 	return rs.Max
 }

@@ -24,11 +24,13 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 )
@@ -105,6 +107,38 @@ func waitForStatIncrement(t *testing.T, name string, stat *tcpip.StatCounter, ba
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s to increment from %d (got %d)", name, baseline, stat.Value())
+}
+
+func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
+	defer func(mem uint64) { usage.MaximumTotalMemoryBytes = mem }(usage.MaximumTotalMemoryBytes)
+	for _, tc := range []struct {
+		mem  uint64
+		want int
+	}{
+		{mem: 0, want: tcp.MaxReceiveBufferSize},
+		{mem: 256 << 20, want: tcp.MaxBufferSize},
+		{mem: 1 << 30, want: 8 << 20},
+		{mem: 64 << 30, want: tcp.MaxReceiveBufferSize},
+	} {
+		usage.MaximumTotalMemoryBytes = tc.mem
+		creator := &sandboxNetstackCreator{
+			clock: tcpip.NewStdClock(),
+			uid:   &testUniqueIDProvider{},
+		}
+		inetStack, err := creator.CreateStack()
+		if err != nil {
+			t.Fatalf("CreateStack(): %v", err)
+		}
+		s := inetStack.(*netstack.Stack).Stack
+		var opt tcpip.TCPReceiveBufferSizeRangeOption
+		if err := s.TransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			t.Fatalf("TransportProtocolOption(%d, &%T): %s", tcp.ProtocolNumber, opt, err)
+		}
+		s.Destroy()
+		if opt.Max != tc.want {
+			t.Errorf("with %d bytes of memory, receive buffer limit = %d, want %d", tc.mem, opt.Max, tc.want)
+		}
+	}
 }
 
 func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {

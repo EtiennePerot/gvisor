@@ -894,12 +894,6 @@ func New(args Args) (*Loader, error) {
 			return nil, fmt.Errorf("getting root credentials")
 		}
 	}
-	// Create root network namespace/stack.
-	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
-	if err != nil {
-		return nil, fmt.Errorf("creating network: %w", err)
-	}
-	args.StartupTimer.Reached("network stack created")
 
 	if args.TotalMem > 0 {
 		// Adjust the total memory returned by the Sentry so that applications that
@@ -908,6 +902,13 @@ func New(args Args) (*Loader, error) {
 		usage.MaximumTotalMemoryBytes = args.TotalMem
 		log.Infof("Setting total memory to %.2f GB", float64(args.TotalMem)/(1<<30))
 	}
+
+	// Create root network namespace/stack.
+	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
+	if err != nil {
+		return nil, fmt.Errorf("creating network: %w", err)
+	}
+	args.StartupTimer.Reached("network stack created")
 
 	cpufs := cpuid.HostFeatureSet()
 	if value, ok := args.Spec.Annotations[specutils.AnnotationCPUFeatures]; ok {
@@ -2586,6 +2587,19 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 		opt := tcpip.TCPModerateReceiveBufferOption(true)
 		if err := s.Stack.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
 			return nil, fmt.Errorf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, opt, opt, err)
+		}
+	}
+
+	// Like Linux's tcp_init(), limit receive buffers to 1/128 of memory, but
+	// not below the send buffer limit.
+	if mem := usage.MaximumTotalMemoryBytes; mem > 0 {
+		var opt tcpip.TCPReceiveBufferSizeRangeOption
+		if err := s.Stack.TransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			return nil, fmt.Errorf("TransportProtocolOption(%d, &%T): %s", tcp.ProtocolNumber, opt, err)
+		}
+		opt.Max = int(min(max(mem/128, tcp.MaxBufferSize), uint64(opt.Max)))
+		if err := s.Stack.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			return nil, fmt.Errorf("SetTransportProtocolOption(%d, &%#v): %s", tcp.ProtocolNumber, opt, err)
 		}
 	}
 

@@ -6153,6 +6153,14 @@ func TestDefaultBufferSizes(t *testing.T) {
 	checkSendBufferSize(t, ep, tcp.DefaultSendBufferSize)
 	checkRecvBufferSize(t, ep, tcp.DefaultReceiveBufferSize)
 
+	var rs tcpip.TCPReceiveBufferSizeRangeOption
+	if err := s.TransportProtocolOption(tcp.ProtocolNumber, &rs); err != nil {
+		t.Fatalf("TransportProtocolOption(%d, &%T): %s", tcp.ProtocolNumber, rs, err)
+	}
+	if got, want := rs.Max, 32<<20; got != want {
+		t.Errorf("got default receive buffer max = %d, want = %d", got, want)
+	}
+
 	// Change the default send buffer size.
 	{
 		opt := tcpip.TCPSendBufferSizeRangeOption{
