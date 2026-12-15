@@ -38,6 +38,7 @@ go_test(
     name = "testcluster_test",
     srcs = [
         "objects_test.go",
+        "testcluster_test.go",
     ],
     embed = [":testcluster"],
     deps = [

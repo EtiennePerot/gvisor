@@ -1038,14 +1038,18 @@ func (t *TestCluster) ExecRequestInClientPod(ctx context.Context, service *v13.S
 	return []byte(logs), nil
 }
 
-// SupportsPersistentVolumes returns whether the cluster supports persistent volumes.
+// SupportsPersistentVolumes returns whether the test runtime nodepool supports
+// persistent volumes.
 func (t *TestCluster) SupportsPersistentVolumes(ctx context.Context) (bool, error) {
-	clientNodePool, err := t.getNodePool(ctx, ClientNodepoolName)
+	testNodePool, err := t.getNodePool(ctx, TestRuntimeNodepoolName)
 	if err != nil {
-		return false, fmt.Errorf("failed to get client nodepool: %w", err)
+		return false, fmt.Errorf("failed to get test runtime nodepool: %w", err)
 	}
-	// Only virtual machines support persistent volumes currently.
-	return clientNodePool.spec.IsVirtual, nil
+	// Persistent-volume pods schedule on the test runtime nodepool, which may be
+	// bare metal even when the client nodepool uses virtual machines.
+	// Benchmarks request standard-rwo (PD Balanced) volumes, which bare-metal
+	// machines cannot attach; they only support Hyperdisk.
+	return testNodePool.spec.IsVirtual, nil
 }
 
 // CreatePersistentVolume creates a persistent volume.
