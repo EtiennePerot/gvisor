@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"runtime"
 	runtimedebug "runtime/debug"
@@ -2691,7 +2692,7 @@ func (c *sandboxNetstackCreator) createStack(loopbackUp bool) (inet.Stack, error
 		DeliverLinkPackets: true,
 		Disabled:           !loopbackUp,
 	}
-	var addrs []sentryapi.IPWithPrefix
+	var addrs []netip.Prefix
 	if loopbackUp {
 		addrs = link.Addresses
 	}

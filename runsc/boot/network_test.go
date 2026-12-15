@@ -142,9 +142,9 @@ func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
 }
 
 func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {
-	proxyIPv4 := netip.MustParseAddr("10.0.0.2")
-	proxyIPv6 := netip.MustParseAddr("fd00::2")
-	ethIPv4 := netip.MustParseAddr("192.168.1.2")
+	proxyIPv4 := netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	proxyIPv6 := netip.AddrFrom16([16]byte{0: 0xfd, 15: 0x2})
+	ethIPv4 := netip.AddrFrom4([4]byte{192, 168, 1, 2})
 	loopbackIPv4 := netip.AddrFrom4([4]byte{127, 0, 0, 11})
 	ethMAC := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
 	peerMAC := tcpip.LinkAddress([]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x02})
@@ -201,9 +201,9 @@ func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {
 					{
 						Name: "proxy",
 						MTU:  1500,
-						Addresses: []sentryapi.IPWithPrefix{
-							{Address: proxyIPv4.AsSlice(), PrefixLen: 24},
-							{Address: proxyIPv6.AsSlice(), PrefixLen: 64},
+						Addresses: []netip.Prefix{
+							netip.PrefixFrom(proxyIPv4, 24),
+							netip.PrefixFrom(proxyIPv6, 64),
 						},
 						NumChannels:   1,
 						IsPacket:      []bool{false},
@@ -214,8 +214,8 @@ func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {
 						Name:        "eth0",
 						MTU:         1500,
 						LinkAddress: ethMAC,
-						Addresses: []sentryapi.IPWithPrefix{
-							{Address: ethIPv4.AsSlice(), PrefixLen: 24},
+						Addresses: []netip.Prefix{
+							netip.PrefixFrom(ethIPv4, 24),
 						},
 						NumChannels:   1,
 						IsPacket:      []bool{false},

@@ -15,42 +15,39 @@
 package sentryapi
 
 import (
-	"fmt"
 	"net"
-	"strings"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/config"
 )
 
+func ipv4LoopbackPrefix(last byte) netip.Prefix {
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, last}), 8)
+}
+
 // DefaultLoopbackLink contains IP addresses and routes of "127.0.0.1/8" and
-// "::1/8" on "lo" interface.
+// "::1/128" on "lo" interface.
 var DefaultLoopbackLink = LoopbackLink{
 	Name: "lo",
-	Addresses: []IPWithPrefix{
-		{Address: net.IP("\x7f\x00\x00\x01"), PrefixLen: 8},
-		{Address: net.IPv6loopback, PrefixLen: 128},
+	Addresses: []netip.Prefix{
+		ipv4LoopbackPrefix(1),
+		netip.PrefixFrom(netip.IPv6Loopback(), 128),
 	},
 	Routes: []Route{
 		{
-			Destination: net.IPNet{
-				IP:   net.IPv4(0x7f, 0, 0, 0),
-				Mask: net.IPv4Mask(0xff, 0, 0, 0),
-			},
+			Destination: ipv4LoopbackPrefix(0),
 		},
 		{
-			Destination: net.IPNet{
-				IP:   net.IPv6loopback,
-				Mask: net.IPMask(strings.Repeat("\xff", net.IPv6len)),
-			},
+			Destination: netip.PrefixFrom(netip.IPv6Loopback(), 128),
 		},
 	},
 }
 
 // Route represents a route in the network stack.
 type Route struct {
-	Destination net.IPNet
-	Gateway     net.IP
+	Destination netip.Prefix
+	Gateway     netip.Addr
 	MTU         uint32
 }
 
@@ -62,7 +59,7 @@ type DefaultRoute struct {
 
 // Neighbor represents an ARP/NDP neighbor entry to be added to the stack.
 type Neighbor struct {
-	IP           net.IP
+	IP           netip.Addr
 	HardwareAddr net.HardwareAddr
 }
 
@@ -72,7 +69,7 @@ type FDBasedLink struct {
 	InterfaceIndex    int
 	MTU               int
 	Multicast         bool
-	Addresses         []IPWithPrefix
+	Addresses         []netip.Prefix
 	Routes            []Route
 	GSOMaxSize        uint32
 	GVisorGSOEnabled  bool
@@ -125,7 +122,7 @@ type XDPLink struct {
 	InterfaceIndex    int
 	MTU               int
 	Multicast         bool
-	Addresses         []IPWithPrefix
+	Addresses         []netip.Prefix
 	Routes            []Route
 	TXChecksumOffload bool
 	RXChecksumOffload bool
@@ -146,7 +143,7 @@ type XDPLink struct {
 type LoopbackLink struct {
 	Name      string
 	Multicast bool
-	Addresses []IPWithPrefix
+	Addresses []netip.Prefix
 	Routes    []Route
 	GVisorGRO bool
 }
@@ -205,20 +202,7 @@ type InitPluginStackArgs struct {
 	InitStr string
 }
 
-// IPWithPrefix is an address with its subnet prefix length.
-type IPWithPrefix struct {
-	// Address is a network address.
-	Address net.IP
-
-	// PrefixLen is the subnet prefix length.
-	PrefixLen int
-}
-
-func (ip IPWithPrefix) String() string {
-	return fmt.Sprintf("%s/%d", ip.Address, ip.PrefixLen)
-}
-
 // Empty returns true if route hasn't been set.
 func (r *Route) Empty() bool {
-	return r.Destination.IP == nil && r.Destination.Mask == nil && r.Gateway == nil
+	return !r.Destination.IsValid() && !r.Gateway.IsValid()
 }

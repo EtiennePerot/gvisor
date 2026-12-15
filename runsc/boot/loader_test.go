@@ -19,7 +19,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
-	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 
@@ -61,6 +62,10 @@ import (
 	fsgofer "gvisor.dev/gvisor/runsc/gofer/fs"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
+
+func ipv4LoopbackPrefix(last byte) netip.Prefix {
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, last}), 8)
+}
 
 // procSelfFD is passed as Args.ProcSelfFD to every loader created by tests.
 var procSelfFD int
@@ -885,15 +890,12 @@ func TestNetworkConfig(t *testing.T) {
 		LoopbackLinks: []sentryapi.LoopbackLink{
 			{
 				Name: "lo",
-				Addresses: []sentryapi.IPWithPrefix{
-					{Address: net.IP("\x7f\x00\x00\x01"), PrefixLen: 8},
+				Addresses: []netip.Prefix{
+					ipv4LoopbackPrefix(1),
 				},
 				Routes: []sentryapi.Route{
 					{
-						Destination: net.IPNet{
-							IP:   net.IP{127, 0, 0, 0},
-							Mask: net.IPMask{255, 0, 0, 0},
-						},
+						Destination: ipv4LoopbackPrefix(0),
 					},
 				},
 			},
@@ -906,7 +908,7 @@ func TestNetworkConfig(t *testing.T) {
 	if err := l.ctrl.manager.GetNetworkConfig(nil, &networkArgs); err != nil {
 		t.Errorf("error calling NetworkConfig: %v", err)
 	}
-	if diff := cmp.Diff(networkArgs.LoopbackLinks, args.LoopbackLinks); diff != "" {
+	if diff := cmp.Diff(args.LoopbackLinks, networkArgs.LoopbackLinks, cmpopts.EquateComparable(netip.Prefix{}, netip.Addr{})); diff != "" {
 		t.Errorf("Network config content mismatch (-want +got):\n%s", diff)
 	}
 }
