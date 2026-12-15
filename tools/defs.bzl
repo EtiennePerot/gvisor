@@ -119,7 +119,7 @@ def freestanding_cc_binary(name, out, features = [], libc_headers = False, visib
         **kwargs,
     )
 
-def go_binary(name, nogo = True, pure = None, static = False, x_defs = None, **kwargs):
+def go_binary(name, nogo = True, pure = None, static = False, x_defs = None, static_gomaxprocs = 0, **kwargs):
     """Wraps the standard go_binary.
 
     Args:
@@ -128,6 +128,9 @@ def go_binary(name, nogo = True, pure = None, static = False, x_defs = None, **k
       pure: disable cgo if True, require cgo if False, or use the default.
       static: build a static binary.
       x_defs: additional linker definitions.
+      static_gomaxprocs: if not zero, the binary starts with this GOMAXPROCS,
+          unless the GOMAXPROCS environment variable is set. The Go runtime
+          skips looking up the cgroup CPU limit either way.
       **kwargs: standard go_binary arguments.
     """
     if pure != None:
@@ -136,6 +139,7 @@ def go_binary(name, nogo = True, pure = None, static = False, x_defs = None, **k
         name = name,
         static = static,
         x_defs = x_defs,
+        static_gomaxprocs = static_gomaxprocs,
         **kwargs,
     )
     if nogo:
