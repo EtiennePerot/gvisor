@@ -162,8 +162,8 @@ func TestDataASUpdates(t *testing.T) {
 
 // TestMRemapCopyOntoSource checks mremap(addr, 0, n, MREMAP_MAYMOVE |
 // MREMAP_FIXED, addr): unmapping the destination removes the source vma, so
-// MRemap must fail with EFAULT. Linux returns EFAULT here for shared mappings;
-// for private mappings it returns EINVAL from mm/mremap.c:check_prep_vma().
+// MRemap must fail with EFAULT. The mapping is shared, because a private
+// mapping cannot be copied.
 func TestMRemapCopyOntoSource(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -186,7 +186,6 @@ func TestMRemapCopyOntoSource(t *testing.T) {
 
 			addr, err := mm.MMap(ctx, memmap.MMapOpts{
 				Length:   pageSize,
-				Private:  true,
 				Perms:    hostarch.ReadWrite,
 				MaxPerms: hostarch.AnyAccess,
 			})
@@ -202,6 +201,36 @@ func TestMRemapCopyOntoSource(t *testing.T) {
 				t.Errorf("MRemap got (%#x, %v), want (_, EFAULT)", newAddr, err)
 			}
 		})
+	}
+}
+
+// TestMRemapCopyPrivateOntoSource checks that a copy of a private mapping
+// fails with EINVAL before the destination is unmapped.
+func TestMRemapCopyPrivateOntoSource(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+
+	newAddr, err := mm.MRemap(ctx, addr, 0, pageSize, MRemapOpts{
+		Move:    MRemapMustMove,
+		NewAddr: addr,
+	})
+	if !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("MRemap got (%#x, %v), want (_, EINVAL)", newAddr, err)
+	}
+	ar, _ := addr.ToRange(pageSize)
+	if got := mm.VirtualMemorySizeRange(ar); got != pageSize {
+		t.Errorf("%d bytes are mapped at the source after MRemap failed, want %d", got, pageSize)
 	}
 }
 
