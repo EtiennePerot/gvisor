@@ -47,8 +47,7 @@ build:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:
 test:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false
 
 # Build with the runtime lock-order checker (the "lockdep" go build tag).
-build:lockdep --define=lockdep=true
-test:lockdep --define=lockdep=true
+build:lockdep --//tools:enable_lockdep
 
 build --@io_bazel_rules_go//go/config:pure
 test --@io_bazel_rules_go//go/config:pure
