@@ -478,27 +478,37 @@ func checkCgroupConfinement(t *testing.T, sandboxPID, root int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selfDir, err := pidCgroupPath(os.Getpid(), controller)
+	// Moving the test process can leave its original service cgroup empty.
+	// Run the probe in a child so the original cgroup stays populated.
+	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	self := []byte(strconv.Itoa(os.Getpid()))
-	if err := os.WriteFile(filepath.Join(sandboxDir, "cgroup.procs"), self, 0); err != nil {
-		t.Fatalf("Joining the sandbox's cgroup %s: %v", sandboxDir, err)
+	cmd := exec.Command(exe, deviceCgroupProbe, sandboxDir, filepath.Join(t.TempDir(), "full"))
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Errorf("Checking the sandbox's device cgroup: %v\n%s", err, output)
+	} else if len(output) != 0 {
+		t.Logf("%s", output)
 	}
-	defer func() {
-		if err := os.WriteFile(filepath.Join(selfDir, "cgroup.procs"), self, 0); err != nil {
-			t.Fatalf("Leaving the sandbox's cgroup: %v", err)
-		}
-	}()
+}
+
+const deviceCgroupProbe = "probe-device-cgroup"
+
+func probeDeviceCgroup(dir, path string) error {
+	self := []byte(strconv.Itoa(os.Getpid()))
+	if err := os.WriteFile(filepath.Join(dir, "cgroup.procs"), self, 0); err != nil {
+		return fmt.Errorf("joining the sandbox's cgroup %s: %w", dir, err)
+	}
+
+	var problems []error
 	if f, err := os.Open("/dev/null"); err != nil {
-		t.Errorf("The sandbox's cgroup denies /dev/null: %v", err)
+		problems = append(problems, fmt.Errorf("the sandbox's cgroup denies /dev/null: %w", err))
 	} else {
 		f.Close()
 	}
-	path := filepath.Join(t.TempDir(), "full")
 	if err := unix.Mknod(path, unix.S_IFCHR|0600, int(unix.Mkdev(1, 7))); !errors.Is(err, unix.EPERM) {
-		t.Errorf("mknod of /dev/full in the sandbox's cgroup: got %v, want %v", err, unix.EPERM)
+		problems = append(problems, fmt.Errorf("mknod of /dev/full in the sandbox's cgroup: got %v, want %s", err, unix.EPERM))
 	}
 	for _, flags := range []int{unix.O_RDONLY, unix.O_WRONLY} {
 		fd, err := unix.Open("/dev/cpu_dma_latency", flags|unix.O_CLOEXEC, 0)
@@ -506,13 +516,14 @@ func checkCgroupConfinement(t *testing.T, sandboxPID, root int) {
 			unix.Close(fd)
 		}
 		if errors.Is(err, unix.ENOENT) {
-			t.Logf("/dev/cpu_dma_latency does not exist; not checking it")
+			fmt.Fprintln(os.Stderr, "/dev/cpu_dma_latency does not exist; not checking it")
 			break
 		}
 		if !errors.Is(err, unix.EPERM) {
-			t.Errorf("open(/dev/cpu_dma_latency, %#x) in the sandbox's cgroup: got %v, want %v", flags, err, unix.EPERM)
+			problems = append(problems, fmt.Errorf("open(/dev/cpu_dma_latency, %#x) in the sandbox's cgroup: got %v, want %s", flags, err, unix.EPERM))
 		}
 	}
+	return errors.Join(problems...)
 }
 
 // checkCgroupNamespaceRoot requires that the cgroup namespace of the process is

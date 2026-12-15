@@ -30,6 +30,14 @@ import (
 // supported docker version, required capabilities, and configures the executable
 // path for runsc.
 func TestMain(m *testing.M) {
+	if len(os.Args) == 4 && os.Args[1] == deviceCgroupProbe {
+		if err := probeDeviceCgroup(os.Args[2], os.Args[3]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	config.RegisterFlags(flag.CommandLine)
 	if !flag.CommandLine.Parsed() {
 		flag.Parse()
