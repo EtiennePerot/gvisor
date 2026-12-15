@@ -427,6 +427,10 @@ func TestSubDirPath(t *testing.T) {
 
 // TestParseFlags tests the parsing of bwrap flags.
 func TestParseFlags(t *testing.T) {
+	t.Setenv("GOMAXPROCS", "")
+	if err := os.Unsetenv("GOMAXPROCS"); err != nil {
+		t.Fatal(err)
+	}
 	// mntSrc is a host directory for --bind and --ro-bind sources.
 	mntSrc := t.TempDir()
 	// rootBind is the mount --ro-bind / / produces.

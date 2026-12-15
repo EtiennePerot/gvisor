@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -192,7 +193,7 @@ func (c *Do) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spe
 		Process: &specs.Process{
 			Cwd:          absCwd,
 			Args:         f.Args(),
-			Env:          os.Environ(),
+			Env:          slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") }),
 			Capabilities: specutils.AllCapabilities(),
 			Terminal:     console.StdioIsPty(),
 		},

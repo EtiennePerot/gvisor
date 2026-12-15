@@ -16,6 +16,7 @@ package container
 
 import (
 	"bytes"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -48,6 +49,7 @@ func BenchmarkRunscDo(b *testing.B) {
 			var samples []time.Duration
 			for i := 0; i < b.N; i++ {
 				cmd := exec.Command(specutils.ExePath, args...)
+				cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
 				var out bytes.Buffer
 				cmd.Stdout = &out
 				cmd.Stderr = &out

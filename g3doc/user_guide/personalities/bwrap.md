@@ -173,8 +173,8 @@ NET_ADMIN` leaves the sandbox with exactly one capability.
 
 ### Environment Variables
 
-The sandbox inherits the host environment, and the personality adds nothing of
-its own to it.
+The sandbox inherits the host environment except `GOMAXPROCS`, and the
+personality adds nothing of its own to it.
 
 <!-- mdformat off(no multiline table support in Kramdown) -->
 

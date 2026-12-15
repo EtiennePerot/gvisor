@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -450,7 +451,7 @@ func (s *Sandbox) relaySignals(ctx context.Context, pidFile string) func() {
 			return
 		}
 		killArgs := []string{"--root", s.rootState, "kill", "--pid", strconv.Itoa(pid), s.id, strconv.Itoa(int(sig))}
-		if err := exec.CommandContext(ctx, s.runscPath, killArgs...).Run(); err != nil {
+		if err := runscCommand(ctx, s.runscPath, killArgs...).Run(); err != nil {
 			log.Warningf("failed to forward signal %d to sandbox %s: %v", sig, s.id, err)
 		}
 	})
@@ -463,6 +464,15 @@ func readPidFile(path string) (int, error) {
 		return 0, err
 	}
 	return strconv.Atoi(strings.TrimSpace(string(b)))
+}
+
+// runscCommand returns a command that runs `runscPath` with `args` and
+// `GOMAXPROCS=2`.
+func runscCommand(ctx context.Context, runscPath string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, runscPath, args...)
+	env := slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") })
+	cmd.Env = append(env, "GOMAXPROCS=2")
+	return cmd
 }
 
 // New creates a new sandbox.
@@ -608,7 +618,7 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 		args = append(args, runFlags...)
 		args = append(args, "--bundle", sb.bundleDir, "--detach", sb.id)
 	}
-	cmd := exec.CommandContext(ctx, sb.runscPath, args...)
+	cmd := runscCommand(ctx, sb.runscPath, args...)
 	// Capture runsc standard error output for diagnostic errors on launch failure.
 	var errFile *os.File
 	if f, err := os.CreateTemp("", "runsc-stderr-*"); err == nil {
@@ -739,7 +749,7 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string, opts ...ExecOption) (
 		args = append(args, "--new-pidns")
 	}
 	args = append(append(args, s.id), options.args...)
-	cmd := exec.CommandContext(ctx, s.runscPath, args...)
+	cmd := runscCommand(ctx, s.runscPath, args...)
 	cmd.Stdin = options.stdin
 	var stdout, stderr bytes.Buffer
 	if cmd.Stdout = options.stdout; cmd.Stdout == nil {
@@ -777,11 +787,11 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string, opts ...ExecOption) (
 // Close kills the sandbox processes and cleans up after it.
 func (s *Sandbox) Close(ctx context.Context) error {
 	killArgs := []string{"--root", s.rootState, "kill", s.id, "SIGKILL"}
-	_ = exec.CommandContext(ctx, s.runscPath, killArgs...).Run()
+	_ = runscCommand(ctx, s.runscPath, killArgs...).Run()
 
 	var errs []error
 	deleteArgs := []string{"--root", s.rootState, "delete", "--force", s.id}
-	if err := exec.CommandContext(ctx, s.runscPath, deleteArgs...).Run(); err != nil {
+	if err := runscCommand(ctx, s.runscPath, deleteArgs...).Run(); err != nil {
 		errs = append(errs, fmt.Errorf("failed to clean up sandbox state: %v", err))
 	}
 
@@ -891,7 +901,7 @@ func (s *Sandbox) snapshotRootfsTar(ctx context.Context, snapshotID SnapshotID, 
 	tarFile.Close()
 	defer os.Remove(tarPath)
 
-	cmd := exec.CommandContext(ctx, s.runscPath, "--root", s.rootState, "tar", "rootfs-upper", "--file", tarPath, s.id)
+	cmd := runscCommand(ctx, s.runscPath, "--root", s.rootState, "tar", "rootfs-upper", "--file", tarPath, s.id)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

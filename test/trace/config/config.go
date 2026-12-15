@@ -54,6 +54,7 @@ func (b *Builder) WriteInitConfig(w io.Writer) error {
 // fields.
 func (b *Builder) LoadAllPoints(runscPath string) error {
 	cmd := exec.Command(runscPath, "trace", "metadata")
+	cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {

@@ -100,6 +100,11 @@ class Mount:
     )
 
 
+def _runsc_env() -> Dict[str, str]:
+  """Returns the environment for `runsc` commands."""
+  return {**os.environ, "GOMAXPROCS": "2"}
+
+
 def _normalize_env(
     env: Optional[Union[List[str], Dict[str, str]]],
     base_env: Optional[Dict[str, str]] = None,
@@ -412,6 +417,7 @@ class Sandbox:
         with open(stderr_path, "w+b") as stderr_file:
           subprocess.run(
               [self._runsc_path] + args,
+              env=_runsc_env(),
               check=True,
               stdout=subprocess.DEVNULL,
               stderr=stderr_file,
@@ -605,6 +611,7 @@ class Sandbox:
     try:
       result = subprocess.run(
           [self._runsc_path] + runsc_args,
+          env=_runsc_env(),
           capture_output=True,
           text=True,
           check=True,
@@ -625,12 +632,18 @@ class Sandbox:
     if self._state_dir:
       kill_args = ["--root", self._state_dir, "kill", self._id, "SIGKILL"]
       subprocess.run(
-          [self._runsc_path] + kill_args, capture_output=True, check=False
+          [self._runsc_path] + kill_args,
+          env=_runsc_env(),
+          capture_output=True,
+          check=False,
       )
 
       delete_args = ["--root", self._state_dir, "delete", "--force", self._id]
       delete_result = subprocess.run(
-          [self._runsc_path] + delete_args, capture_output=True, check=False
+          [self._runsc_path] + delete_args,
+          env=_runsc_env(),
+          capture_output=True,
+          check=False,
       )
       if delete_result.returncode != 0:
         # We might want to log this, but we continue cleanup anyway.
