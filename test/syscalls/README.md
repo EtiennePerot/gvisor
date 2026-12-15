@@ -123,10 +123,9 @@ that same functionality, otherwise the class should be test local.
 
 ## Save/Restore support in tests
 
-gVisor supports save/restore, and our syscall tests are written in a way to
-enable saving/restoring at certain points. Hence, there are calls to
-`MaybeSave`, and certain tests that should not trigger saves are named with
-`NoSave`.
+Syscall tests call `MaybeSave` at points where a checkpoint can be taken.
+To prevent checkpoints during part of a test, keep a scoped
+`DisableSave` instance from `test/util/save_util.h` alive for that part.
 
 On a Linux host that supports the systrap tests, select either checkpoint suite
 by name or run both in one invocation:
