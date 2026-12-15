@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -1231,6 +1232,10 @@ var ignoredEnvRegExp = regexp.MustCompile(`^(RUNSC_(START|REEXEC)_TIME_NANOS=\d+
 
 const envGOMAXPROCSPrefix = "GOMAXPROCS="
 
+// sentryBootstrapGOMAXPROCS must match the constant of the same name in
+// runsc/sandbox/sandbox.go.
+const sentryBootstrapGOMAXPROCS = 8
+
 // EnvGOMAXPROCSFromCPUNum is the normalized `Attrs.Environ` entry for
 // `GOMAXPROCS`.
 const EnvGOMAXPROCSFromCPUNum = envGOMAXPROCSPrefix + "<--cpu-num>"
@@ -1280,12 +1285,17 @@ func collectAttrs(p, ref *proc, status, refStatus map[string]string, userNS stri
 	if err != nil {
 		return a, fmt.Errorf("reading environ: %w", err)
 	}
-	cpuNum := argValue(a.Argv, "--cpu-num")
+	// runsc passes --cpu-num only when CPU discovery succeeded.
+	wantProcs := runtime.NumCPU()
+	if n, err := strconv.Atoi(argValue(a.Argv, "--cpu-num")); err == nil {
+		wantProcs = n
+	}
+	wantGOMAXPROCS := envGOMAXPROCSPrefix + strconv.Itoa(max(1, min(wantProcs, sentryBootstrapGOMAXPROCS)))
 	for _, e := range env {
 		if ignoredEnvRegExp.MatchString(e) {
 			continue
 		}
-		if cpuNum != "" && e == envGOMAXPROCSPrefix+cpuNum {
+		if e == wantGOMAXPROCS {
 			e = EnvGOMAXPROCSFromCPUNum
 		}
 		a.Environ = append(a.Environ, e)

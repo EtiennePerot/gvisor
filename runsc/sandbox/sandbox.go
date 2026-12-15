@@ -84,6 +84,14 @@ const (
 	// checkpointGCSOptsFileName is a file that may exist in an image-path
 	// directory that specifies options for storing checkpoint files in GCS.
 	checkpointGCSOptsFileName = "gcs_opts.json"
+
+	// The Go runtime sizes part of its thread pool by the processor
+	// count, so the OS threads present when early boot applies the
+	// sandbox's capabilities grow with GOMAXPROCS, and each capability
+	// call stops the world and signals every thread. The loader raises
+	// GOMAXPROCS to --cpu-num once early boot completes, so the cap
+	// covers that window only.
+	sentryBootstrapGOMAXPROCS = 8
 )
 
 func controlSocketName(id string) string {
@@ -1685,6 +1693,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return err
 	}
 
+	// The GOMAXPROCS entry is appended once, after the CPU-discovery
+	// block, so paths that skip the block entirely (e.g. a rootless
+	// sandbox that continues without a cgroup) get the fallback cap too.
+	bootstrapProcs := max(1, min(runtime.NumCPU(), sentryBootstrapGOMAXPROCS))
+
 	cpuCgroup := s.CgroupJSON.Cgroup
 	if cpuCgroup == nil && conf.IgnoreCgroups {
 		cpuCgroup, err = cgroup.NewSelf()
@@ -1709,7 +1722,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			if s.CPULimits != nil {
 				cmd.Args = append(cmd.Args, "--lifecycle-cpu-num", strconv.Itoa(s.CPULimits.lifecycleCPUNum(cgCPUNum)))
 			}
-			cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(cpuNum))
+			bootstrapProcs = max(1, min(cpuNum, sentryBootstrapGOMAXPROCS))
 			if cpuQuota > 0 {
 				cmd.Args = append(cmd.Args, "--cpu-quota", strconv.FormatInt(cpuQuota, 10))
 			}
@@ -1718,6 +1731,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			}
 		}
 	}
+	cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(bootstrapProcs))
 
 	if s.CgroupJSON.Cgroup != nil {
 		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
