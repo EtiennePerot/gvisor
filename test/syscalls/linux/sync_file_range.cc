@@ -94,6 +94,8 @@ TEST(SyncFileRangeTest, BadArgs) {
   EXPECT_THAT(sync_file_range(fd, 0, -1, 0), SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(sync_file_range(fd, 8912, INT64_MAX - 4096, 0),
               SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(sync_file_range(fd, 8192, -1, 0), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(sync_file_range(-1, 8192, -1, 0), SyscallFailsWithErrno(EBADF));
 }
 
 TEST(SyncFileRangeTest, CannotSyncFileRangeWithWaitBefore) {
