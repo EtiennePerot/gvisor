@@ -1919,14 +1919,14 @@ func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz, oldSz int64) (newSz int64, p
 	sendNonZeroWindowUpdate := false
 	e.rcvQueueMu.Lock()
 
-	// Make sure the receive buffer size allows us to send a
-	// non-zero window size.
+	// Make sure the receive buffer size allows us to send a non-zero
+	// window size, even while a segment is queued and charged to it.
 	scale := uint8(0)
 	if e.rcv != nil {
 		scale = e.rcv.RcvWndScale
 	}
-	if rcvBufSz>>scale == 0 {
-		rcvBufSz = 1 << scale
+	if minSz := int64(2) << (scale + rcvAdvWndScale); rcvBufSz < minSz {
+		rcvBufSz = minSz
 	}
 
 	availBefore := wndFromSpace(e.receiveBufferAvailableLocked(int(oldSz)))
