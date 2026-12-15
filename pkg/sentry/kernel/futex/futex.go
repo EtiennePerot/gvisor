@@ -459,43 +459,37 @@ func (m *Manager) lockBucket(k *Key) (b *bucket) {
 }
 
 // lockBuckets returns the locked buckets for k1 and k2 in argument order.
-// The mutex at the lower index is acquired first. reversed tells unlockBuckets
-// that b2 was locked before b1. Keys in the same bucket share one lock.
+// The mutex at the lower index is acquired first. Keys in the same bucket
+// share one lock.
 //
 // +checklocksacquire:b1.mu
 // +checklocksacquire:b2.mu
 // +checklocksexclude:m.sharedBucket.mu
-func (m *Manager) lockBuckets(k1, k2 *Key) (b1, b2 *bucket, reversed bool) {
+func (m *Manager) lockBuckets(k1, k2 *Key) (b1, b2 *bucket) {
 	b1, i1 := m.bucketForKey(k1)
 	b2, i2 := m.bucketForKey(k2)
 	if i2 < i1 {
 		b2.mu.Lock()
 		b1.mu.NestedLock(futexBucketLockB)
-		return b1, b2, true
+		return b1, b2
 	}
 	b1.mu.Lock()
 	if i1 == i2 {
-		return b1, b1, false
+		return b1, b1
 	}
 	b2.mu.NestedLock(futexBucketLockB)
-	return b1, b2, false
+	return b1, b2
 }
 
-// unlockBuckets releases the mutexes in reverse acquisition order.
+// unlockBuckets releases the bucket mutexes. Lockdep tracks their lock
+// classes independently of which instance acquired each class.
 //
 // +checklocksrelease:b1.mu
 // +checklocksrelease:b2.mu
-func unlockBuckets(b1, b2 *bucket, reversed bool) {
-	if reversed {
-		b1.mu.NestedUnlock(futexBucketLockB)
-		b2.mu.Unlock()
-		return
+func unlockBuckets(b1, b2 *bucket) {
+	if b1 != b2 {
+		b2.mu.NestedUnlock(futexBucketLockB)
 	}
-	if b1 == b2 {
-		b1.mu.Unlock()
-		return
-	}
-	b2.mu.NestedUnlock(futexBucketLockB)
 	b1.mu.Unlock()
 }
 
@@ -531,8 +525,8 @@ func (m *Manager) doRequeue(t Target, addr, naddr hostarch.Addr, private bool, c
 	}
 	defer k2.release(t)
 
-	b1, b2, reversed := m.lockBuckets(&k1, &k2)
-	defer unlockBuckets(b1, b2, reversed)
+	b1, b2 := m.lockBuckets(&k1, &k2)
+	defer unlockBuckets(b1, b2)
 
 	if checkval {
 		if err := check(t, addr, val); err != nil {
@@ -586,8 +580,8 @@ func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwa
 	}
 	defer k2.release(t)
 
-	b1, b2, reversed := m.lockBuckets(&k1, &k2)
-	defer unlockBuckets(b1, b2, reversed)
+	b1, b2 := m.lockBuckets(&k1, &k2)
+	defer unlockBuckets(b1, b2)
 
 	cond, err := atomicOp(t, addr2, op)
 	if err != nil {
