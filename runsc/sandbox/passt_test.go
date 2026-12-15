@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -745,14 +746,14 @@ func TestPasstLinksAndRoutes(t *testing.T) {
 		t.Errorf("eth0 GSO/GRO = {GSO %t, MaxSize %d, GRO %t}, want {false, 0, false}",
 			eth0.GVisorGSOEnabled, eth0.GSOMaxSize, eth0.GVisorGRO)
 	}
-	if len(eth0.Addresses) != 1 || !eth0.Addresses[0].Address.Equal(net.IP{10, 0, 2, 15}) || eth0.Addresses[0].PrefixLen != 24 {
+	if len(eth0.Addresses) != 1 || eth0.Addresses[0] != netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 2, 15}), 24) {
 		t.Errorf("eth0.Addresses = %+v, want 10.0.2.15/24", eth0.Addresses)
 	}
-	if len(eth0.Routes) != 1 || eth0.Routes[0].Destination.String() != "10.0.2.0/24" {
+	if len(eth0.Routes) != 1 || eth0.Routes[0].Destination != netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 2, 0}), 24) {
 		t.Errorf("eth0.Routes = %+v, want 10.0.2.0/24", eth0.Routes)
 	}
 	gw := args.Defaultv4Gateway
-	if gw.Name != "eth0" || !gw.Route.Gateway.Equal(net.IP{10, 0, 2, 2}) || gw.Route.Destination.String() != "0.0.0.0/0" {
+	if gw.Name != "eth0" || gw.Route.Gateway != netip.AddrFrom4([4]byte{10, 0, 2, 2}) || gw.Route.Destination != netip.PrefixFrom(netip.IPv4Unspecified(), 0) {
 		t.Errorf("Defaultv4Gateway = %+v, want 0.0.0.0/0 via 10.0.2.2 on eth0", gw)
 	}
 	if !args.LogPackets || !args.IsRestore || args.NATBlob || args.PCAP {
@@ -764,7 +765,7 @@ func TestPasstLinksAndRoutes(t *testing.T) {
 	}
 
 	lo := passtLinksAndRoutes(conf, true /* disableIPv6 */, false /* isRestore */, udsFile).LoopbackLinks[0]
-	if len(lo.Addresses) != 1 || lo.Addresses[0].Address.To4() == nil || len(lo.Routes) != 1 || lo.Routes[0].Destination.IP.To4() == nil {
+	if len(lo.Addresses) != 1 || !lo.Addresses[0].Addr().Is4() || len(lo.Routes) != 1 || !lo.Routes[0].Destination.Addr().Is4() {
 		t.Errorf("disableIPv6: lo = %+v, want one IPv4 address and one IPv4 route", lo)
 	}
 }

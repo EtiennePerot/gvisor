@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -49,49 +50,40 @@ import (
 
 var (
 	// passtGuestAddr is the IPv4 address of the sandbox eth0.
-	passtGuestAddr = net.IP{10, 0, 2, 15}
+	passtGuestAddr = netip.AddrFrom4([4]byte{10, 0, 2, 15})
 
 	// passtGateway is the default gateway of the sandbox.
-	passtGateway = net.IP{10, 0, 2, 2}
+	passtGateway = netip.AddrFrom4([4]byte{10, 0, 2, 2})
 
 	// passtGuestMAC is the Ethernet address of the sandbox eth0. It matches
 	// PasstGuestMAC in runsc/gofer/net/passt.go.
 	passtGuestMAC = net.HardwareAddr{0x02, 0x02, 0x02, 0x02, 0x02, 0x02}
 
-	passtEth0Addresses = []sentryapi.IPWithPrefix{
-		{Address: passtGuestAddr, PrefixLen: passtPrefixLen},
+	passtEth0Addresses = []netip.Prefix{
+		netip.PrefixFrom(passtGuestAddr, passtPrefixLen),
 	}
 
 	passtEth0Routes = []sentryapi.Route{
 		{
-			Destination: net.IPNet{
-				IP:   net.IP{10, 0, 2, 0},
-				Mask: net.IPMask{255, 255, 255, 0},
-			},
+			Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 2, 0}), passtPrefixLen),
 		},
 	}
 
 	passtDefaultRoute = sentryapi.DefaultRoute{
 		Route: sentryapi.Route{
-			Destination: net.IPNet{
-				IP:   net.IP{0, 0, 0, 0},
-				Mask: net.IPMask{0, 0, 0, 0},
-			},
-			Gateway: passtGateway,
+			Destination: netip.PrefixFrom(netip.IPv4Unspecified(), 0),
+			Gateway:     passtGateway,
 		},
 		Name: defaultPrimaryInterfaceName,
 	}
 
-	passtIPv4LoopbackAddresses = []sentryapi.IPWithPrefix{
-		{Address: net.IP{127, 0, 0, 1}, PrefixLen: 8},
+	passtIPv4LoopbackAddresses = []netip.Prefix{
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
 	}
 
 	passtIPv4LoopbackRoutes = []sentryapi.Route{
 		{
-			Destination: net.IPNet{
-				IP:   net.IP{127, 0, 0, 0},
-				Mask: net.IPMask{255, 0, 0, 0},
-			},
+			Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 0}), 8),
 		},
 	}
 
