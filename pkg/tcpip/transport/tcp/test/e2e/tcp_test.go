@@ -6545,13 +6545,19 @@ func TestPathMTUDiscovery(t *testing.T) {
 			} else {
 				defer p.Release()
 			}
+			// The first packet precedes more buffered data, including when
+			// retransmission splits it to fit the smaller MTU.
+			mask := ^header.TCPFlagPsh
+			if i == 0 {
+				mask |= header.TCPFlagPsh
+			}
 			checker.IPv4(t, p,
 				checker.PayloadLen(size+header.TCPMinimumSize),
 				checker.TCP(
 					checker.DstPort(context.TestPort),
 					checker.TCPSeqNum(seqNum),
 					checker.TCPAckNum(uint32(iss)),
-					checker.TCPFlagsMatch(header.TCPFlagAck, ^header.TCPFlagPsh),
+					checker.TCPFlagsMatch(header.TCPFlagAck, mask),
 				),
 			)
 			seqNum += uint32(size)
