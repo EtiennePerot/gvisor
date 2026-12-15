@@ -101,6 +101,25 @@ func TestGetMountAccessType(t *testing.T) {
 	}
 }
 
+func TestMountInfosBindOption(t *testing.T) {
+	mounts := []specs.Mount{
+		{Destination: "/img", Type: "erofs", Source: "/img", Options: []string{"rbind"}},
+		{Destination: "/data", Type: "none", Source: "/data", Options: []string{"rbind"}},
+	}
+	infos, err := mountInfos(mounts, []specutils.GoferMountConf{erofsConf, erofsConf, dirConf}, &sentryapi.PodMountHints{})
+	if err != nil {
+		t.Fatalf("mountInfos() failed: %v", err)
+	}
+	if len(infos) != len(mounts) {
+		t.Fatalf("mountInfos() returned %d entries, want %d", len(infos), len(mounts))
+	}
+	for i, want := range []string{"erofs", sentryapi.Bind} {
+		if got := infos[i].mount.Type; got != want {
+			t.Errorf("mount %q has type %q, want %q", infos[i].mount.Destination, got, want)
+		}
+	}
+}
+
 func TestGoferMountDataDirectFS(t *testing.T) {
 	for _, tc := range []struct {
 		name             string

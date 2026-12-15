@@ -140,8 +140,7 @@ type containerInfo struct {
 	goferFilestoreFDs []*fd.FD
 
 	// goferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	goferMountConfs []specutils.GoferMountConf
 
 	// nvidiaHostSettings holds information on the Nvidia GPU driver.
@@ -529,8 +528,7 @@ type Args struct {
 	// overlayfs mount for certain gofer mounts.
 	GoferFilestoreFDs []int
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs []specutils.GoferMountConf
 	// NumCPU is the number of CPUs to create inside the sandbox.
 	NumCPU int

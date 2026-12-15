@@ -25,6 +25,50 @@ import (
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
+func TestDestroyGoferMountConfMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		confs specutils.GoferMountConfFlags
+	}{
+		{name: "no configs", confs: specutils.GoferMountConfFlags{}},
+		{name: "missing submount config", confs: specutils.GoferMountConfFlags{
+			{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay},
+		}},
+		{name: "surplus config", confs: specutils.GoferMountConfFlags{
+			{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay},
+			{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay},
+			{Lower: specutils.Lisafs, Upper: specutils.SelfOverlay},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			c := &Container{
+				ID: "container",
+				Spec: &specs.Spec{
+					Root:   &specs.Root{Path: rootDir},
+					Mounts: []specs.Mount{{Type: "bind", Source: t.TempDir(), Destination: "/mnt"}},
+				},
+				Status:          Stopped,
+				Saver:           StateFile{RootDir: t.TempDir(), ID: FullID{SandboxID: "sandbox", ContainerID: "container"}},
+				allowWrite:      true,
+				GoferMountConfs: tc.confs,
+			}
+			filestore := sentryapi.SelfFilestorePath(rootDir, c.sandboxID())
+			if err := os.WriteFile(filestore, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Destroy(); err == nil || !strings.Contains(err.Error(), "gofer mount config count") {
+				t.Errorf("Destroy() = %v, want a gofer mount config count error", err)
+			}
+			// Destroy does not remove filestores based on configs that do not
+			// match the mounts.
+			if _, err := os.Stat(filestore); err != nil {
+				t.Errorf("Stat(%q) = %v, want the filestore to remain", filestore, err)
+			}
+		})
+	}
+}
+
 func TestDestroySelfFilestore(t *testing.T) {
 	for _, mount := range []string{"rootfs", "bind"} {
 		for _, state := range []string{"present", "missing_file", "nonempty_directory"} {

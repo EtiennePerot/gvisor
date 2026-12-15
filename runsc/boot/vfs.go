@@ -487,8 +487,7 @@ type containerMounter struct {
 	devGoferFD *fd.FD
 
 	// goferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	goferMountConfs []specutils.GoferMountConf
 
 	// sharedMounts is a map of shared mounts that can be reused across
@@ -1038,15 +1037,18 @@ func (c *containerMounter) checkMountRootType(need filter.HostFSAccess, rootMode
 	}
 }
 
-// mountInfos returns a mountInfo for each mount in mounts, in order. Each mount
-// that has a gofer mount config gets the next config in mountConfs, whose first
-// entry is the config of the root. In place, mountInfos changes non-EROFS
-// mounts with a bind or rbind option to bind mounts, and mounts whose config is
-// tmpfs to tmpfs mounts. The returned entries point into mounts. It returns an error if
-// the mounts do not use exactly the configs in mountConfs.
+// mountInfos returns a mountInfo for each mount in mounts, in order, with the
+// gofer mount config that specutils.MountConfs pairs it with. In place,
+// mountInfos changes non-EROFS mounts with a bind or rbind option to bind
+// mounts, and mounts whose config is tmpfs to tmpfs mounts. The returned
+// entries point into mounts. It returns an error if mountConfs does not hold
+// exactly the root config and one config for each mount that has one.
 func mountInfos(mounts []specs.Mount, mountConfs []specutils.GoferMountConf, mountHints *sentryapi.PodMountHints) ([]mountInfo, error) {
+	confs, err := specutils.MountConfs(mounts, mountConfs)
+	if err != nil {
+		return nil, err
+	}
 	infos := make([]mountInfo, 0, len(mounts))
-	goferMntIdx := 1 // First index is for rootfs.
 	for i := range mounts {
 		info := mountInfo{
 			mount: &mounts[i],
@@ -1056,23 +1058,16 @@ func mountInfos(mounts []specs.Mount, mountConfs []specutils.GoferMountConf, mou
 		if !isErofs {
 			specutils.MaybeConvertToBindMount(info.mount)
 		}
-		if specutils.HasMountConfig(*info.mount) {
-			if goferMntIdx >= len(mountConfs) {
-				return nil, fmt.Errorf("missing gofer mount config for mount %q (dest: %q)", info.mount.Source, info.mount.Destination)
+		if mc := confs[i]; mc != nil {
+			if !mc.ShouldUseTmpfs() && mc.ShouldUseErofs() != isErofs {
+				return nil, fmt.Errorf("mount %q (dest: %q, type: %q) does not match gofer mount config %v", info.mount.Source, info.mount.Destination, info.mount.Type, *mc)
 			}
-			info.goferMountConf = mountConfs[goferMntIdx]
-			if !info.goferMountConf.ShouldUseTmpfs() && info.goferMountConf.ShouldUseErofs() != isErofs {
-				return nil, fmt.Errorf("mount %q (dest: %q, type: %q) does not match gofer mount config %v", info.mount.Source, info.mount.Destination, info.mount.Type, info.goferMountConf)
-			}
-			if info.goferMountConf.ShouldUseTmpfs() {
+			if mc.ShouldUseTmpfs() {
 				specutils.ChangeMountType(info.mount, tmpfs.Name)
 			}
-			goferMntIdx++
+			info.goferMountConf = *mc
 		}
 		infos = append(infos, info)
-	}
-	if goferMntIdx != len(mountConfs) {
-		return nil, fmt.Errorf("got %d gofer mount configs for submounts, want %d", len(mountConfs)-1, goferMntIdx-1)
 	}
 	return infos, nil
 }

@@ -140,7 +140,7 @@ func (g *Gofer) SetFlags(f *flag.FlagSet) {
 
 	// Open FDs that are donated to the gofer.
 	f.Var(&g.ioFDs, "io-fds", "list of FDs to connect gofer servers. Follows the same order as --gofer-mount-confs. FDs are only donated if the mount is backed by lisafs.")
-	f.Var(&g.mountConfs, "gofer-mount-confs", "information about how the gofer mounts have been configured. They must follow this order: root first, then mounts as defined in the spec.")
+	f.Var(&g.mountConfs, "gofer-mount-confs", "information about how the gofer mounts have been configured: the root first, then each spec mount that has a gofer mount config, in spec order.")
 	f.IntVar(&g.devIoFD, "dev-io-fd", -1, "optional FD to connect /dev gofer server")
 	f.IntVar(&g.specFD, "spec-fd", -1, "required fd with the container spec")
 	f.IntVar(&g.mountsFD, "mounts-fd", -1, "mountsFD is the file descriptor to write list of mounts after they have been resolved (direct paths, no symlinks).")
@@ -161,7 +161,7 @@ func (g *Gofer) SetFlags(f *flag.FlagSet) {
 
 // Execute implements subcommands.Command.
 func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
-	if g.bundleDir == "" || len(g.ioFDs) < 1 || g.specFD < 0 {
+	if g.bundleDir == "" || len(g.ioFDs) < 1 || g.specFD < 0 || len(g.mountConfs) == 0 {
 		f.Usage()
 		return subcommands.ExitUsageError
 	}
@@ -515,15 +515,14 @@ func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionCon
 		ioFDs = ioFDs[1:]
 	}
 
-	mountIdx := 1 // first one is the root
+	confs, err := specutils.MountConfs(spec.Mounts, g.mountConfs)
+	if err != nil {
+		util.Fatalf("pairing mounts with gofer mount configs: %v", err)
+	}
 	for i := range spec.Mounts {
 		m := &spec.Mounts[i]
-		if !specutils.HasMountConfig(*m) {
-			continue
-		}
-		mountConf := g.mountConfs[mountIdx]
-		mountIdx++
-		if !mountConf.ShouldUseLisafs() {
+		mountConf := confs[i]
+		if mountConf == nil || !mountConf.ShouldUseLisafs() {
 			continue
 		}
 		if !filepath.IsAbs(m.Destination) {

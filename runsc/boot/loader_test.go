@@ -1304,7 +1304,7 @@ func TestContainerHostFSAccess(t *testing.T) {
 				{Destination: "/data", Type: "bind", Source: "/data"},
 			},
 			mountConfs: []specutils.GoferMountConf{erofsConf},
-			wantErr:    "missing gofer mount config",
+			wantErr:    "gofer mount config count: got 1, want 2",
 		},
 		{
 			name: "gofer mount config of the wrong type",
@@ -1321,7 +1321,7 @@ func TestContainerHostFSAccess(t *testing.T) {
 				{Destination: "/data", Type: "bind", Source: "/data"},
 			},
 			mountConfs: []specutils.GoferMountConf{overlayDirConf, overlayDirConf, tmpfsConf},
-			wantErr:    "got 2 gofer mount configs for submounts, want 1",
+			wantErr:    "gofer mount config count: got 3, want 2",
 		},
 		{
 			name:       "no root gofer mount config",
