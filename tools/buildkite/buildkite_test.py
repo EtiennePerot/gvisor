@@ -59,7 +59,7 @@ class FakeFetch:
     self.responses = responses
     self.urls = []
 
-  def __call__(self, url):
+  def __call__(self, url, max_bytes=None):
     self.urls.append(url)
     if url not in self.responses:
       raise buildkite.Error(f"{url}: not found")
@@ -67,6 +67,8 @@ class FakeFetch:
     if isinstance(body, Exception):
       raise body
     if isinstance(body, bytes):
+      if max_bytes is not None and len(body) > max_bytes:
+        raise buildkite.Error(f"{url}: exceeds {max_bytes} byte limit")
       return body
     return json.dumps(body).encode()
 
@@ -274,6 +276,29 @@ class ParseRefTest(unittest.TestCase):
 
 
 class FetchTest(unittest.TestCase):
+
+  def test_byte_limit(self):
+    response = mock.MagicMock()
+    response.__enter__.return_value.read.return_value = b"x" * 17
+    with mock.patch.object(buildkite.urllib.request, "urlopen", return_value=response):
+      with self.assertRaisesRegex(buildkite.Error, "exceeds 16 byte limit"):
+        buildkite._fetch("https://x/y", max_bytes=16)
+    response.__enter__.return_value.read.assert_called_once_with(17)
+
+  def test_incomplete_bounded_read_retries(self):
+    def response(body):
+      wire = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n" + body
+      sock = mock.Mock(makefile=lambda *_: io.BytesIO(wire))
+      resp = http.client.HTTPResponse(sock)
+      resp.begin()
+      return resp
+
+    with mock.patch.object(
+        buildkite.urllib.request,
+        "urlopen",
+        side_effect=[response(b"a"), response(b"abc")],
+    ), mock.patch.object(buildkite.time, "sleep"):
+      self.assertEqual(buildkite._fetch("https://x/y", max_bytes=3), b"abc")
 
   def fetch(self, *results):
     results = list(results)
@@ -527,6 +552,41 @@ class FailedTest(unittest.TestCase):
         [u for u in fetch.urls if "download.txt" in u or "test.log" in u],
         [_BUILD.job_log_url(_job_id(n)) for n in [2, 5, 8, 10]],
     )
+
+  def test_logs_fetch_omitted_output(self):
+    responses = _build_responses()
+    annotations = responses[_BUILD.data_url("annotations")]["records"]
+    annotations.append(annotations[0])
+    job = _job_id(2)
+    url = _artifact_url(job, "container")
+    responses[_BUILD.job_log_url(job)] = (
+        b"stdout (/x/stdout) exceeds maximum size of "
+        b"--experimental_ui_max_stdouterr_bytes=1048576 bytes; skipping\n"
+        b"//runsc/container:container_test (7/8 cached) FAILED in 3.0s\n"
+    )
+    responses[url] = (
+        b"--- FAIL: TestRestore (0.00s)\n"
+        b"    restore_test.go:42: bad checkpoint\n"
+    )
+    jobs = self.failed(responses, logs=True, excerpt_lines=0)["jobs"]
+    container = next(j for j in jobs if j["url"].endswith(job))
+    self.assertEqual(len(container["annotated_targets"]), 1)
+    self.assertEqual(
+        container["annotated_targets"][0]["log"]["failure_lines"],
+        [
+            "--- FAIL: TestRestore (0.00s)",
+            "    restore_test.go:42: bad checkpoint",
+        ],
+    )
+    responses[url] = b"x" * 17
+    with mock.patch.object(buildkite, "_MAX_TEST_LOG_BYTES", 16):
+      jobs = self.failed(responses, logs=True, excerpt_lines=0)["jobs"]
+    container = next(j for j in jobs if j["url"].endswith(job))
+    target = container["annotated_targets"][0]
+    self.assertEqual(target["status"], "FAILED")
+    self.assertEqual(target["test_log_url"], url)
+    self.assertEqual(target["log_error"], f"{url}: exceeds 16 byte limit")
+    self.assertNotIn("log", target)
 
   def test_logs_all_attempts(self):
     fetch = FakeFetch(_build_responses())

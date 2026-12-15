@@ -104,7 +104,7 @@ _GO_MESSAGE_RE = re.compile(r"( +)[\w./-]+\.go:\d+: ")
 # Matches the Bazel summary line of a test target, e.g.
 # "//foo:bar_test  FLAKY, failed in 1 out of 2 in 3.4s".
 _TARGET_STATUS_RE = re.compile(
-    r"(//\S+)\s+(?:\(cached\) )?"
+    r"(//\S+)\s+(?:\((?:cached|\d+/\d+ cached)\) )?"
     r"(PASSED|FAILED|FLAKY|TIMEOUT|NO STATUS|INCOMPLETE)\b"
 )
 
@@ -120,6 +120,8 @@ _ERROR_MARKER = "\U0001f6a8 Error"
 _FETCH_ATTEMPTS = 3
 _MAX_PAGES = 100
 _MAX_FAILURE_LINES = 60
+# Bound automatic downloads of linked test logs.
+_MAX_TEST_LOG_BYTES = 4 * 1024 * 1024
 # The number of lines after a Google Test assertion failure, which has the
 # expected and actual values.
 _ASSERTION_LINES = 4
@@ -152,8 +154,11 @@ class Build:
     )
 
 
-def _fetch(url: str) -> bytes:
-  """Returns the body of url, and retries on server and network errors."""
+def _fetch(url: str, max_bytes: Optional[int] = None) -> bytes:
+  """Returns the body of url, rejecting one above max_bytes.
+
+  Retries server and network errors.
+  """
 
   req = urllib.request.Request(
       url, headers={"User-Agent": "gvisor-tools-buildkite"}
@@ -162,7 +167,13 @@ def _fetch(url: str) -> bytes:
     last = attempt == _FETCH_ATTEMPTS - 1
     try:
       with urllib.request.urlopen(req, timeout=120) as resp:
-        return resp.read()
+        body = resp.read(max_bytes + 1) if max_bytes is not None else resp.read()
+        if max_bytes is not None and len(body) > max_bytes:
+          raise Error(f"{url}: exceeds {max_bytes} byte limit")
+        # A bounded read can reach EOF before consuming Content-Length.
+        if max_bytes is not None and resp.length:
+          raise http.client.IncompleteRead(body, resp.length)
+        return body
     except urllib.error.HTTPError as e:
       e.close()
       if (e.code < 500 and e.code != 429) or last:
@@ -471,7 +482,10 @@ def _annotated_targets(build: Build):
           (a.get("body") or {}).get("html") or ""
       )
       for job_id, t in by_job.items():
-        targets.setdefault(job_id, []).extend(t)
+        job_targets = targets.setdefault(job_id, [])
+        for entry in t:
+          if entry not in job_targets:
+            job_targets.append(entry)
       unattributed.extend(without_job)
   return targets, unattributed
 
@@ -535,9 +549,20 @@ def _add_log(
   lines = clean_log(raw)
   info["log"] = analyze_log(lines, excerpt_lines)
   statuses = target_statuses(lines)
+  output_omitted = any(
+      "exceeds maximum size of --experimental_ui_max_stdouterr_bytes=" in line
+      for line in lines
+  )
   for t in info.get("annotated_targets", []):
     if t["target"] in statuses:
       t["status"] = statuses[t["target"]]
+    if output_omitted and t.get("status") in ("FAILED", "TIMEOUT"):
+      try:
+        raw = _fetch(t["test_log_url"], max_bytes=_MAX_TEST_LOG_BYTES)
+      except Error as e:
+        t["log_error"] = str(e)
+      else:
+        t["log"] = analyze_log(clean_log(raw), excerpt_lines)
 
 
 def failed(
@@ -655,7 +680,8 @@ def _parse_args(argv):
       help=(
           "download the log of each failed attempt whose retry did not"
           " finish, and add the failure lines, the end of the command output,"
-          " and the Bazel status of the annotated targets"
+          " and the Bazel status of the annotated targets. If Bazel omitted"
+          " oversized output, also read linked failure logs for that job"
       ),
   )
   p.add_argument(
