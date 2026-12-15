@@ -84,7 +84,7 @@ save_restore_platforms = _save_restore_platforms
 # Tags.
 local_test_tags = _local_test_tags
 
-def go_binary(name, nogo = True, pure = False, static = False, x_defs = None, **kwargs):
+def go_binary(name, nogo = True, pure = False, static = False, x_defs = None, static_gomaxprocs = 0, **kwargs):
     """Wraps the standard go_binary.
 
     Args:
@@ -93,6 +93,9 @@ def go_binary(name, nogo = True, pure = False, static = False, x_defs = None, **
       pure: build a pure Go (no CGo) binary.
       static: build a static binary.
       x_defs: additional linker definitions.
+      static_gomaxprocs: if not zero, the binary starts with this GOMAXPROCS,
+          unless the GOMAXPROCS environment variable is set. The Go runtime
+          skips looking up the cgroup CPU limit either way.
       **kwargs: standard go_binary arguments.
     """
     _go_binary(
@@ -100,6 +103,7 @@ def go_binary(name, nogo = True, pure = False, static = False, x_defs = None, **
         pure = pure,
         static = static,
         x_defs = x_defs,
+        static_gomaxprocs = static_gomaxprocs,
         **kwargs
     )
     if nogo:

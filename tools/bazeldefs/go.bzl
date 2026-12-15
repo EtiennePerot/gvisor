@@ -66,7 +66,7 @@ def go_proto_library(name, **kwargs):
 def go_grpc_and_proto_libraries(name, **kwargs):
     _go_proto_or_grpc_library(_go_grpc_library, name, **kwargs)
 
-def go_binary(name, static = False, pure = False, x_defs = None, **kwargs):
+def go_binary(name, static = False, pure = False, x_defs = None, static_gomaxprocs = 0, **kwargs):
     """Build a go binary.
 
     Args:
@@ -74,8 +74,17 @@ def go_binary(name, static = False, pure = False, x_defs = None, **kwargs):
         static: build a static binary.
         pure: build without cgo.
         x_defs: additional definitions.
+        static_gomaxprocs: if not zero, the binary starts with this GOMAXPROCS,
+            unless the GOMAXPROCS environment variable is set. The Go runtime
+            skips looking up the cgroup CPU limit either way.
         **kwargs: rest of the arguments are passed to _go_binary.
     """
+    if static_gomaxprocs < 0:
+        fail("%s: static_gomaxprocs must not be negative" % name)
+    if static_gomaxprocs:
+        # `//tools:go_static_gomaxprocs.patch` adds this variable to the Go
+        # runtime.
+        x_defs = (x_defs or {}) | {"runtime.staticGOMAXPROCS": str(static_gomaxprocs)}
     if "noasan" in kwargs:
         # no-op option, will need to do transitions when sanitizer configs are defined.
         kwargs.pop("noasan")

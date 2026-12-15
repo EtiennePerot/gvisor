@@ -21,6 +21,7 @@ go_binary(
     srcs = ["main.go"],
     noasan = True,
     pure = True,
+    static_gomaxprocs = 2,
     tags = ["staging"],
     # Do NOT add new visibility entries here.
     # Users should depend on the gVisor release fileset,
@@ -51,6 +52,7 @@ go_binary(
     nogo = False,
     pure = False,
     static = True,
+    static_gomaxprocs = 2,
     tags = ["network_plugins"],
     visibility = [
         "//visibility:public",
@@ -84,6 +86,7 @@ go_binary(
     gotags = ["lockdep"],
     race = "on",
     static = True,
+    static_gomaxprocs = 2,
     visibility = [
         "//visibility:public",
     ],
