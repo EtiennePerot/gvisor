@@ -665,27 +665,27 @@ func TestSentryGODEBUG(t *testing.T) {
 		{
 			name: "default",
 			conf: config.Config{Platform: "systrap"},
-			want: []string{"containermaxprocs=0", "madvdontneed=0", "memprofilerate=0"},
+			want: []string{"containermaxprocs=0", "memprofilerate=0"},
 		},
 		{
 			name: "profile",
 			conf: config.Config{Platform: "systrap", ProfileEnable: true},
-			want: []string{"containermaxprocs=0", "madvdontneed=0"},
+			want: []string{"containermaxprocs=0"},
 		},
 		{
 			name: "all heap allocations",
 			conf: config.Config{Platform: "systrap", ProfileEnable: true, ProfileHeapRate: 1},
-			want: []string{"containermaxprocs=0", "madvdontneed=0", "memprofilerate=1"},
+			want: []string{"containermaxprocs=0", "memprofilerate=1"},
 		},
 		{
 			name: "kvm",
 			conf: config.Config{Platform: "kvm"},
-			want: []string{"containermaxprocs=0", "madvdontneed=0", "asyncpreemptoff=1", "memprofilerate=0"},
+			want: []string{"containermaxprocs=0", "asyncpreemptoff=1", "memprofilerate=0"},
 		},
 		{
 			name: "plugin network with profile",
 			conf: config.Config{Platform: "systrap", Network: config.NetworkPlugin, ProfileEnable: true},
-			want: []string{"containermaxprocs=0", "madvdontneed=0", "cgocheck=0"},
+			want: []string{"containermaxprocs=0", "cgocheck=0"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

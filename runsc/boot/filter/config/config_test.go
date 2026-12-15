@@ -16,7 +16,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"reflect"
 	"runtime"
 	"testing"
@@ -115,7 +114,6 @@ func TestOptionsConfigKey(t *testing.T) {
 		"HostNetwork":           func(opt *Options) { opt.HostNetwork = !opt.HostNetwork },
 		"HostNetworkRawSockets": func(opt *Options) { opt.HostNetworkRawSockets = !opt.HostNetworkRawSockets },
 		"HostFS":                func(opt *Options) { opt.HostFS = (opt.HostFS + 1) % (HostFSReadWrite + 1) },
-		"NoMadvFree":            func(opt *Options) { opt.NoMadvFree = !opt.NoMadvFree },
 		"ProfileEnable":         func(opt *Options) { opt.ProfileEnable = !opt.ProfileEnable },
 		"NVProxy":               func(opt *Options) { opt.NVProxy = !opt.NVProxy },
 		"NVProxyCaps":           func(opt *Options) { opt.NVProxyCaps = ^opt.NVProxyCaps },
@@ -267,53 +265,21 @@ func TestDefaultRefusals(t *testing.T) {
 	}
 }
 
-// TestMadviseDontNeed verifies that the filter allows
-// `madvise(MADV_DONTNEED)` only with NoMadvFree.
+// TestMadviseDontNeed verifies that the default filter allows the Go runtime
+// to release heap memory with `madvise(MADV_DONTNEED)`.
 func TestMadviseDontNeed(t *testing.T) {
-	if isInstrumentationEnabled() {
-		// Instrumentation allows every madvise(2) call.
-		return
-	}
-	const hugePage = 2 << 20
-	for _, noMadvFree := range []bool{false, true} {
-		compiled := compileFilter(t, Options{
-			NoMadvFree: noMadvFree,
-			Platform:   (&systrap.Systrap{}).SeccompInfo(),
-		})
-		for _, tc := range []struct {
-			name    string
-			length  uint64
-			advice  uint64
-			allowed bool
-		}{
-			{"MADV_DONTNEED one page", 4096, unix.MADV_DONTNEED, noMadvFree},
-			{"MADV_DONTNEED one huge page", hugePage, unix.MADV_DONTNEED, noMadvFree},
-			{"MADV_DONTNEED with only high length bits", 1 << 32, unix.MADV_DONTNEED, noMadvFree},
-			{"MADV_FREE one page", 4096, unix.MADV_FREE, true},
-			{"MADV_FREE one huge page", hugePage, unix.MADV_FREE, true},
-		} {
-			if allowed := filterAllows(t, compiled, unix.SYS_MADVISE, [6]uint64{0x1000, tc.length, tc.advice}); allowed != tc.allowed {
-				t.Errorf("NoMadvFree=%t %s: allowed=%t, want %t", noMadvFree, tc.name, allowed, tc.allowed)
-			}
+	compiled := compileFilter(t, Options{Platform: (&systrap.Systrap{}).SeccompInfo()})
+	for _, tc := range []struct {
+		name   string
+		length uint64
+	}{
+		{"one page", 4096},
+		{"one huge page", 2 << 20},
+		{"only high length bits", 1 << 32},
+	} {
+		if !filterAllows(t, compiled, unix.SYS_MADVISE, [6]uint64{0x1000, tc.length, unix.MADV_DONTNEED}) {
+			t.Errorf("madvise(MADV_DONTNEED) of %s is not allowed", tc.name)
 		}
-	}
-}
-
-// TestHostSupportsMadvFree verifies that the probe agrees with a direct
-// `madvise(MADV_FREE)` call on the host.
-func TestHostSupportsMadvFree(t *testing.T) {
-	page, err := unix.Mmap(-1, 0, os.Getpagesize(), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
-	if err != nil {
-		t.Fatalf("mmap failed: %v", err)
-	}
-	defer unix.Munmap(page)
-	madviseErr := unix.Madvise(page, unix.MADV_FREE)
-	got, err := HostSupportsMadvFree()
-	if err != nil {
-		t.Fatalf("HostSupportsMadvFree() failed: %v", err)
-	}
-	if want := madviseErr == nil; got != want {
-		t.Errorf("HostSupportsMadvFree() = %t, want %t (madvise(MADV_FREE): %v)", got, want, madviseErr)
 	}
 }
 
