@@ -62,6 +62,14 @@ single_version_override(
 )
 
 ### LLVM
+# TODO(https://github.com/hermeticbuild/hermetic-llvm/commit/c2688aeec):
+# Drop this patch once the musl mirrors are in a module release.
+single_version_override(
+    module_name = "llvm",
+    patch_strip = 1,
+    patches = ["//tools:llvm-musl-mirror.patch"],
+)
+
 # The NVIDIA ABI parser only inspects gVisor's supported CPU architectures.
 llvm_source = use_extension("@llvm//extensions:llvm.bzl", "llvm")
 use_repo(llvm_source, "llvm-project")
