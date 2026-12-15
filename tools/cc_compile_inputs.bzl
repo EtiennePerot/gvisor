@@ -18,6 +18,7 @@ Used by tools/gen_compile_commands.py to avoid compiling the whole test suite
 to generate compile_commands.json for clangd.
 """
 
+load("@rules_cc//cc:find_cc_toolchain.bzl", "find_cc_toolchain", "use_cc_toolchain")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 
 # Source extensions that end up in the compile commands database.
@@ -30,6 +31,10 @@ def _cc_compile_inputs_impl(target, ctx):
     # included, plus the _virtual_includes symlink trees that -I flags name.
     if CcInfo in target:
         inputs.append(target[CcInfo].compilation_context.headers)
+
+        # Materialize the toolchain file set, including generated system
+        # headers absent from the target's compilation context.
+        inputs.append(find_cc_toolchain(ctx).all_files)
 
     # Generated sources are compiled, so they are entries in the database in
     # their own right; the header set above does not include them.
@@ -46,4 +51,5 @@ def _cc_compile_inputs_impl(target, ctx):
 cc_compile_inputs = aspect(
     implementation = _cc_compile_inputs_impl,
     attr_aspects = ["deps"],
+    toolchains = use_cc_toolchain(),
 )

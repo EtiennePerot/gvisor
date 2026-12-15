@@ -89,11 +89,13 @@ def main():
   parser.add_argument("--clang-tidy", default="clang-tidy")
   parser.add_argument("--config-file", required=True)
   parser.add_argument("--database", required=True)
+  parser.add_argument("--workspace", type=pathlib.Path)
   parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
   args = parser.parse_args()
 
-  workspace = pathlib.Path(os.path.realpath(pathlib.Path(args.database).parent))
-  sources = _sources(args.database, workspace)
+  database = pathlib.Path(args.database).resolve()
+  workspace = args.workspace.resolve() if args.workspace else database.parent
+  sources = _sources(database, workspace)
   if not sources:
     print(f"clang-tidy: no sources in {args.database}", file=sys.stderr)
     return 1
@@ -105,7 +107,7 @@ def main():
         pool.submit(
             _analyze,
             args.clang_tidy,
-            workspace,
+            database.parent,
             args.config_file,
             workspace,
             source,

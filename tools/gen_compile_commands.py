@@ -69,12 +69,19 @@ def main():
       help="Options passed through to Bazel calls.",
   )
   parser.add_argument(
+      "--output",
+      type=pathlib.Path,
+      default=pathlib.Path(__file__).resolve().parent.parent / "compile_commands.json",
+      help="Path to the compilation database.",
+  )
+  parser.add_argument(
       "targets",
       nargs="*",
       default=["//test/...", "//tools/..."],
       help="Bazel targets to index (default: %(default)s).",
   )
   args = parser.parse_args()
+  path = args.output.resolve()
   targets = args.targets
   bazel = shlex.split(args.bazel)
   options = shlex.split(args.bazel_options)
@@ -123,8 +130,7 @@ def main():
         "arguments": arguments,
     })
 
-  path = os.path.join(workspace, "compile_commands.json")
-  with open(path, "w") as out:
+  with path.open("w") as out:
     json.dump(database, out, indent=4)
   print(f"generated {path}: {len(database)} entries")
   return 0

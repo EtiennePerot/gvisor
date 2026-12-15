@@ -54,7 +54,6 @@ declare -ra KNOWN_CHECKS=("${ALL_CHECKS[@]}" "${OPTIONAL_CHECKS[@]}")
 declare -r CODESPELL_VERSION="2.3.0"
 declare -r CPPLINT_VERSION="1.4.0"
 declare -r CLANG_FORMAT_VERSION="23.1.1"
-declare -r CLANG_TIDY_VERSION="22.1.8"
 
 # The codespell and cpplint wheels are architecture-independent.
 declare -r CODESPELL_URL="https://files.pythonhosted.org/packages/0e/20/b6019add11e84f821184234cea0ad91442373489ef7ccfa3d73a71b908fa/codespell-${CODESPELL_VERSION}-py3-none-any.whl"
@@ -66,14 +65,10 @@ case "$(uname -m)" in
   x86_64|amd64)
     declare -r CLANG_FORMAT_URL="https://files.pythonhosted.org/packages/42/ef/3f8e215916e79ecd435b5bc20810443f80fce3fb8bbfe6d2783ceb775c1b/clang_format-${CLANG_FORMAT_VERSION}-py2.py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
     declare -r CLANG_FORMAT_SHA256="64900462c1203cee2fec364536c2dda708baf0619e15b52ceda926648cc82f56"
-    declare -r CLANG_TIDY_URL="https://files.pythonhosted.org/packages/82/19/0f2668f8f5e2452b096a2b898f2b6bcecbceb6dd0c7f75d1755ce1f18d8b/clang_tidy-${CLANG_TIDY_VERSION}-py2.py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
-    declare -r CLANG_TIDY_SHA256="1a3de07ba82d4403d8b692ae63a5520d4db5c606014c92c24bbcef9259057bf1"
     ;;
   aarch64|arm64)
     declare -r CLANG_FORMAT_URL="https://files.pythonhosted.org/packages/0e/b6/1a162e427d912b88653a66e99a22414d798eb885b761ffddb74dbc13963f/clang_format-${CLANG_FORMAT_VERSION}-py2.py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"
     declare -r CLANG_FORMAT_SHA256="09af54d2ef51680b34e36ed71b9f510bd399fb7b10b29a2a40843cd0e0344228"
-    declare -r CLANG_TIDY_URL="https://files.pythonhosted.org/packages/ac/b7/61ed8c319f2d9ddb9762a550a6fee434bdef7bdc46d5a4b50929f1c90ec0/clang_tidy-${CLANG_TIDY_VERSION}-py2.py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"
-    declare -r CLANG_TIDY_SHA256="1eaddaa7415e8c5e39aeefbfd15174f1ab2a671c86f7ebb200eb523cf9465559"
     ;;
   *)
     echo "lint: unsupported architecture $(uname -m)" >&2
@@ -96,12 +91,13 @@ run_bazel() {
 # bazel_binary <target> builds an executable target and prints its path.
 bazel_binary() {
   local -r target="$1"
+  shift
   # Like the Makefile's build_paths, so the binary is materialized locally.
-  run_bazel build --remote_download_outputs=toplevel "${target}" >&2
+  run_bazel build --remote_download_outputs=toplevel "$@" "${target}" >&2
   local execroot path
-  execroot="$(run_bazel info execution_root)"
+  execroot="$(run_bazel info "$@" execution_root)"
   # show_paths.bzl prints "<path relative to the execroot> <basename>".
-  path="$(run_bazel cquery --output=starlark \
+  path="$(run_bazel cquery "$@" --output=starlark \
     --starlark:file=tools/show_paths.bzl "${target}")"
   echo "${execroot}/${path%% *}"
 }
@@ -170,23 +166,6 @@ install_clang_format() {
     mv "${dir}/clang_format/data/bin/clang-format" "${bin}"
     chmod +x "${bin}"
     rm -rf "${dir}" "${wheel}"
-  fi
-  echo "${bin}"
-}
-
-install_clang_tidy() {
-  local -r dir="${CACHE_DIR}/clang-tidy-${CLANG_TIDY_VERSION}"
-  local -r bin="${dir}/clang_tidy/data/bin/clang-tidy"
-  if [[ ! -x "${bin}" ]]; then
-    local -r wheel="${CACHE_DIR}/clang-tidy.whl"
-    fetch "${CLANG_TIDY_URL}" "${CLANG_TIDY_SHA256}" "${wheel}"
-    rm -rf "${dir}.tmp"
-    mkdir -p "${dir}.tmp"
-    unzip -q "${wheel}" -d "${dir}.tmp"
-    chmod +x "${dir}.tmp/clang_tidy/data/bin/clang-tidy"
-    rm -rf "${dir}"
-    mv "${dir}.tmp" "${dir}"
-    rm -f "${wheel}"
   fi
   echo "${bin}"
 }
@@ -270,29 +249,35 @@ check_clang_format() {
   fi
 }
 
-check_clang_tidy() {
+check_clang_tidy() (
   if [[ ! -f "${REPO_DIR}/.clang-tidy" ]]; then
     echo "lint: .clang-tidy is missing from the repository root" >&2
     return 1
   fi
-  local -r database="${REPO_DIR}/compile_commands.json"
-  if [[ ! -f "${database}" ]]; then
-    if ! command -v "${BAZEL[0]}" > /dev/null 2>&1; then
-      echo "lint: ${database} is missing and ${BAZEL[0]} is not on PATH" >&2
-      echo "lint: run tools/gen_compile_commands.py to create it" >&2
-      return 1
-    fi
-    python3 "${REPO_DIR}/tools/gen_compile_commands.py" --bazel="${BAZEL[*]}" \
-      --bazel-options="${BAZEL_OPTIONS[*]+"${BAZEL_OPTIONS[*]}"}" >&2
+  if ! command -v "${BAZEL[0]}" > /dev/null 2>&1; then
+    echo "lint: ${BAZEL[0]} is not on PATH" >&2
+    return 1
   fi
-  local clang_tidy
-  clang_tidy="$(install_clang_tidy)"
+  local clang_tidy database_dir
+  # Resolve the host tool before Bazel materializes the target headers.
+  clang_tidy="$(bazel_binary @llvm//tools:clang-tidy --platforms=@platforms//host:host)"
+  # Editor databases may describe a different compiler or target.
+  database_dir="$(mktemp -d)" || return
+  local -r database="${database_dir}/compile_commands.json"
+  trap 'rm -f "$database"; rmdir "$database_dir"' EXIT
+  local -a database_options=(
+    "${BAZEL_OPTIONS[@]+"${BAZEL_OPTIONS[@]}"}"
+    --extra_toolchains=@llvm//toolchain:all
+  )
+  python3 "${REPO_DIR}/tools/gen_compile_commands.py" --bazel="${BAZEL[*]}" \
+    --bazel-options="${database_options[*]}" --output="${database}" >&2 || return
   python3 "${REPO_DIR}/tools/clang_tidy/clang_tidy.py" \
     --clang-tidy="${clang_tidy}" \
     --config-file="${REPO_DIR}/.clang-tidy" \
     --database="${database}" \
+    --workspace="${REPO_DIR}" \
     --jobs="$(nproc 2> /dev/null || echo 1)"
-}
+)
 
 # Native rule loads (native-sh-test, native-sh-binary, native-proto) are
 # excluded because rules_shell / proto_library.bzl loads are not used here.
