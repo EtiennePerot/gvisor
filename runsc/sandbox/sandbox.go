@@ -1737,6 +1737,8 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		if memLimit < mem {
 			mem = memLimit
 		}
+	} else if res := args.Spec.Linux.Resources; res != nil && res.Memory != nil && res.Memory.Limit != nil && *res.Memory.Limit > 0 {
+		mem = min(mem, uint64(*res.Memory.Limit))
 	}
 	cmd.Args = append(cmd.Args, "--total-memory", strconv.FormatUint(mem, 10))
 	productName, err := specutils.ProductName(args.Spec)
