@@ -63,6 +63,7 @@ BAZEL_IMAGE_CONTEXTS := \
   basic_symlink-resolv=//images/basic:symlink_resolv_context \
   basic_tmpfile=//images/basic:tmpfile_context \
   basic_tomcat=//images/basic:tomcat_context \
+  basic_ubuntu=//images/basic:ubuntu_context \
   benchmarks_bun-spawn=//images/benchmarks/bun-spawn:bun_spawn_context \
   benchmarks_httpd=//images/benchmarks:httpd_context \
   benchmarks_hey=//images/benchmarks/hey:hey_context \

@@ -300,6 +300,19 @@ img_pull(
     tag = "3.11.5",
 )
 
+img_pull(
+    name = "test_ubuntu",
+    digest = "sha256:64483f3496c1373bfd55348e88694d1c4d0c9b660dee6bfef5e12f43b9933b30",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/ubuntu",
+    tag = "trusty",
+)
+
 # Both benchmark manifests come from the official alpine:3.24.3 index:
 # sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
 img_pull(

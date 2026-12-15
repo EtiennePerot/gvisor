@@ -26,6 +26,18 @@ image_outputs(
 )
 
 image_manifest(
+    name = "ubuntu",
+    base = "@test_ubuntu",
+    tags = ["manual"],
+)
+
+image_outputs(
+    name = "ubuntu",
+    image = ":ubuntu",
+    image_name = "basic/ubuntu",
+)
+
+image_manifest(
     name = "busybox",
     base = "@test_busybox",
     tags = ["manual"],
