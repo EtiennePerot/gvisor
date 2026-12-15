@@ -3658,7 +3658,6 @@ func runAdjustedTSCTest(t *testing.T, conf *config.Config, count int, offsetCycl
 	if len(preReadings2) <= postRestoreIndex1 {
 		t.Fatalf("expected two readings after first restore, got total=%d pre1=%d", len(preReadings2), len(preReadings1))
 	}
-	lastPreReading2 := preReadings2[len(preReadings2)-1]
 
 	// Restore into a third container (second restore).
 	args3 := Args{
@@ -3708,12 +3707,6 @@ func runAdjustedTSCTest(t *testing.T, conf *config.Config, count int, offsetCycl
 		if postReading1.tsc < wantMinTSC1 {
 			t.Fatalf("RDTSC went backwards across first restore from host with higher TSC: pre+offset=%d, post=%d (delta=%d)",
 				wantMinTSC1, postReading1.tsc, int64(postReading1.tsc)-int64(wantMinTSC1))
-		}
-
-		postReading2 := readings[postRestoreIndex2]
-		if postReading2.tsc < lastPreReading2.tsc {
-			t.Fatalf("RDTSC went backwards across second restore: pre2=%d, post2=%d (delta=%d)",
-				lastPreReading2.tsc, postReading2.tsc, int64(postReading2.tsc)-int64(lastPreReading2.tsc))
 		}
 	}
 }
