@@ -1943,6 +1943,26 @@ func (s *sender) sendEmptyAck(seq seqnum.Value, sackBlocks []header.SACKBlock) t
 	return nil
 }
 
+// sendAckProbe sends a dataless ACK with sequence number SND.UNA-1. The peer
+// cannot accept it, so it replies with its current ACK and window, unless it
+// rate-limits such replies. A peer that checks the sequence number before it
+// processes the ACK field drops the probe without reading its ACK, window and
+// SACK fields, so the probe does not change what the receiver acknowledged or
+// advertised. Like any ACK, the probe counts as a send for the idle restart
+// check. The probe is not counted as a zero-window probe, so a lost probe does
+// not use up a retry. A reply from a peer with a zero window shows that the
+// peer is alive, so it counts as the answer to an unanswered zero-window probe.
+//
+// +checklocks:s.ep.mu
+func (s *sender) sendAckProbe() {
+	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()
+	r := s.ep.rcv
+	// Round up, so that a peer that reads the window of a segment that it
+	// cannot accept does not see the right edge of the window retract.
+	wnd := min((r.currentWindow()+1<<r.RcvWndScale-1)>>r.RcvWndScale, math.MaxUint16)
+	s.ep.sendEmptyRaw(header.TCPFlagAck, s.SndUna-1, r.RcvNxt, wnd, nil /* sackBlocks */)
+}
+
 // maybeSendOutOfWindowAck sends an ACK if we are not being rate limited
 // currently.
 // +checklocks:s.ep.mu
