@@ -125,3 +125,129 @@ func TestNumMemoryTypes(t *testing.T) {
 		t.Errorf("PTE.Set() and PTE.Opts() must be altered to handle %d MemoryTypes", hostarch.NumMemoryTypes)
 	}
 }
+
+// mapChunked is like Map, but splits the range so that no single Map call
+// covers a whole PUD table. Map never fills a new table directly for these
+// calls.
+func mapChunked(p *PageTables, addr, length uintptr, opts MapOpts, physical uintptr) bool {
+	const chunk = pudSize * entriesPerPage / 2
+	prev := false
+	for off := uintptr(0); off < length; {
+		n := addrEnd(addr+off, addr+length, chunk) - (addr + off)
+		if p.Map(hostarch.Addr(addr+off), n, opts, physical+off) {
+			prev = true
+		}
+		off += n
+	}
+	return prev
+}
+
+// TestMapFillNew checks that Map produces the same mappings whether or not it
+// fills new PUD tables directly.
+func TestMapFillNew(t *testing.T) {
+	cpuid.Initialize()
+	type rng struct {
+		addr, length, physical uintptr
+		opts                   MapOpts
+	}
+	const pudTable = pudSize * entriesPerPage
+	rw := MapOpts{AccessType: hostarch.ReadWrite}
+	ro := MapOpts{AccessType: hostarch.Read, Global: true}
+	for _, tc := range []struct {
+		name   string
+		ranges []rng
+	}{
+		{
+			name: "KVM physical map",
+			ranges: []rng{
+				{0x1000, 0x79fbf8a2b000 - 0x1000, 0x200001000, rw},
+				{0x79fbf8a2d000, 0x7ffffffff000 - 0x79fbf8a2d000, 0x79fdf8a2d000, rw},
+			},
+		},
+		{
+			name:   "two whole tables",
+			ranges: []rng{{pudTable, 2 * pudTable, 0x40000000, ro}},
+		},
+		{
+			name:   "aligned, no whole table",
+			ranges: []rng{{0x7f00000000, 0x200 * pudSize, 0x40000000, ro}},
+		},
+		{
+			name:   "whole table, physical not 1GiB aligned",
+			ranges: []rng{{pudTable, pudTable, 0x200000, rw}},
+		},
+		{
+			name: "whole table over an existing table",
+			ranges: []rng{
+				{pudTable + pudSize, pteSize, 0x1000, rw},
+				{pudTable, pudTable, 0, rw},
+			},
+		},
+		{
+			name:   "smaller than 1GiB",
+			ranges: []rng{{0x400000, 0x200000, 0x1000000, rw}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := New(NewRuntimeAllocator())
+			want.InitArch(NewRuntimeAllocator())
+			got := New(NewRuntimeAllocator())
+			got.InitArch(NewRuntimeAllocator())
+			for _, r := range tc.ranges {
+				wp := mapChunked(want, r.addr, r.length, r.opts, r.physical)
+				gp := got.Map(hostarch.Addr(r.addr), r.length, r.opts, r.physical)
+				if wp != gp {
+					t.Errorf("Map(%#x, %#x) returned %v, want %v", r.addr, r.length, gp, wp)
+				}
+			}
+			wm := allMappings(want)
+			gm := allMappings(got)
+			if len(gm) != len(wm) {
+				t.Fatalf("got %d mappings, want %d", len(gm), len(wm))
+			}
+			for i := range wm {
+				if gm[i] != wm[i] {
+					t.Fatalf("mapping %d: got %#v, want %#v", i, gm[i], wm[i])
+				}
+			}
+		})
+	}
+}
+
+// TestMapVisitorFillNew checks when mapVisitor fills a new table.
+func TestMapVisitorFillNew(t *testing.T) {
+	const pudTable = pudSize * entriesPerPage
+	rw := MapOpts{AccessType: hostarch.ReadWrite}
+	for _, tc := range []struct {
+		name       string
+		v          mapVisitor
+		start, end uintptr
+		want       bool
+	}{
+		{"whole table", mapVisitor{target: pudTable, physical: pudSize, opts: rw}, pudTable, 2 * pudTable, true},
+		{"offset into the range", mapVisitor{target: 0, physical: pudSize, opts: rw}, pudTable, 2 * pudTable, true},
+		{"partial table", mapVisitor{target: pudTable, physical: 0, opts: rw}, pudTable, 2*pudTable - pudSize, false},
+		{"unaligned physical", mapVisitor{target: pudTable, physical: pmdSize, opts: rw}, pudTable, 2 * pudTable, false},
+		{"no access", mapVisitor{target: pudTable, physical: 0}, pudTable, 2 * pudTable, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var entries PTEs
+			if got := tc.v.fillNew(tc.start, tc.end, &entries, pudSize); got != tc.want {
+				t.Fatalf("fillNew = %v, want %v", got, tc.want)
+			}
+			for i := range entries {
+				e := &entries[i]
+				if !tc.want {
+					if *e != 0 {
+						t.Fatalf("entry %d = %#x, want 0", i, uintptr(*e))
+					}
+					continue
+				}
+				wantAddr := tc.v.physical + (tc.start - tc.v.target) + uintptr(i)*pudSize
+				if !e.Valid() || !e.IsSuper() || e.Address() != wantAddr || e.Opts() != tc.v.opts {
+					t.Fatalf("entry %d = (valid %v, super %v, addr %#x, %+v), want super page at %#x with %+v", i, e.Valid(), e.IsSuper(), e.Address(), e.Opts(), wantAddr, tc.v.opts)
+				}
+			}
+		})
+	}
+}

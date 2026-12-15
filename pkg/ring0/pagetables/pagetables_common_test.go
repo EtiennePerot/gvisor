@@ -27,6 +27,7 @@ type mapping struct {
 
 type checkVisitor struct {
 	expected []mapping // Input.
+	collect  bool      // Input: only record mappings in found.
 	current  int       // Temporary.
 	found    []mapping // Output.
 	failed   string    // Output.
@@ -39,6 +40,9 @@ func (v *checkVisitor) visit(start uintptr, pte *PTE, align uintptr) bool {
 		addr:   pte.Address(),
 		opts:   pte.Opts(),
 	})
+	if v.collect {
+		return true
+	}
 	if v.failed != "" {
 		// Don't keep looking for errors.
 		return false
@@ -63,6 +67,9 @@ func (*checkVisitor) requiresAlloc() bool { return false }
 
 func (*checkVisitor) requiresSplit() bool { return false }
 
+// fillNew is never called for check: it does not allocate.
+func (*checkVisitor) fillNew(start, end uintptr, entries *PTEs, size uintptr) bool { return false }
+
 func checkMappings(t *testing.T, pt *PageTables, m []mapping) {
 	// Iterate over all the mappings.
 	w := checkWalker{
@@ -82,4 +89,16 @@ func checkMappings(t *testing.T, pt *PageTables, m []mapping) {
 	if w.visitor.failed != "" {
 		t.Errorf("%s; got %#v, wanted %#v", w.visitor.failed, w.visitor.found, w.visitor.expected)
 	}
+}
+
+// allMappings returns all the mappings in pt, in address order.
+func allMappings(pt *PageTables) []mapping {
+	w := checkWalker{
+		pageTables: pt,
+		visitor: checkVisitor{
+			collect: true,
+		},
+	}
+	w.iterateRange(0, ^uintptr(0))
+	return w.visitor.found
 }
