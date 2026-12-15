@@ -66,6 +66,11 @@
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
+// Older libc headers omit this Linux inotify watch flag.
+#ifndef IN_MASK_CREATE
+#define IN_MASK_CREATE 0x10000000
+#endif
+
 namespace gvisor {
 namespace testing {
 namespace {
