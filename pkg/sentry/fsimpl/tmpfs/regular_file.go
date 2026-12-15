@@ -705,6 +705,22 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 		offset += fd.off
 	case linux.SEEK_END:
 		offset += int64(fd.inode().impl.(*regularFile).size.Load())
+	case linux.SEEK_DATA, linux.SEEK_HOLE:
+		rf := fd.inode().impl.(*regularFile)
+		var (
+			newOff int64
+			err    error
+		)
+		if whence == linux.SEEK_DATA {
+			newOff, err = rf.seekData(offset)
+		} else {
+			newOff, err = rf.seekHole(offset)
+		}
+		if err != nil {
+			return 0, err
+		}
+		fd.off = newOff
+		return newOff, nil
 	default:
 		return 0, linuxerr.EINVAL
 	}
@@ -713,6 +729,52 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 	}
 	fd.off = offset
 	return offset, nil
+}
+
+func (rf *regularFile) seekData(offset int64) (int64, error) {
+	if offset < 0 {
+		return 0, linuxerr.ENXIO
+	}
+	rf.dataMu.RLock()
+	defer rf.dataMu.RUnlock()
+	size := rf.size.RacyLoad()
+	uoff := uint64(offset)
+	if uoff >= size {
+		return 0, linuxerr.ENXIO
+	}
+	seg := rf.data.LowerBoundSegment(uoff)
+	if !seg.Ok() || seg.Start() >= size {
+		return 0, linuxerr.ENXIO
+	}
+	if seg.Start() > uoff {
+		return int64(seg.Start()), nil
+	}
+	return offset, nil
+}
+
+func (rf *regularFile) seekHole(offset int64) (int64, error) {
+	if offset < 0 {
+		return 0, linuxerr.ENXIO
+	}
+	rf.dataMu.RLock()
+	defer rf.dataMu.RUnlock()
+	size := rf.size.RacyLoad()
+	uoff := uint64(offset)
+	if uoff >= size {
+		return 0, linuxerr.ENXIO
+	}
+	seg, gap := rf.data.Find(uoff)
+	if gap.Ok() {
+		return offset, nil
+	}
+	for seg.Ok() && seg.End() < size {
+		next, nextGap := seg.NextNonEmpty()
+		if nextGap.Ok() {
+			return int64(nextGap.Start()), nil
+		}
+		seg = next
+	}
+	return int64(size), nil
 }
 
 // +checklocks:rf.dataMu
