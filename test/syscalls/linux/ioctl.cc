@@ -147,9 +147,7 @@ TEST_F(IoctlTest, FIOASYNCSucceeds) {
 }
 
 TEST_F(IoctlTest, FIOASYNCHandlesFuseFD) {
-  // /dev/fuse FDs are a special case since they return an error from
-  // EventRegister if the FD is not initialized with a connection. This is
-  // not the case for other FD types.
+  // FUSE rejects asynchronous I/O notifications for /dev/fuse FDs.
   const FileDescriptor f = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
 
   int set = 1;
