@@ -1,4 +1,5 @@
 {
+    "bazel.buildifier.executable": "@buildifier_prebuilt//:buildifier",
     "files.associations": {
         ".clangd": "yaml"
     },
