@@ -427,13 +427,8 @@ only nitpick or rehash previous findings that have already been rejected or
 listed as disputed. Follow-up rounds of adversarial review should still start
 with no more context than the first round, though you may include minimal
 context to avoid rehashing findings if the same finding comes up in at least two
-consecutive rounds of review. If a third consecutive round for the same request
-from the human (a new request resets the count; your own follow-up work does
-not) still leads you to change code or test logic, stop and ask the human how to
-proceed. If findings from a round of review have converged on functional changes
-and only touch on tests/comments, then future rounds of review past this round
-no longer need to run some agents (e.g. security and performance no longer
-apply), since functional changes have already converged.
+consecutive rounds of review. Once functional changes have converged,
+subsequent rounds need only agents relevant to remaining tests or comments.
 
 After you are done with these rounds of review, if they caused significant
 changes beyond your initial implementation or the human's initial request, or if
