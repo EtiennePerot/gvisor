@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	// iperf server listen port.
+	// iperf3 server listen port.
 	iperfPort = 5001
 	// Published port on DING forwarded to a sub-container's iperfPort.
 	pubPort      = 5002
@@ -77,6 +77,16 @@ type topology struct {
 	nodes     []*node
 }
 
+// iperf3ServerArgs returns the iperf3 server command for iperfPort.
+func iperf3ServerArgs() []string {
+	return []string{"iperf3", "-s", "-p", strconv.Itoa(iperfPort), "--forceflush"}
+}
+
+// iperf3ReadyLog returns the server log substring emitted once listening.
+func iperf3ReadyLog() string {
+	return fmt.Sprintf("Server listening on %d", iperfPort)
+}
+
 // cleanUp tears down all nodes in reverse creation order.
 func (t *topology) cleanUp(ctx context.Context) {
 	for i := len(t.nodes) - 1; i >= 0; i-- {
@@ -87,7 +97,7 @@ func (t *topology) cleanUp(ctx context.Context) {
 }
 
 func waitForIperfServer(ctx context.Context, fetchLogs func(context.Context) (string, error)) error {
-	wantLog := fmt.Sprintf("Server listening on TCP port %d", iperfPort)
+	wantLog := iperf3ReadyLog()
 	pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	return testutil.PollContext(pollCtx, func() error {
@@ -96,13 +106,13 @@ func waitForIperfServer(ctx context.Context, fetchLogs func(context.Context) (st
 			return err
 		}
 		if !strings.Contains(out, wantLog) {
-			return fmt.Errorf("iperf server not ready yet (logs=%q)", out)
+			return fmt.Errorf("iperf3 server not ready yet (logs=%q)", out)
 		}
 		return nil
 	})
 }
 
-// newHost starts a runc container on the host running an iperf server
+// newHost starts a runc container on the host running an iperf3 server
 // and adds it to the topology.
 func (t *topology) newHost(ctx context.Context) (*node, error) {
 	c := t.machine.GetNativeContainer(ctx, t.logger)
@@ -112,11 +122,11 @@ func (t *topology) newHost(ctx context.Context) (*node, error) {
 			mobyutil.CleanUpContainer(ctx, c)
 		}
 	}()
-	if err := c.Spawn(ctx, dockerutil.RunOpts{Image: "moby"}, "iperf", "-s", "-p", strconv.Itoa(iperfPort)); err != nil {
+	if err := c.Spawn(ctx, dockerutil.RunOpts{Image: "moby"}, iperf3ServerArgs()...); err != nil {
 		return nil, fmt.Errorf("failed to spawn host container: %w", err)
 	}
-	if out, err := c.WaitForOutput(ctx, fmt.Sprintf("Server listening on TCP port %d", iperfPort), 10*time.Second); err != nil {
-		return nil, fmt.Errorf("failed to wait for host iperf server: %w (%s)", err, out)
+	if out, err := c.WaitForOutput(ctx, iperf3ReadyLog(), 10*time.Second); err != nil {
+		return nil, fmt.Errorf("failed to wait for host iperf3 server: %w (%s)", err, out)
 	}
 	ip, err := c.FindIP(ctx, false /* ipv6 */)
 	if err != nil {
@@ -134,7 +144,7 @@ func (t *topology) newHost(ctx context.Context) (*node, error) {
 	return n, nil
 }
 
-// newDING starts a gVisor DING container running dockerd and an iperf server,
+// newDING starts a gVisor DING container running dockerd and an iperf3 server,
 // loads the busybox image and adds it to the topology.
 func (t *topology) newDING(ctx context.Context) (*dingNode, error) {
 	t.dingCount++
@@ -160,16 +170,16 @@ func (t *topology) newDING(ctx context.Context) (*dingNode, error) {
 	if out, err := d.Exec(ctx, dockerutil.ExecOpts{}, "docker", "load", "-i", "/docker-images/busybox.tar"); err != nil {
 		return nil, fmt.Errorf("docker load failed: %w (%s)", err, out)
 	}
-	// Start a background iperf server on DING itself and wait until it listens.
-	const iperfLogPath = "/tmp/iperf.log"
-	iperfCmd := fmt.Sprintf("iperf -s -p %d </dev/null >%s 2>&1 &", iperfPort, iperfLogPath)
+	// Start a background iperf3 server on DING itself and wait until it listens.
+	const iperfLogPath = "/tmp/iperf3.log"
+	iperfCmd := fmt.Sprintf("%s </dev/null >%s 2>&1 &", strings.Join(iperf3ServerArgs(), " "), iperfLogPath)
 	if out, err := d.Exec(ctx, dockerutil.ExecOpts{}, "sh", "-c", iperfCmd); err != nil {
-		return nil, fmt.Errorf("failed to start DING iperf server: %w (%s)", err, out)
+		return nil, fmt.Errorf("failed to start DING iperf3 server: %w (%s)", err, out)
 	}
 	if err := waitForIperfServer(ctx, func(ctx context.Context) (string, error) {
 		return d.Exec(ctx, dockerutil.ExecOpts{}, "cat", iperfLogPath)
 	}); err != nil {
-		return nil, fmt.Errorf("waiting for DING iperf server: %w", err)
+		return nil, fmt.Errorf("waiting for DING iperf3 server: %w", err)
 	}
 	n := &node{
 		ip: ip.String(),
@@ -208,33 +218,34 @@ func (d *dingNode) createNetwork(ctx context.Context, netName string) (string, e
 	return d.dockerInspect(ctx, "{{(index .IPAM.Config 0).Gateway}}", netName)
 }
 
-// newSubContainer starts a DINGSubContainer running an iperf server
+// newSubContainer starts a DINGSubContainer running an iperf3 server
 // and adds it to the topology.
 func (d *dingNode) newSubContainer(ctx context.Context, name, netName, portMap string) (*node, error) {
 	// `docker run` arguments:
 	// - `-d --name <name> --network <net>`: run detached on the target bridge.
-	// - `-v /usr/bin/iperf`, `-v /usr/lib`, `-v /lib`: busybox:latest does not
-	//   include iperf, so bind-mount DING's iperf binary and shared libraries
+	// - `-v /usr/bin/iperf3`, `-v /usr/lib`, `-v /lib`: busybox:latest does not
+	//   include iperf3, so bind-mount DING's iperf3 binary and shared libraries
 	//   read-only into the sub-container.
 	args := []string{
 		"docker", "run", "-d",
 		"--name", name,
 		"--network", netName,
-		"-v", "/usr/bin/iperf:/usr/bin/iperf:ro",
+		"-v", "/usr/bin/iperf3:/usr/bin/iperf3:ro",
 		"-v", "/usr/lib:/usr/lib:ro",
 		"-v", "/lib:/lib:ro",
 	}
 	if portMap != "" {
 		args = append(args, "--publish", portMap)
 	}
-	args = append(args, "busybox:latest", "iperf", "-s", "--port", strconv.Itoa(iperfPort))
+	args = append(args, "busybox:latest")
+	args = append(args, iperf3ServerArgs()...)
 	if out, err := d.runCmd(ctx, args...); err != nil {
 		return nil, fmt.Errorf("docker run %s failed: %w (%s)", name, err, out)
 	}
 	if err := waitForIperfServer(ctx, func(ctx context.Context) (string, error) {
 		return d.runCmd(ctx, "docker", "logs", name)
 	}); err != nil {
-		return nil, fmt.Errorf("waiting for %s iperf server: %w", name, err)
+		return nil, fmt.Errorf("waiting for %s iperf3 server: %w", name, err)
 	}
 	ip, err := d.dockerInspect(ctx, "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name)
 	if err != nil {
@@ -252,7 +263,7 @@ func (d *dingNode) newSubContainer(ctx context.Context, name, netName, portMap s
 }
 
 // BenchmarkDockerNetwork benchmarks IPv4 TCP throughput across Host, DING, and
-// DINGSubContainer network topologies using iperf.
+// DINGSubContainer network topologies using iperf3.
 func BenchmarkDockerNetwork(b *testing.B) {
 	dockerutil.SkipIfPGO(b)
 	ctx := context.Background()
@@ -491,7 +502,7 @@ func BenchmarkDockerNetwork(b *testing.B) {
 			if err != nil {
 				b.Fatalf("failed to set up topology: %v", err)
 			}
-			iperf := tools.Iperf{
+			iperf := tools.Iperf3{
 				Num: b.N, // KB.
 			}
 			cmd := iperf.MakeCmd(targetIP, tc.port)
@@ -501,7 +512,7 @@ func BenchmarkDockerNetwork(b *testing.B) {
 			b.ResetTimer()
 			out, err := client.runCmd(runCtx, cmd...)
 			if err != nil {
-				b.Fatalf("failed to run iperf: %v (%s)", err, out)
+				b.Fatalf("failed to run iperf3: %v (%s)", err, out)
 			}
 			b.StopTimer()
 			iperf.Report(b, out)

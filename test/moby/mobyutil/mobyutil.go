@@ -97,9 +97,10 @@ func StartContainer(ctx context.Context, logger testutil.Logger, machine harness
 		}
 	}()
 	opts := dockerutil.RunOpts{
-		Image:      "moby",
-		Privileged: !isGVisor,
-		CapAdd:     DockerInGvisorCapabilities(),
+		Image:        "moby",
+		Privileged:   !isGVisor,
+		CapAdd:       DockerInGvisorCapabilities(),
+		SecurityOpts: []string{"seccomp=unconfined"},
 	}
 	// Mount tmpfs on /tmp for --data-root because overlay2 cannot use the
 	// container's overlay root as an upperdir for nested overlay mounts.
