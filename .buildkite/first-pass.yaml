@@ -48,7 +48,7 @@ steps:
   - <<: *common
     <<: *source_test
     label: ":test_tube: Unit tests (cgroupv2)"
-    command: make unit-tests
+    command: make unit-tests BAZEL_OPTIONS+=--build_tests_only
   - <<: *common
     <<: *docker
     # This variant is not really a source test, but we annotate it as such to
