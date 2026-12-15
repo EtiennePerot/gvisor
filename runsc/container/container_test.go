@@ -4823,6 +4823,60 @@ func TestRlimitsExec(t *testing.T) {
 	}
 }
 
+// TestSpecMemoryLimitWithoutCgroup checks that `/proc/meminfo` reports the
+// memory limit of the spec when the sandbox has no cgroup.
+func TestSpecMemoryLimitWithoutCgroup(t *testing.T) {
+	const memLimit = 512 << 20
+	hostMem, err := hostos.TotalSystemMemory()
+	if err != nil {
+		t.Fatalf("cannot get host memory: %v", err)
+	}
+	if hostMem <= memLimit {
+		t.Skipf("host memory (%d bytes) is not above the limit (%d bytes)", hostMem, memLimit)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	spec.Linux = &specs.Linux{
+		Resources: &specs.LinuxResources{
+			Memory: &specs.LinuxMemory{Limit: int64Ptr(memLimit)},
+		},
+	}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if cont.Sandbox.CgroupJSON.Cgroup != nil {
+		t.Fatalf("sandbox has a cgroup")
+	}
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	out, err := executeCombinedOutput(conf, cont, nil, "/bin/grep", "MemTotal:", "/proc/meminfo")
+	if err != nil {
+		t.Fatalf("cannot read /proc/meminfo: %v, output: %s", err, out)
+	}
+	var memTotalKB uint64
+	if _, err := fmt.Sscanf(string(out), "MemTotal: %d kB", &memTotalKB); err != nil {
+		t.Fatalf("cannot parse %q: %v", out, err)
+	}
+	if got, want := memTotalKB, uint64(memLimit/1024); got != want {
+		t.Errorf("MemTotal is %d kB, expected %d kB", got, want)
+	}
+}
+
 // TestUsage checks that usage generates the expected memory usage.
 func TestUsage(t *testing.T) {
 	spec, conf := sleepSpecConf(t)
