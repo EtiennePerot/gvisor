@@ -15,6 +15,7 @@
 package multicast
 
 import (
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -26,7 +27,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 )
 
 var (
-	defaultAddress            = testutil.MustParse4("192.168.1.1")
+	defaultAddress            = netip.AddrFrom4([4]byte{192, 168, 1, 1})
 	defaultRouteKey           = stack.UnicastSourceAndMulticastDestination{Source: defaultAddress, Destination: defaultAddress}
 	defaultOutgoingInterfaces = []stack.MulticastRouteOutgoingInterface{{ID: outgoingNICID, MinTTL: defaultMinTTL}}
 	defaultRoute              = stack.MulticastRoute{inputNICID, defaultOutgoingInterfaces}
@@ -407,7 +407,7 @@ func TestRemoveInstalledRouteWithNoMatchingRoute(t *testing.T) {
 }
 
 func TestRemoveAllInstalledRoutes(t *testing.T) {
-	otherAddress := testutil.MustParse4("192.168.2.1")
+	otherAddress := netip.AddrFrom4([4]byte{192, 168, 2, 1})
 
 	table := RouteTable{}
 	defer table.Close()

@@ -27,7 +27,6 @@ go_test(
     deps = [
         "//pkg/rand",
         "//pkg/tcpip",
-        "//pkg/tcpip/testutil",
         "@com_github_google_go_cmp//cmp:go_default_library",
     ],
 )

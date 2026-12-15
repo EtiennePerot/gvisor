@@ -33,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/tests/utils"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
@@ -99,20 +98,20 @@ var (
 	v4Addrs = map[addrType]netip.Addr{
 		anyAddr:                header.IPv4Any,
 		emptyAddr:              {},
-		linkLocalMulticastAddr: testutil.MustParse4("224.0.0.1"),
-		linkLocalUnicastAddr:   testutil.MustParse4("169.254.0.10"),
-		multicastAddr:          testutil.MustParse4("225.0.0.0"),
-		otherMulticastAddr:     testutil.MustParse4("225.0.0.1"),
+		linkLocalMulticastAddr: netip.AddrFrom4([4]byte{224, 0, 0, 1}),
+		linkLocalUnicastAddr:   netip.AddrFrom4([4]byte{169, 254, 0, 10}),
+		multicastAddr:          netip.AddrFrom4([4]byte{225, 0, 0, 0}),
+		otherMulticastAddr:     netip.AddrFrom4([4]byte{225, 0, 0, 1}),
 		remoteUnicastAddr:      utils.RemoteIPv4Addr,
 	}
 
 	v6Addrs = map[addrType]netip.Addr{
 		anyAddr:                header.IPv6Any,
 		emptyAddr:              {},
-		linkLocalMulticastAddr: testutil.MustParse6("ff02::a"),
-		linkLocalUnicastAddr:   testutil.MustParse6("fe80::a"),
-		multicastAddr:          testutil.MustParse6("ff0e::a"),
-		otherMulticastAddr:     testutil.MustParse6("ff0e::b"),
+		linkLocalMulticastAddr: netip.MustParseAddr("ff02::a"),
+		linkLocalUnicastAddr:   netip.MustParseAddr("fe80::a"),
+		multicastAddr:          netip.MustParseAddr("ff0e::a"),
+		otherMulticastAddr:     netip.MustParseAddr("ff0e::b"),
 		remoteUnicastAddr:      utils.RemoteIPv6Addr,
 	}
 

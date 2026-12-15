@@ -24,7 +24,6 @@ go_library(
         "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/prependable",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/icmp",
     ],
 )

@@ -4313,26 +4313,26 @@ func TestRejectMartianMappedPackets(t *testing.T) {
 		{
 			name:            "bad source",
 			wantSrcReceived: 1,
-			srcAddr:         testutil.MustParse6("::ffff:1.2.3.4"),
-			dstAddr:         testutil.MustParse6("fe80::2"),
+			srcAddr:         netip.MustParseAddr("::ffff:1.2.3.4"),
+			dstAddr:         netip.MustParseAddr("fe80::2"),
 		},
 		{
 			name:            "bad destination",
 			wantDstReceived: 1,
-			srcAddr:         testutil.MustParse6("fe80::2"),
-			dstAddr:         testutil.MustParse6("::ffff:1.2.3.4"),
+			srcAddr:         netip.MustParseAddr("fe80::2"),
+			dstAddr:         netip.MustParseAddr("::ffff:1.2.3.4"),
 		},
 		{
 			name:            "bad source and destination",
 			wantSrcReceived: 1,
 			wantDstReceived: 1,
-			srcAddr:         testutil.MustParse6("::ffff:1.2.3.4"),
-			dstAddr:         testutil.MustParse6("::ffff:5.6.7.8"),
+			srcAddr:         netip.MustParseAddr("::ffff:1.2.3.4"),
+			dstAddr:         netip.MustParseAddr("::ffff:5.6.7.8"),
 		},
 		{
 			name:          "valid source and destination",
 			wantDelivered: 1,
-			srcAddr:       testutil.MustParse6("fe80::2"),
+			srcAddr:       netip.MustParseAddr("fe80::2"),
 			dstAddr:       header.IPv6AllNodesMulticastAddress,
 		},
 	}
@@ -4513,8 +4513,8 @@ func TestForwardingTCPChecksum(t *testing.T) {
 }
 
 func TestRecalculateChecksum(t *testing.T) {
-	src := testutil.MustParse6("2001:db8::1")
-	dst := testutil.MustParse6("2001:db8::2")
+	src := netip.MustParseAddr("2001:db8::1")
+	dst := netip.MustParseAddr("2001:db8::2")
 
 	// Expected checksums below are precomputed using a Python scapy lib.
 	tests := []struct {

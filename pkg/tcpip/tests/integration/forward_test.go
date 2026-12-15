@@ -32,7 +32,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/tests/utils"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -371,8 +370,8 @@ func TestUnicastForwarding(t *testing.T) {
 	)
 
 	var (
-		ipv4LinkLocalUnicastAddr = testutil.MustParse4("169.254.0.10")
-		ipv6LinkLocalUnicastAddr = testutil.MustParse6("fe80::a")
+		ipv4LinkLocalUnicastAddr = netip.AddrFrom4([4]byte{169, 254, 0, 10})
+		ipv6LinkLocalUnicastAddr = netip.MustParseAddr("fe80::a")
 	)
 
 	tests := []struct {

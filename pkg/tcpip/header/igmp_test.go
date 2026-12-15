@@ -23,7 +23,6 @@ import (
 
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 // TestIGMPHeader tests the functions within header.igmp
@@ -50,7 +49,7 @@ func TestIGMPHeader(t *testing.T) {
 		t.Errorf("got igmpHeader.Checksum() = %x, want = %x", got, want)
 	}
 
-	if got, want := igmpHeader.GroupAddress(), testutil.MustParse4("1.2.3.4"); got != want {
+	if got, want := igmpHeader.GroupAddress(), netip.AddrFrom4([4]byte{1, 2, 3, 4}); got != want {
 		t.Errorf("got igmpHeader.GroupAddress() = %s, want = %s", got, want)
 	}
 
@@ -75,7 +74,7 @@ func TestIGMPHeader(t *testing.T) {
 		t.Errorf("got igmpHeader.Checksum() = %x, want = %x", got, checksum)
 	}
 
-	groupAddress := testutil.MustParse4("4.3.2.1")
+	groupAddress := netip.AddrFrom4([4]byte{4, 3, 2, 1})
 	igmpHeader.SetGroupAddress(groupAddress)
 	if got := igmpHeader.GroupAddress(); got != groupAddress {
 		t.Errorf("got igmpHeader.GroupAddress() = %s, want = %s", got, groupAddress)
@@ -157,9 +156,9 @@ func TestIGMPv3Query(t *testing.T) {
 	}
 
 	sourceAddrs := []netip.Addr{
-		testutil.MustParse4("1.0.0.1"),
-		testutil.MustParse4("2.0.0.2"),
-		testutil.MustParse4("3.0.0.3"),
+		netip.AddrFrom4([4]byte{1, 0, 0, 1}),
+		netip.AddrFrom4([4]byte{2, 0, 0, 2}),
+		netip.AddrFrom4([4]byte{3, 0, 0, 3}),
 	}
 
 	sources := []struct {
@@ -277,13 +276,13 @@ func TestIGMPv3Query(t *testing.T) {
 
 func TestIGMPv3Report(t *testing.T) {
 	var (
-		mcastAddr1 = testutil.MustParse4("224.1.0.1")
-		mcastAddr2 = testutil.MustParse4("224.2.0.2")
-		mcastAddr3 = testutil.MustParse4("224.3.0.3")
+		mcastAddr1 = netip.AddrFrom4([4]byte{224, 1, 0, 1})
+		mcastAddr2 = netip.AddrFrom4([4]byte{224, 2, 0, 2})
+		mcastAddr3 = netip.AddrFrom4([4]byte{224, 3, 0, 3})
 
-		srcAddr1 = testutil.MustParse4("1.0.0.1")
-		srcAddr2 = testutil.MustParse4("2.0.0.2")
-		srcAddr3 = testutil.MustParse4("3.0.0.3")
+		srcAddr1 = netip.AddrFrom4([4]byte{1, 0, 0, 1})
+		srcAddr2 = netip.AddrFrom4([4]byte{2, 0, 0, 2})
+		srcAddr3 = netip.AddrFrom4([4]byte{3, 0, 0, 3})
 	)
 
 	tests := []struct {

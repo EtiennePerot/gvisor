@@ -19,7 +19,6 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 func TestIsValidUnicastEthernetAddress(t *testing.T) {
@@ -144,7 +143,7 @@ func TestEthernetAddressFromMulticastIPv4Address(t *testing.T) {
 }
 
 func TestEthernetAddressFromMulticastIPv6Address(t *testing.T) {
-	addr := testutil.MustParse6("ff02:304:506:708:90a:b0c:d0e:f1a")
+	addr := netip.MustParseAddr("ff02:304:506:708:90a:b0c:d0e:f1a")
 	if got, want := EthernetAddressFromMulticastIPv6Address(addr), tcpip.LinkAddress("\x33\x33\x0d\x0e\x0f\x1a"); got != want {
 		t.Fatalf("got EthernetAddressFromMulticastIPv6Address(%s) = %s, want = %s", addr, got, want)
 	}

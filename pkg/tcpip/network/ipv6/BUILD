@@ -81,6 +81,5 @@ go_test(
         "//pkg/tcpip/link/channel",
         "//pkg/tcpip/network/internal/testutil",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
     ],
 )

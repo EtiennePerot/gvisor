@@ -16,6 +16,7 @@ package multicast_test
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -26,7 +27,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/network/internal/multicast"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const (
@@ -38,7 +38,7 @@ const (
 
 // Example shows how to interact with a multicast RouteTable.
 func Example() {
-	address := testutil.MustParse4("192.168.1.1")
+	address := netip.AddrFrom4([4]byte{192, 168, 1, 1})
 	defaultOutgoingInterfaces := []stack.MulticastRouteOutgoingInterface{{ID: outgoingNICID, MinTTL: defaultMinTTL}}
 	routeKey := stack.UnicastSourceAndMulticastDestination{Source: address, Destination: address}
 	multicastRoute := stack.MulticastRoute{inputNICID, defaultOutgoingInterfaces}

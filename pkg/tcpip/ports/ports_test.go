@@ -23,7 +23,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	cryptorand "gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const (
@@ -32,8 +31,8 @@ const (
 )
 
 var (
-	fakeIPAddress  = testutil.MustParse4("8.8.8.8")
-	fakeIPAddress1 = testutil.MustParse4("8.8.8.9")
+	fakeIPAddress  = netip.AddrFrom4([4]byte{8, 8, 8, 8})
+	fakeIPAddress1 = netip.AddrFrom4([4]byte{8, 8, 8, 9})
 )
 
 type portReserveTestAction struct {

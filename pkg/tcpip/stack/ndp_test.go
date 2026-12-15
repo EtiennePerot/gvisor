@@ -36,16 +36,15 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/prependable"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 var (
-	addr1 = testutil.MustParse6("a00::1")
-	addr2 = testutil.MustParse6("a00::2")
-	addr3 = testutil.MustParse6("a00::3")
+	addr1 = netip.MustParseAddr("a00::1")
+	addr2 = netip.MustParseAddr("a00::2")
+	addr3 = netip.MustParseAddr("a00::3")
 )
 
 const (
@@ -1362,7 +1361,7 @@ func TestDynamicConfigurationsDisabled(t *testing.T) {
 		maxRtrSolicitDelay = time.Second
 	)
 
-	prefix := netip.PrefixFrom(testutil.MustParse6("102:304:506:708::"), 64)
+	prefix := netip.PrefixFrom(netip.MustParseAddr("102:304:506:708::"), 64)
 
 	tests := []struct {
 		name   string
@@ -1548,7 +1547,7 @@ func testWithRAs(t *testing.T, f func(*testing.T, ipv6.HandleRAsConfiguration, b
 func TestOffLinkRouteDiscovery(t *testing.T) {
 	const nicID = 1
 
-	moreSpecificPrefix := netip.PrefixFrom(testutil.MustParse6("a00::"), 16)
+	moreSpecificPrefix := netip.PrefixFrom(netip.MustParseAddr("a00::"), 16)
 	tests := []struct {
 		name string
 
@@ -1862,7 +1861,7 @@ func TestPrefixDiscovery(t *testing.T) {
 }
 
 func TestPrefixDiscoveryWithInfiniteLifetime(t *testing.T) {
-	prefix := netip.PrefixFrom(testutil.MustParse6("102:304:506:708::"), 64)
+	prefix := netip.PrefixFrom(netip.MustParseAddr("102:304:506:708::"), 64)
 
 	subnet := prefix.Masked()
 

@@ -530,8 +530,8 @@ func TestForwardingWithLinkResolutionFailure(t *testing.T) {
 			name:                   "IPv4 Host unreachable",
 			networkProtocolFactory: []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
 			networkProtocolNumber:  header.IPv4ProtocolNumber,
-			sourceAddr:             tcptestutil.MustParse4("10.0.0.2"),
-			destAddr:               tcptestutil.MustParse4("11.0.0.2"),
+			sourceAddr:             netip.AddrFrom4([4]byte{10, 0, 0, 2}),
+			destAddr:               netip.AddrFrom4([4]byte{11, 0, 0, 2}),
 			incomingAddr:           netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8),
 
 			outgoingAddr: netip.PrefixFrom(netip.AddrFrom4([4]byte{11, 0, 0, 1}), 8),
@@ -546,8 +546,8 @@ func TestForwardingWithLinkResolutionFailure(t *testing.T) {
 			name:                   "IPv6 Host unreachable",
 			networkProtocolFactory: []stack.NetworkProtocolFactory{ipv6.NewProtocol},
 			networkProtocolNumber:  header.IPv6ProtocolNumber,
-			sourceAddr:             tcptestutil.MustParse6("10::2"),
-			destAddr:               tcptestutil.MustParse6("11::2"),
+			sourceAddr:             netip.MustParseAddr("10::2"),
+			destAddr:               netip.MustParseAddr("11::2"),
 			incomingAddr:           netip.PrefixFrom(netip.MustParseAddr("10::1"), 64),
 
 			outgoingAddr: netip.PrefixFrom(netip.MustParseAddr("11::1"), 64),

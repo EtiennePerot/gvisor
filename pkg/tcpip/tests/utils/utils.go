@@ -31,7 +31,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/prependable"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 )
 
@@ -61,44 +60,44 @@ const (
 
 // Common IP addresses used by tests.
 var (
-	Ipv4Addr = netip.PrefixFrom(testutil.MustParse4("192.168.1.58"), 24)
+	Ipv4Addr = netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 24)
 
 	Ipv4Subnet      = Ipv4Addr.Masked()
 	Ipv4SubnetBcast = header.IPv4SubnetBroadcast(Ipv4Subnet)
 
-	Ipv6Addr = netip.PrefixFrom(testutil.MustParse6("200a::1"), 64)
+	Ipv6Addr = netip.PrefixFrom(netip.MustParseAddr("200a::1"), 64)
 
 	Ipv6Subnet      = Ipv6Addr.Masked()
-	Ipv6SubnetBcast = testutil.MustParse6("200a::ffff:ffff:ffff:ffff")
+	Ipv6SubnetBcast = netip.MustParseAddr("200a::ffff:ffff:ffff:ffff")
 
 	Ipv4Addr1 = tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse4("192.168.0.1"), 24),
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 1}), 24),
 	}
 	Ipv4Addr2 = tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse4("192.168.0.2"), 8),
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 2}), 8),
 	}
 	Ipv4Addr3 = tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse4("192.168.0.3"), 8),
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 3}), 8),
 	}
 	Ipv6Addr1 = tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse6("a::1"), 64),
+		AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::1"), 64),
 	}
 	Ipv6Addr2 = tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse6("a::2"), 64),
+		AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::2"), 64),
 	}
 	Ipv6Addr3 = tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse6("a::3"), 64),
+		AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::3"), 64),
 	}
 
 	// Remote addrs.
-	RemoteIPv4Addr = testutil.MustParse4("10.0.0.1")
-	RemoteIPv6Addr = testutil.MustParse6("200b::1")
+	RemoteIPv4Addr = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	RemoteIPv6Addr = netip.MustParseAddr("200b::1")
 )
 
 // Common ports for testing.
@@ -111,35 +110,35 @@ const (
 var (
 	Host1IPv4Addr = tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse4("192.168.0.2"), 24),
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 2}), 24),
 	}
 	RouterNIC1IPv4Addr = tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse4("192.168.0.1"), 24),
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 1}), 24),
 	}
 	RouterNIC2IPv4Addr = tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse4("10.0.0.3"), 8),
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 3}), 8),
 	}
 	Host2IPv4Addr = tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse4("10.0.0.2"), 8),
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 2}), 8),
 	}
 	Host1IPv6Addr = tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse6("a::2"), 64),
+		AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::2"), 64),
 	}
 	RouterNIC1IPv6Addr = tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse6("a::1"), 64),
+		AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::1"), 64),
 	}
 	RouterNIC2IPv6Addr = tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse6("b::1"), 64),
+		AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("b::1"), 64),
 	}
 	Host2IPv6Addr = tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(testutil.MustParse6("b::2"), 64),
+		AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("b::2"), 64),
 	}
 )
 

@@ -20,8 +20,6 @@ import (
 	"net/netip"
 	"testing"
 	"time"
-
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 func TestMLD(t *testing.T) {
@@ -152,9 +150,9 @@ func TestMLDv2Query(t *testing.T) {
 	}
 
 	sourceAddrs := []netip.Addr{
-		testutil.MustParse6("a00::a"),
-		testutil.MustParse6("b00::b"),
-		testutil.MustParse6("c00::c"),
+		netip.MustParseAddr("a00::a"),
+		netip.MustParseAddr("b00::b"),
+		netip.MustParseAddr("c00::c"),
 	}
 
 	sources := []struct {
@@ -269,13 +267,13 @@ func TestMLDv2Query(t *testing.T) {
 
 func TestMLDv2Report(t *testing.T) {
 	var (
-		mcastAddr1 = testutil.MustParse6("ff02::a")
-		mcastAddr2 = testutil.MustParse6("ff02::b")
-		mcastAddr3 = testutil.MustParse6("ff02::c")
+		mcastAddr1 = netip.MustParseAddr("ff02::a")
+		mcastAddr2 = netip.MustParseAddr("ff02::b")
+		mcastAddr3 = netip.MustParseAddr("ff02::c")
 
-		srcAddr1 = testutil.MustParse6("a::a")
-		srcAddr2 = testutil.MustParse6("b::b")
-		srcAddr3 = testutil.MustParse6("c::c")
+		srcAddr1 = netip.MustParseAddr("a::a")
+		srcAddr2 = netip.MustParseAddr("b::b")
+		srcAddr3 = netip.MustParseAddr("c::c")
 	)
 
 	tests := []struct {

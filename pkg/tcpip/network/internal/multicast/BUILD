@@ -28,7 +28,6 @@ go_test(
         "//pkg/tcpip",
         "//pkg/tcpip/faketime",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
         "@com_github_google_go_cmp//cmp:go_default_library",
         "@com_github_google_go_cmp//cmp/cmpopts:go_default_library",
     ],
@@ -45,6 +44,5 @@ go_test(
         "//pkg/tcpip",
         "//pkg/tcpip/faketime",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
     ],
 )

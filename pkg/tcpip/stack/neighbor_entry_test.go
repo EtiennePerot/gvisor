@@ -28,7 +28,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const (
@@ -41,8 +40,8 @@ const (
 )
 
 var (
-	entryTestAddr1 = testutil.MustParse6("a::1")
-	entryTestAddr2 = testutil.MustParse6("a::2")
+	entryTestAddr1 = netip.MustParseAddr("a::1")
+	entryTestAddr2 = netip.MustParseAddr("a::2")
 )
 
 // runImmediatelyScheduledJobs runs all jobs scheduled to run at the current

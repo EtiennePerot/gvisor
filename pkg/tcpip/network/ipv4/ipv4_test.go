@@ -41,7 +41,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/prependable"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/raw"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -172,7 +171,7 @@ func TestDropOtherHostPackets(t *testing.T) {
 			if err := s.CreateNIC(1, ch); err != nil {
 				t.Fatalf("CreateNIC(1, _): %s", err)
 			}
-			addr := testutil.MustParse4("10.0.0.1")
+			addr := netip.AddrFrom4([4]byte{10, 0, 0, 1})
 			protocolAddr := tcpip.ProtocolAddress{
 				Protocol:          ipv4.ProtocolNumber,
 				AddressWithPrefix: tcpip.FullPrefix(addr),
@@ -187,7 +186,7 @@ func TestDropOtherHostPackets(t *testing.T) {
 				TotalLength: header.IPv4MinimumSize,
 				TTL:         64,
 				Protocol:    uint8(udp.ProtocolNumber),
-				SrcAddr:     testutil.MustParse4("10.0.0.2"),
+				SrcAddr:     netip.AddrFrom4([4]byte{10, 0, 0, 2}),
 				DstAddr:     addr,
 			})
 			ip.SetChecksum(^ip.CalculateChecksum())
@@ -212,17 +211,17 @@ const (
 )
 
 var (
-	incomingIPv4Addr = netip.PrefixFrom(testutil.MustParse4("10.0.0.1"), 8)
+	incomingIPv4Addr = netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8)
 
-	outgoingIPv4Addr = netip.PrefixFrom(testutil.MustParse4("11.0.0.1"), 8)
+	outgoingIPv4Addr = netip.PrefixFrom(netip.AddrFrom4([4]byte{11, 0, 0, 1}), 8)
 
 	defaultEndpointConfigs = map[tcpip.NICID]netip.Prefix{
 		incomingNICID: incomingIPv4Addr,
 		outgoingNICID: outgoingIPv4Addr,
 	}
-	multicastIPv4Addr = testutil.MustParse4("225.0.0.0")
-	remoteIPv4Addr1   = testutil.MustParse4("10.0.0.2")
-	remoteIPv4Addr2   = testutil.MustParse4("11.0.0.2")
+	multicastIPv4Addr = netip.AddrFrom4([4]byte{225, 0, 0, 0})
+	remoteIPv4Addr1   = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	remoteIPv4Addr2   = netip.AddrFrom4([4]byte{11, 0, 0, 2})
 )
 
 func TestAddMulticastRouteIPv4Errors(t *testing.T) {
@@ -396,7 +395,7 @@ func checkFragements(t *testing.T, ep *channel.Endpoint, expectedFragments []fra
 func TestForwarding(t *testing.T) {
 	const randomTimeOffset = 0x10203040
 
-	unreachableIPv4Addr := testutil.MustParse4("12.0.0.2")
+	unreachableIPv4Addr := netip.AddrFrom4([4]byte{12, 0, 0, 2})
 
 	tests := []struct {
 		name                                 string
@@ -4152,8 +4151,8 @@ func TestCloseLocking(t *testing.T) {
 	)
 
 	var (
-		src = testutil.MustParse4("16.0.0.1")
-		dst = testutil.MustParse4("16.0.0.2")
+		src = netip.AddrFrom4([4]byte{16, 0, 0, 1})
+		dst = netip.AddrFrom4([4]byte{16, 0, 0, 2})
 	)
 
 	ctx := newTestContext()

@@ -33,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/prependable"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/tests/utils"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -455,7 +454,7 @@ func TestReuseAddrAndBroadcast(t *testing.T) {
 		nicID     = 1
 		localPort = 9000
 	)
-	loopbackBroadcast := testutil.MustParse4("127.255.255.255")
+	loopbackBroadcast := netip.AddrFrom4([4]byte{127, 255, 255, 255})
 
 	tests := []struct {
 		name          string
@@ -797,7 +796,7 @@ func TestAddMembershipInterfacePrecedence(t *testing.T) {
 	// This address is nonsensical. If the precedence is correct, this should not
 	// matter, because ADD_IP_MEMBERSHIP should consider the interface index
 	// and use that before checking the address.
-	localAddr := netip.PrefixFrom(testutil.MustParse4("8.0.8.0"), 24)
+	localAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{8, 0, 8, 0}), 24)
 
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},

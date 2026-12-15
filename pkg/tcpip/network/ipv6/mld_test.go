@@ -31,14 +31,13 @@ import (
 	iptestutil "gvisor.dev/gvisor/pkg/tcpip/network/internal/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 var (
-	linkLocalAddr       = testutil.MustParse6("fe80::1")
-	globalAddr          = testutil.MustParse6("a80::1")
-	globalMulticastAddr = testutil.MustParse6("ff05:100::2")
-	unusedMulticastAddr = testutil.MustParse6("ff05:100::3")
+	linkLocalAddr       = netip.MustParseAddr("fe80::1")
+	globalAddr          = netip.MustParseAddr("a80::1")
+	globalMulticastAddr = netip.MustParseAddr("ff05:100::2")
+	unusedMulticastAddr = netip.MustParseAddr("ff05:100::3")
 
 	linkLocalAddrSNMC = header.SolicitedNodeAddr(linkLocalAddr)
 	globalAddrSNMC    = header.SolicitedNodeAddr(globalAddr)
@@ -464,7 +463,7 @@ func createAndInjectMLDPacket(e *channel.Endpoint, mldType header.ICMPv6Type, ho
 
 func TestMLDPacketValidation(t *testing.T) {
 	const nicID = 1
-	linkLocalAddr2 := testutil.MustParse6("fe80::2")
+	linkLocalAddr2 := netip.MustParseAddr("fe80::2")
 
 	tests := []struct {
 		name                     string

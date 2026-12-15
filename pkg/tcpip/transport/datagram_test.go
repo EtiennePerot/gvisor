@@ -31,7 +31,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/raw"
@@ -100,7 +99,7 @@ func TestStateUpdates(t *testing.T) {
 
 			addr := tcpip.ProtocolAddress{
 				Protocol:          ipv4.ProtocolNumber,
-				AddressWithPrefix: tcpip.FullPrefix(testutil.MustParse4("1.2.3.4")),
+				AddressWithPrefix: tcpip.FullPrefix(netip.AddrFrom4([4]byte{1, 2, 3, 4})),
 			}
 			if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %#v, {}): %s", nicID, addr, err)
@@ -119,7 +118,7 @@ func TestStateUpdates(t *testing.T) {
 				t.Errorf("got ep.State() = %s, want = %s", got, want)
 			}
 
-			if err := ep.Connect(tcpip.FullAddress{NIC: nicID, Addr: testutil.MustParse4("1.0.0.1"), Port: 12345}); err != nil {
+			if err := ep.Connect(tcpip.FullAddress{NIC: nicID, Addr: netip.AddrFrom4([4]byte{1, 0, 0, 1}), Port: 12345}); err != nil {
 				t.Fatalf("ep.Connect(...) failed: %s", err)
 			}
 			if got, want := transport.DatagramEndpointState(ep.State()), transport.DatagramEndpointStateConnected; got != want {
@@ -252,7 +251,7 @@ func TestSndBuf(t *testing.T) {
 
 			addr := tcpip.ProtocolAddress{
 				Protocol:          ipv4.ProtocolNumber,
-				AddressWithPrefix: tcpip.FullPrefix(testutil.MustParse4("1.2.3.4")),
+				AddressWithPrefix: tcpip.FullPrefix(netip.AddrFrom4([4]byte{1, 2, 3, 4})),
 			}
 			if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %#v, {}): %s", nicID, addr, err)
@@ -264,7 +263,7 @@ func TestSndBuf(t *testing.T) {
 				},
 			})
 
-			to := tcpip.FullAddress{NIC: nicID, Addr: testutil.MustParse4("1.0.0.1"), Port: 12345}
+			to := tcpip.FullAddress{NIC: nicID, Addr: netip.AddrFrom4([4]byte{1, 0, 0, 1}), Port: 12345}
 			if err := ep.Connect(to); err != nil {
 				t.Fatalf("ep.Connect(%#v): %s", to, err)
 			}
@@ -378,8 +377,8 @@ func TestDeviceReturnErrNoBufferSpace(t *testing.T) {
 		{
 			name:       "IPv4",
 			netProto:   ipv4.ProtocolNumber,
-			localAddr:  testutil.MustParse4("1.2.3.4"),
-			remoteAddr: testutil.MustParse4("1.0.0.1"),
+			localAddr:  netip.AddrFrom4([4]byte{1, 2, 3, 4}),
+			remoteAddr: netip.AddrFrom4([4]byte{1, 0, 0, 1}),
 			buf: func() []byte {
 				buf := make([]byte, header.ICMPv4MinimumSize)
 				header.ICMPv4(buf).SetType(header.ICMPv4Echo)
@@ -389,8 +388,8 @@ func TestDeviceReturnErrNoBufferSpace(t *testing.T) {
 		{
 			name:       "IPv6",
 			netProto:   ipv6.ProtocolNumber,
-			localAddr:  testutil.MustParse6("a::1"),
-			remoteAddr: testutil.MustParse6("a::2"),
+			localAddr:  netip.MustParseAddr("a::1"),
+			remoteAddr: netip.MustParseAddr("a::2"),
 			buf: func() []byte {
 				buf := make([]byte, header.ICMPv6MinimumSize)
 				header.ICMPv6(buf).SetType(header.ICMPv6EchoRequest)
@@ -548,14 +547,14 @@ func TestMulticastLoop(t *testing.T) {
 		{
 			name:            "IPv4",
 			num:             header.IPv4ProtocolNumber,
-			localAddr:       tcpip.FullPrefix(testutil.MustParse4("1.2.3.4")),
+			localAddr:       tcpip.FullPrefix(netip.AddrFrom4([4]byte{1, 2, 3, 4})),
 			destAddr:        header.IPv4AllSystems,
 			rawSocketHdrLen: header.IPv4MinimumSize,
 		},
 		{
 			name:            "IPv6",
 			num:             header.IPv6ProtocolNumber,
-			localAddr:       tcpip.FullPrefix(testutil.MustParse6("a::1")),
+			localAddr:       tcpip.FullPrefix(netip.MustParseAddr("a::1")),
 			destAddr:        header.IPv6AllNodesMulticastAddress,
 			rawSocketHdrLen: 0,
 		},
@@ -701,10 +700,10 @@ func TestIPv6PacketInfo(t *testing.T) {
 		expectedRemoteAddr netip.Addr
 	}
 
-	ipv6Addr1 := testutil.MustParse6("1::1")
-	ipv6Addr2 := testutil.MustParse6("1::2")
-	ipv6RemoteAddr1 := testutil.MustParse6("2::1")
-	ipv6RemoteAddr2 := testutil.MustParse6("2::2")
+	ipv6Addr1 := netip.MustParseAddr("1::1")
+	ipv6Addr2 := netip.MustParseAddr("1::2")
+	ipv6RemoteAddr1 := netip.MustParseAddr("2::1")
+	ipv6RemoteAddr2 := netip.MustParseAddr("2::2")
 
 	localAddrs := []localNICAddr{
 		{

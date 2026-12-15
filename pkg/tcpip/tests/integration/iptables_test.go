@@ -37,7 +37,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/prependable"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/tests/utils"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -661,8 +660,8 @@ func TestIPTableWritePackets(t *testing.T) {
 const ttl = 64
 
 var (
-	ipv4GlobalMulticastAddr = testutil.MustParse4("224.0.1.10")
-	ipv6GlobalMulticastAddr = testutil.MustParse6("ff0e::a")
+	ipv4GlobalMulticastAddr = netip.AddrFrom4([4]byte{224, 0, 1, 10})
+	ipv6GlobalMulticastAddr = netip.MustParseAddr("ff0e::a")
 )
 
 func rxICMPv4EchoReply(e *channel.Endpoint, src, dst netip.Addr) {
@@ -4286,7 +4285,7 @@ func TestOutputDNATReroutesByDestination(t *testing.T) {
 			name:         "IPv4",
 			netProto:     ipv4.ProtocolNumber,
 			defaultRoute: header.IPv4EmptySubnet,
-			preDNATDst:   testutil.MustParse4("203.0.113.10"),
+			preDNATDst:   netip.AddrFrom4([4]byte{203, 0, 113, 10}),
 			srcAddr:      utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
 			backend:      utils.Host2IPv4Addr.AddressWithPrefix.Addr(),
 			check:        checker.IPv4,
@@ -4295,7 +4294,7 @@ func TestOutputDNATReroutesByDestination(t *testing.T) {
 			name:         "IPv6",
 			netProto:     ipv6.ProtocolNumber,
 			defaultRoute: header.IPv6EmptySubnet,
-			preDNATDst:   testutil.MustParse6("2001:db8::10"),
+			preDNATDst:   netip.MustParseAddr("2001:db8::10"),
 			srcAddr:      utils.RouterNIC1IPv6Addr.AddressWithPrefix.Addr(),
 			backend:      utils.Host2IPv6Addr.AddressWithPrefix.Addr(),
 			check:        checker.IPv6,

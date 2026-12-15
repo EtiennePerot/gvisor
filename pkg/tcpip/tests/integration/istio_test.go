@@ -35,7 +35,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
@@ -106,10 +105,10 @@ const (
 )
 
 var (
-	localIPv4Addr1   = testutil.MustParse4("10.0.0.1")
-	localIPv4Addr2   = testutil.MustParse4("10.0.0.2")
-	loopbackIPv4Addr = testutil.MustParse4("127.0.0.1")
-	remoteIPv4Addr1  = testutil.MustParse4("10.0.0.3")
+	localIPv4Addr1   = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	localIPv4Addr2   = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	loopbackIPv4Addr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	remoteIPv4Addr1  = netip.AddrFrom4([4]byte{10, 0, 0, 3})
 )
 
 func newTestContext(t *testing.T) *testContext {

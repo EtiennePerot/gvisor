@@ -32,7 +32,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const (
@@ -52,16 +51,16 @@ const (
 )
 
 var (
-	stackIPv4Addr      = testutil.MustParse4("10.0.0.1")
-	linkLocalIPv6Addr1 = testutil.MustParse6("fe80::1")
-	linkLocalIPv6Addr2 = testutil.MustParse6("fe80::2")
+	stackIPv4Addr      = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	linkLocalIPv6Addr1 = netip.MustParseAddr("fe80::1")
+	linkLocalIPv6Addr2 = netip.MustParseAddr("fe80::2")
 
-	ipv4MulticastAddr1 = testutil.MustParse4("224.0.0.3")
-	ipv4MulticastAddr2 = testutil.MustParse4("224.0.0.4")
-	ipv4MulticastAddr3 = testutil.MustParse4("224.0.0.5")
-	ipv6MulticastAddr1 = testutil.MustParse6("ff02::3")
-	ipv6MulticastAddr2 = testutil.MustParse6("ff02::4")
-	ipv6MulticastAddr3 = testutil.MustParse6("ff02::5")
+	ipv4MulticastAddr1 = netip.AddrFrom4([4]byte{224, 0, 0, 3})
+	ipv4MulticastAddr2 = netip.AddrFrom4([4]byte{224, 0, 0, 4})
+	ipv4MulticastAddr3 = netip.AddrFrom4([4]byte{224, 0, 0, 5})
+	ipv6MulticastAddr1 = netip.MustParseAddr("ff02::3")
+	ipv6MulticastAddr2 = netip.MustParseAddr("ff02::4")
+	ipv6MulticastAddr3 = netip.MustParseAddr("ff02::5")
 )
 
 var (

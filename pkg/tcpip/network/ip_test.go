@@ -36,7 +36,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/prependable"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/raw"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -47,16 +46,16 @@ import (
 const nicID = 1
 
 var (
-	localIPv4Addr  = testutil.MustParse4("10.0.0.1")
-	remoteIPv4Addr = testutil.MustParse4("10.0.0.2")
-	ipv4SubnetAddr = testutil.MustParse4("10.0.0.0")
-	ipv4SubnetMask = testutil.MustParse4("255.255.255.0")
-	ipv4Gateway    = testutil.MustParse4("10.0.0.3")
-	localIPv6Addr  = testutil.MustParse6("a00::1")
-	remoteIPv6Addr = testutil.MustParse6("a00::2")
-	ipv6SubnetAddr = testutil.MustParse6("a00::")
-	ipv6SubnetMask = testutil.MustParse6("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ff00")
-	ipv6Gateway    = testutil.MustParse6("a00::3")
+	localIPv4Addr  = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteIPv4Addr = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	ipv4SubnetAddr = netip.AddrFrom4([4]byte{10, 0, 0, 0})
+	ipv4SubnetMask = netip.AddrFrom4([4]byte{255, 255, 255, 0})
+	ipv4Gateway    = netip.AddrFrom4([4]byte{10, 0, 0, 3})
+	localIPv6Addr  = netip.MustParseAddr("a00::1")
+	remoteIPv6Addr = netip.MustParseAddr("a00::2")
+	ipv6SubnetAddr = netip.MustParseAddr("a00::")
+	ipv6SubnetMask = netip.MustParseAddr("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ff00")
+	ipv6Gateway    = netip.MustParseAddr("a00::3")
 )
 
 var localIPv4AddrWithPrefix = netip.PrefixFrom(localIPv4Addr, 24)

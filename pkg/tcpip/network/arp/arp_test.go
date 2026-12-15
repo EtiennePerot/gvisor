@@ -32,7 +32,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const (
@@ -43,9 +42,9 @@ const (
 )
 
 var (
-	stackAddr   = testutil.MustParse4("10.0.0.1")
-	remoteAddr  = testutil.MustParse4("10.0.0.2")
-	unknownAddr = testutil.MustParse4("10.0.0.3")
+	stackAddr   = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr  = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	unknownAddr = netip.AddrFrom4([4]byte{10, 0, 0, 3})
 )
 
 type eventType uint8

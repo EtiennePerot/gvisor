@@ -22,7 +22,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const (
@@ -37,9 +36,9 @@ const (
 )
 
 var (
-	nattedAddr = testutil.MustParse6("a::1")
-	srcAddr    = testutil.MustParse6("b::2")
-	dstAddr    = testutil.MustParse6("c::3")
+	nattedAddr = netip.MustParseAddr("a::1")
+	srcAddr    = netip.MustParseAddr("b::2")
+	dstAddr    = netip.MustParseAddr("c::3")
 )
 
 func TestFilterAddress(t *testing.T) {
@@ -547,7 +546,7 @@ func natTableWithRule(hook Hook, target Target) Table {
 }
 
 func TestNATConflict(t *testing.T) {
-	otherSrcAddr := testutil.MustParse6("d::4")
+	otherSrcAddr := netip.MustParseAddr("d::4")
 
 	tests := []struct {
 		name          string

@@ -34,7 +34,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/tests/utils"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -526,7 +525,7 @@ func TestExternalLoopbackTraffic(t *testing.T) {
 		numPackets = 1
 		ttl        = 64
 	)
-	ipv4Loopback := testutil.MustParse4("127.0.0.1")
+	ipv4Loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 	loopbackSourcedICMPv4 := func(e *channel.Endpoint) {
 		utils.RxICMPv4EchoRequest(e, ipv4Loopback, utils.Ipv4Addr.Addr(), ttl)
@@ -807,7 +806,7 @@ func TestExternalLoopbackTrafficRuntimeToggle(t *testing.T) {
 		nicID2 = 2
 		ttl    = 64
 	)
-	ipv4Loopback := testutil.MustParse4("127.0.0.1")
+	ipv4Loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 	// Start with the option disabled (Linux's default route_localnet=0).
 	s := stack.New(stack.Options{
@@ -1033,7 +1032,7 @@ func TestPerNICExternalIPv4LoopbackTraffic(t *testing.T) {
 
 		ttl = 64
 	)
-	ipv4Loopback := testutil.MustParse4("127.0.0.1")
+	ipv4Loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 	for _, tc := range []struct {
 		name       string

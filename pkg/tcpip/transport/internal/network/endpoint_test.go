@@ -33,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/internal/network"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -41,10 +40,10 @@ import (
 )
 
 var (
-	ipv4NICAddr    = testutil.MustParse4("1.2.3.4")
-	ipv6NICAddr    = testutil.MustParse6("a::1")
-	ipv4RemoteAddr = testutil.MustParse4("6.7.8.9")
-	ipv6RemoteAddr = testutil.MustParse6("b::1")
+	ipv4NICAddr    = netip.AddrFrom4([4]byte{1, 2, 3, 4})
+	ipv6NICAddr    = netip.MustParseAddr("a::1")
+	ipv4RemoteAddr = netip.AddrFrom4([4]byte{6, 7, 8, 9})
+	ipv6RemoteAddr = netip.MustParseAddr("b::1")
 )
 
 func TestEndpointStateTransitions(t *testing.T) {
@@ -112,9 +111,9 @@ func TestEndpointStateTransitions(t *testing.T) {
 			expectedMaxHeaderLength: header.IPv4MaximumHeaderSize,
 			expectedNetProto:        ipv4.ProtocolNumber,
 			expectedLocalAddr:       ipv4NICAddr,
-			bindAddr:                testutil.MustParse6("::ffff:e000:0001"),
+			bindAddr:                netip.MustParseAddr("::ffff:e000:0001"),
 			expectedBoundAddr:       header.IPv4AllSystems,
-			remoteAddr:              testutil.MustParse6("::ffff:0607:0809"),
+			remoteAddr:              netip.MustParseAddr("::ffff:0607:0809"),
 			expectedRemoteAddr:      ipv4RemoteAddr,
 			checker:                 v4Checker,
 			resume:                  false,

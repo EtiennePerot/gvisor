@@ -22,7 +22,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcpconntrack"
 )
 
@@ -156,8 +155,8 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 		seqOrig        = uint32(10)
 		seqRepl        = uint32(20)
 		flags          = header.TCPFlags(header.TCPFlagSyn)
-		originatorAddr = testutil.MustParse4("1.0.0.1")
-		responderAddr  = testutil.MustParse4("1.0.0.2")
+		originatorAddr = netip.AddrFrom4([4]byte{1, 0, 0, 1})
+		responderAddr  = netip.AddrFrom4([4]byte{1, 0, 0, 2})
 		originatorPort = uint16(5555)
 		responderPort  = uint16(6666)
 	)
@@ -302,11 +301,11 @@ func genTCPPacket(opts genTCPOpts) *PacketBuffer {
 	if opts.flags != nil {
 		flags = *opts.flags
 	}
-	srcAddr := testutil.MustParse4("1.0.0.1")
+	srcAddr := netip.AddrFrom4([4]byte{1, 0, 0, 1})
 	if opts.srcAddr != nil {
 		srcAddr = *opts.srcAddr
 	}
-	dstAddr := testutil.MustParse4("1.0.0.2")
+	dstAddr := netip.AddrFrom4([4]byte{1, 0, 0, 2})
 	if opts.dstAddr != nil {
 		dstAddr = *opts.dstAddr
 	}

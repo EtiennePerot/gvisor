@@ -38,7 +38,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/testing/context"
@@ -2029,7 +2028,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 
 	ipv4Subnet := ipv4Addr.Masked()
 	ipv4SubnetBcast := header.IPv4SubnetBroadcast(ipv4Subnet)
-	ipv4Gateway := testutil.MustParse4("192.168.1.1")
+	ipv4Gateway := netip.AddrFrom4([4]byte{192, 168, 1, 1})
 	ipv4AddrPrefix31 := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 31)
 
 	ipv4Subnet31 := ipv4AddrPrefix31.Masked()

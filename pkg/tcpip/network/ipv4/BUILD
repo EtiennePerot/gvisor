@@ -54,7 +54,6 @@ go_test(
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/prependable",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/icmp",
         "//pkg/tcpip/transport/raw",
         "//pkg/tcpip/transport/tcp",

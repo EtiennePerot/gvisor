@@ -29,7 +29,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/testing/context"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -39,9 +38,9 @@ import (
 // See the issue for remaining areas of work.
 
 var (
-	localV4Addr1 = testutil.MustParse4("10.0.0.1")
-	localV4Addr2 = testutil.MustParse4("10.0.0.2")
-	remoteV4Addr = testutil.MustParse4("10.0.0.3")
+	localV4Addr1 = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	localV4Addr2 = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	remoteV4Addr = netip.AddrFrom4([4]byte{10, 0, 0, 3})
 )
 
 const (

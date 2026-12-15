@@ -24,17 +24,16 @@ import (
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const linkAddr = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x06")
 
 var (
-	linkLocalAddr          = testutil.MustParse6("fe80::1")
-	linkLocalMulticastAddr = testutil.MustParse6("ff02::1")
-	uniqueLocalAddr1       = testutil.MustParse6("fc00::1")
-	uniqueLocalAddr2       = testutil.MustParse6("fd00::2")
-	globalAddr             = testutil.MustParse6("a000::1")
+	linkLocalAddr          = netip.MustParseAddr("fe80::1")
+	linkLocalMulticastAddr = netip.MustParseAddr("ff02::1")
+	uniqueLocalAddr1       = netip.MustParseAddr("fc00::1")
+	uniqueLocalAddr2       = netip.MustParseAddr("fd00::2")
+	globalAddr             = netip.MustParseAddr("a000::1")
 )
 
 func TestEthernetAdddressToModifiedEUI64(t *testing.T) {
@@ -52,7 +51,7 @@ func TestEthernetAdddressToModifiedEUI64(t *testing.T) {
 }
 
 func TestLinkLocalAddr(t *testing.T) {
-	if got, want := header.LinkLocalAddr(linkAddr), testutil.MustParse6("fe80::2:3ff:fe04:506"); got != want {
+	if got, want := header.LinkLocalAddr(linkAddr), netip.MustParseAddr("fe80::2:3ff:fe04:506"); got != want {
 		t.Errorf("got LinkLocalAddr(%s) = %s, want = %s", linkAddr, got, want)
 	}
 }

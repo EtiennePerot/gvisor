@@ -29,7 +29,6 @@ import (
 	iptestutil "gvisor.dev/gvisor/pkg/tcpip/network/internal/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const (
@@ -40,13 +39,13 @@ const (
 )
 
 var (
-	stackAddr           = testutil.MustParse4("10.0.0.1")
-	remoteAddr          = testutil.MustParse4("10.0.0.2")
-	multicastAddr1      = testutil.MustParse4("224.0.0.3")
-	multicastAddr2      = testutil.MustParse4("224.0.0.4")
-	multicastAddr3      = testutil.MustParse4("224.0.0.5")
-	multicastAddr4      = testutil.MustParse4("224.0.0.6")
-	unusedMulticastAddr = testutil.MustParse4("224.0.0.7")
+	stackAddr           = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr          = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	multicastAddr1      = netip.AddrFrom4([4]byte{224, 0, 0, 3})
+	multicastAddr2      = netip.AddrFrom4([4]byte{224, 0, 0, 4})
+	multicastAddr3      = netip.AddrFrom4([4]byte{224, 0, 0, 5})
+	multicastAddr4      = netip.AddrFrom4([4]byte{224, 0, 0, 6})
+	unusedMulticastAddr = netip.AddrFrom4([4]byte{224, 0, 0, 7})
 )
 
 // validateIgmpPacket checks that a passed packet is an IPv4 IGMP packet sent
@@ -409,7 +408,7 @@ func TestIGMPPacketValidation(t *testing.T) {
 			messageType:              header.IGMPLeaveGroup,
 			includeRouterAlertOption: true,
 			stackAddresses:           []netip.Prefix{netip.PrefixFrom(stackAddr, 24)},
-			srcAddr:                  testutil.MustParse4("10.0.1.2"),
+			srcAddr:                  netip.AddrFrom4([4]byte{10, 0, 1, 2}),
 			ttl:                      1,
 			expectValidIGMP:          false,
 			getMessageTypeStatValue:  func(stats tcpip.Stats) uint64 { return stats.IGMP.PacketsReceived.LeaveGroup.Value() },
@@ -419,7 +418,7 @@ func TestIGMPPacketValidation(t *testing.T) {
 			messageType:              header.IGMPMembershipQuery,
 			includeRouterAlertOption: true,
 			stackAddresses:           []netip.Prefix{netip.PrefixFrom(stackAddr, 24)},
-			srcAddr:                  testutil.MustParse4("10.0.1.2"),
+			srcAddr:                  netip.AddrFrom4([4]byte{10, 0, 1, 2}),
 			ttl:                      1,
 			expectValidIGMP:          true,
 			getMessageTypeStatValue:  func(stats tcpip.Stats) uint64 { return stats.IGMP.PacketsReceived.MembershipQuery.Value() },
@@ -429,7 +428,7 @@ func TestIGMPPacketValidation(t *testing.T) {
 			messageType:              header.IGMPv1MembershipReport,
 			includeRouterAlertOption: true,
 			stackAddresses:           []netip.Prefix{netip.PrefixFrom(stackAddr, 24)},
-			srcAddr:                  testutil.MustParse4("10.0.1.2"),
+			srcAddr:                  netip.AddrFrom4([4]byte{10, 0, 1, 2}),
 			ttl:                      1,
 			expectValidIGMP:          false,
 			getMessageTypeStatValue:  func(stats tcpip.Stats) uint64 { return stats.IGMP.PacketsReceived.V1MembershipReport.Value() },
@@ -439,7 +438,7 @@ func TestIGMPPacketValidation(t *testing.T) {
 			messageType:              header.IGMPv2MembershipReport,
 			includeRouterAlertOption: true,
 			stackAddresses:           []netip.Prefix{netip.PrefixFrom(stackAddr, 24)},
-			srcAddr:                  testutil.MustParse4("10.0.1.2"),
+			srcAddr:                  netip.AddrFrom4([4]byte{10, 0, 1, 2}),
 			ttl:                      1,
 			expectValidIGMP:          false,
 			getMessageTypeStatValue:  func(stats tcpip.Stats) uint64 { return stats.IGMP.PacketsReceived.V2MembershipReport.Value() },
@@ -449,7 +448,7 @@ func TestIGMPPacketValidation(t *testing.T) {
 			messageType:              header.IGMPv2MembershipReport,
 			includeRouterAlertOption: true,
 			stackAddresses: []netip.Prefix{
-				netip.PrefixFrom(testutil.MustParse4("10.0.15.1"), 24),
+				netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 15, 1}), 24),
 				netip.PrefixFrom(stackAddr, 24),
 			},
 			srcAddr:                 remoteAddr,
