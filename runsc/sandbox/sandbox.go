@@ -91,7 +91,9 @@ const (
 	// call stops the world and signals every thread. The loader raises
 	// GOMAXPROCS to --cpu-num once early boot completes, so the cap
 	// covers that window only.
+	// LINT.IfChange
 	sentryBootstrapGOMAXPROCS = 8
+	// LINT.ThenChange(../cmd/sentry/BUILD)
 )
 
 func controlSocketName(id string) string {

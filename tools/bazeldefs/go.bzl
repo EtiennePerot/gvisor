@@ -72,7 +72,7 @@ _static_go_test = with_cfg(_go_test).set(
     select({arch: [platform] for arch, platform in MUSL_PLATFORM_BY_ARCH.items()}),
 ).build()[0]
 
-def go_binary(name, static = False, pure = None, x_defs = None, **kwargs):
+def go_binary(name, static = False, pure = None, x_defs = None, static_gomaxprocs = 0, **kwargs):
     """Build a go binary.
 
     Args:
@@ -80,8 +80,17 @@ def go_binary(name, static = False, pure = None, x_defs = None, **kwargs):
         static: build a static binary.
         pure: disable cgo if True, require cgo if False, or use the default.
         x_defs: additional definitions.
+        static_gomaxprocs: if not zero, the binary starts with this GOMAXPROCS,
+            unless the GOMAXPROCS environment variable is set. The Go runtime
+            skips looking up the cgroup CPU limit either way.
         **kwargs: rest of the arguments are passed to _go_binary.
     """
+    if static_gomaxprocs < 0:
+        fail("%s: static_gomaxprocs must not be negative" % name)
+    if static_gomaxprocs:
+        # `//tools:go_static_gomaxprocs.patch` adds this variable to the Go
+        # runtime.
+        x_defs = (x_defs or {}) | {"runtime.staticGOMAXPROCS": str(static_gomaxprocs)}
     if "noasan" in kwargs:
         # no-op option, will need to do transitions when sanitizer configs are defined.
         kwargs.pop("noasan")

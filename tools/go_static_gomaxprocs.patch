@@ -1,0 +1,59 @@
+# Lets the linker set the GOMAXPROCS that a binary starts with.
+# Tested by //pkg/gomaxprocs/patchtest.
+
+diff --git a/src/runtime/proc.go b/src/runtime/proc.go
+index b8d4d15..198883a 100644
+--- a/src/runtime/proc.go
++++ b/src/runtime/proc.go
+@@ -927,12 +927,12 @@ func schedinit() {
+ 
+ 	// mcommoninit runs before parsedebugvars, so init profstacks again.
+ 	mProfStackInit(gp.m)
+-	defaultGOMAXPROCSInit()
++	gomaxprocsInit()
+ 
+ 	lock(&sched.lock)
+ 	sched.lastpoll.Store(nanotime())
+ 	var procs int32
+-	if n, err := strconv.ParseInt(gogetenv("GOMAXPROCS"), 10, 32); err == nil && n > 0 {
++	if n, err := strconv.ParseInt(gomaxprocsSetting(), 10, 32); err == nil && n > 0 {
+ 		procs = int32(n)
+ 		sched.customGOMAXPROCS = true
+ 	} else {
+diff --git a/src/runtime/static_gomaxprocs.go b/src/runtime/static_gomaxprocs.go
+new file mode 100644
+index 0000000..8511e10
+--- /dev/null
++++ b/src/runtime/static_gomaxprocs.go
+@@ -0,0 +1,31 @@
++// gVisor adds this file to the Go runtime.
++
++package runtime
++
++import "internal/strconv"
++
++// staticGOMAXPROCS may be set by the linker (`-X`) to a string containing a positive number.
++// If non-empty, the runtime skips reading the cgroup CPU limit and uses that value as `GOMAXPROCS`
++// Use `GOMAXPROCS` from the environment, if it is set.
++var staticGOMAXPROCS string
++
++func gomaxprocsInit() {
++	if staticGOMAXPROCS == "" {
++		defaultGOMAXPROCSInit()
++		return
++	}
++	if n, err := strconv.ParseInt(staticGOMAXPROCS, 10, 32); err != nil || n <= 0 {
++		throw("staticGOMAXPROCS is not a positive number")
++	}
++	debug.updatemaxprocs = 0
++}
++
++// gomaxprocsSetting returns the `GOMAXPROCS` environment variable if set,
++// otherwise `staticGOMAXPROCS` (which may still be the empty string).
++func gomaxprocsSetting() string {
++	env := gogetenv("GOMAXPROCS")
++	if n, err := strconv.ParseInt(env, 10, 32); err == nil && n > 0 {
++		return env
++	}
++	return staticGOMAXPROCS
++}
