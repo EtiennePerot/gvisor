@@ -68,10 +68,8 @@ func encodeMSS(mss uint16) uint32 {
 	return 0
 }
 
-// listenContext is used by a listening endpoint to store state used while
-// listening for connections. This struct is allocated by the listen goroutine
-// and must not be accessed or have its methods called concurrently as they
-// may mutate the stored objects.
+// listenContext holds the parameters for accepting connections and generating
+// SYN cookies. Its fields are immutable after initialization.
 type listenContext struct {
 	stack    *stack.Stack
 	protocol *protocol
