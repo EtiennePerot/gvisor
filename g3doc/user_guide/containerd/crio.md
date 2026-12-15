@@ -32,6 +32,8 @@ grouping = true
 
 [runsc_config]
   debug-log = "/var/log/runsc/%ID%.log"
+  # CRI-O pins a per-pod UTS namespace via pinns; bypass runsc's UTS path rejection.
+  uts-namespace-policy = "ignore"
 ```
 
 -   `binary_name`: path to the `runsc` binary. This is distinct from the shim
@@ -39,9 +41,10 @@ grouping = true
 -   `grouping = true`: required for Kubernetes-style pod semantics. Without it,
     each container launches an independent shim that cannot find the sandbox,
     causing container start failures.
--   `[runsc_config]`: additional `runsc` runtime flags. The defaults are
-    recommended for most environments; `debug-log` is optional and useful for
-    troubleshooting. To select a non-default platform (e.g. KVM), see
+-   `[runsc_config]`: additional `runsc` runtime flags. `uts-namespace-policy = "ignore"`
+    is required because CRI-O's `pinns` pins a UTS namespace path on the pod
+    sandbox spec, which `runsc` otherwise rejects. `debug-log` is optional and
+    useful for troubleshooting. To select a non-default platform (e.g. KVM), see
     [Changing Platforms](/docs/user_guide/platforms/).
 
 ## Configure CRI-O

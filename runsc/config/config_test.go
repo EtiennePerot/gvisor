@@ -372,6 +372,11 @@ func TestInvalidFlags(t *testing.T) {
 			value: "invalid",
 			error: "invalid netgofer mode",
 		},
+		{
+			name:  "uts-namespace-policy",
+			value: "invalid",
+			error: "invalid UTS namespace policy",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)

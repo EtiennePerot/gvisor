@@ -197,8 +197,15 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) e
 		}
 	}
 	if IsRootContainer(spec) {
-		if utsns, ok := GetNS(specs.UTSNamespace, spec); ok && utsns.Path != "" {
-			return fmt.Errorf("joining UTS namespace %q is not supported", utsns.Path)
+		switch conf.UTSNamespacePolicy {
+		case config.UTSNamespacePolicyIgnore:
+			// Ignore non-empty UTS namespace paths and use the sandbox's virtualized UTS namespace.
+		case config.UTSNamespacePolicyEnforce:
+			if utsns, ok := GetNS(specs.UTSNamespace, spec); ok && utsns.Path != "" {
+				return fmt.Errorf("joining UTS namespace %q is not supported (use --uts-namespace-policy=ignore to bypass)", utsns.Path)
+			}
+		default:
+			return fmt.Errorf("invalid option for UTS namespace policy %d", conf.UTSNamespacePolicy)
 		}
 	}
 	for _, m := range spec.Mounts {

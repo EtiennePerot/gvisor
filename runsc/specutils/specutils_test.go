@@ -338,6 +338,24 @@ func TestSpecInvalid(t *testing.T) {
 			error: "joining UTS namespace",
 		},
 		{
+			name: "pinned uts namespace ignored when policy is ignore",
+			spec: specs.Spec{
+				Root: &specs.Root{Path: "/"},
+				Process: &specs.Process{
+					Args: []string{"/bin/true"},
+				},
+				Linux: &specs.Linux{
+					Namespaces: []specs.LinuxNamespace{
+						{Type: specs.UTSNamespace, Path: "/var/run/utsns/pod-123"},
+					},
+				},
+			},
+			conf: config.Config{
+				UTSNamespacePolicy: config.UTSNamespacePolicyIgnore,
+			},
+			error: "",
+		},
+		{
 			name: "subcontainer with sandbox uts namespace",
 			spec: specs.Spec{
 				Root: &specs.Root{Path: "/"},
