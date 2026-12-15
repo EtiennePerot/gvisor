@@ -78,46 +78,27 @@ func TestWriteSplitHeaders(t *testing.T) {
 }
 
 func TestReadPacketInfo(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		shared        bool
-		firstViewSize int
-	}{
-		{"OwnedHeadroom", false, PacketInfoHeaderSize + 2},
-		{"SharedHeadroom", true, PacketInfoHeaderSize},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := Device{endpoint: &tunEndpoint{Endpoint: channel.New(1, 1500, "")}, flags: Flags{TUN: true}}
-			defer d.endpoint.Close()
-			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-				ReserveHeaderBytes: PacketInfoHeaderSize + 2,
-				Payload:            segmentedBuffer([]byte{1, 2}, []byte{3, 4}),
-			})
-			pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
-			copy(pkt.NetworkHeader().Push(2), []byte{0x45, 0})
-			var packets stack.PacketBufferList
-			packets.PushBack(pkt)
-			n, err := d.endpoint.WritePackets(packets)
-			if tc.shared {
-				defer pkt.DecRef()
-			} else {
-				pkt.DecRef()
-			}
-			if err != nil || n != 1 {
-				t.Fatalf("WritePackets = (%d, %v), want (1, nil)", n, err)
-			}
-			data, readErr := d.Read()
-			if readErr != nil {
-				t.Fatalf("Read: %v", readErr)
-			}
-			defer data.Release()
-			if got, want := data.Flatten(), []byte{0, 0, 8, 0, 0x45, 0, 1, 2, 3, 4}; !bytes.Equal(got, want) {
-				t.Fatalf("read packet = %x, want %x", got, want)
-			}
-			views := data.AsViewList()
-			if got := views.Front().Size(); got != tc.firstViewSize {
-				t.Errorf("first view size = %d, want %d", got, tc.firstViewSize)
-			}
-		})
+	d := Device{endpoint: &tunEndpoint{Endpoint: channel.New(1, 1500, "")}, flags: Flags{TUN: true}}
+	defer d.endpoint.Close()
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: 2,
+		Payload:            segmentedBuffer([]byte{1, 2}, []byte{3, 4}),
+	})
+	defer pkt.DecRef()
+	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	copy(pkt.NetworkHeader().Push(2), []byte{0x45, 0})
+	var packets stack.PacketBufferList
+	packets.PushBack(pkt)
+	if n, err := d.endpoint.WritePackets(packets); err != nil || n != 1 {
+		t.Fatalf("WritePackets = (%d, %v), want (1, nil)", n, err)
+	}
+
+	want := []byte{0, 0, 8, 0, 0x45, 0, 1, 2, 3, 4}
+	var data bytes.Buffer
+	if n, err := d.Read(&data, int64(len(want))); err != nil || n != int64(len(want)) {
+		t.Fatalf("Read = (%d, %v), want (%d, nil)", n, err, len(want))
+	}
+	if got := data.Bytes(); !bytes.Equal(got, want) {
+		t.Errorf("read packet = %x, want %x", got, want)
 	}
 }

@@ -16,7 +16,9 @@ package tun
 
 import (
 	"fmt"
+	"io"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -296,38 +298,49 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 	return dataLen, nil
 }
 
-// Read reads one outgoing packet from the network interface. The caller owns
-// the returned buffer.
+// Read copies one outgoing packet to a destination of the given size.
 //
 // +checklocksexclude:d.mu
-func (d *Device) Read() (buffer.Buffer, error) {
+func (d *Device) Read(dst io.Writer, size int64) (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	d.mu.RUnlock()
 	if endpoint == nil {
-		return buffer.Buffer{}, linuxerr.EBADFD
+		return 0, linuxerr.EBADFD
 	}
-
+	if size == 0 {
+		return 0, nil
+	}
 	pkt := endpoint.Read()
 	if pkt == nil {
-		return buffer.Buffer{}, linuxerr.ErrWouldBlock
+		return 0, linuxerr.ErrWouldBlock
 	}
-	data := pkt.ToBuffer()
+	if !noPacketInfo && size < PacketInfoHeaderSize {
+		pkt.DecRef()
+		return 0, linuxerr.EINVAL
+	}
 	protocol := pkt.NetworkProtocolNumber
+	data := pkt.ToBuffer()
 	pkt.DecRef()
+	defer data.Release()
 
-	// Packet information.
 	if !noPacketInfo {
+		fields := PacketInfoFields{Protocol: protocol}
+		if size < PacketInfoHeaderSize+data.Size() {
+			fields.Flags = linux.TUN_PKT_STRIP
+		}
 		view := buffer.NewViewSize(PacketInfoHeaderSize)
-		hdr := PacketInfoHeader(view.AsSlice())
-		hdr.Encode(&PacketInfoFields{
-			Protocol: protocol,
-		})
+		PacketInfoHeader(view.AsSlice()).Encode(&fields)
 		data.Prepend(view)
 	}
-
-	return data, nil
+	n, err := data.ReadToWriter(dst, size)
+	// The packet information header must be copied in full. A short copy
+	// after the header can still report the number of bytes transferred.
+	if !noPacketInfo && n < PacketInfoHeaderSize {
+		return 0, linuxerr.EFAULT
+	}
+	return n, err
 }
 
 // Name returns the name of the attached network interface. Empty string if
