@@ -697,22 +697,15 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 				TypesSizes: typesSizes,
 			}
 
-			// Ensure any analyzer panics are captured. This may
-			// happen for packages that are not supported by
-			// specific analyzers. The only panic that can happen
-			// is while resultsMu is held as a read-only lock.
 			var (
 				result any
 				err    error
 			)
+			// Publish the results after releasing the analysis read lock.
+			// Capture analyzer panics so other analyzers can finish.
 			defer func() {
 				if r := recover(); r != nil {
-					// In order to make the multiple
-					// analyzers running concurrently
-					// debuggable, capture panic exceptions
-					// and propagate as an analyzer error.
 					err = fmt.Errorf("panic recovered: %s (%s)", r, debug.Stack())
-					resultsMu.RUnlock() // +checklocksignore
 				}
 				resultsMu.Lock()
 				findings = append(findings, localFindings...)
@@ -722,19 +715,19 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 			}()
 			found := findAnalyzer(i.analyzers, a)
 			resultsMu.RLock()
+			defer resultsMu.RUnlock()
 			if ba, ok := found.(binaryAnalyzer); ok {
 				// Load the binary and analyze.
 				rc, loadErr := i.findArchive(path)
 				if loadErr != nil {
 					err = loadErr
 				} else {
+					defer rc.Close()
 					result, err = ba.Run(p, rc)
-					rc.Close()
 				}
 			} else {
 				result, err = a.Run(p)
 			}
-			resultsMu.RUnlock()
 		}(a, wg)
 	}
 	for _, wg := range ready {
