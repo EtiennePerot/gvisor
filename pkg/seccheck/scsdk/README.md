@@ -57,10 +57,13 @@ The fields of `ReadOptions` specify the following behavior:
 
 -   `ContainerID`: Specifies the container from which the filesystem is read.
     You can leave it empty to read from the root container.
--   `Path`: The filesystem path of the file to read.
--   `Offset`: The byte offset to start reading from. This **must be `0`** for
-    non-seekable files (such as pipes and sockets).
--   `Size`: The maximum number of bytes to read. A value of `0` means unlimited.
+-   `Path`: The filesystem path of the file to read. Only regular files are
+    supported; non-regular files (such as directories, FIFOs, sockets, and
+    device nodes) are rejected.
+-   `Offset`: The non-negative byte offset to start reading from. This **must be
+    `0`** for non-seekable regular files.
+-   `Size`: The maximum number of bytes to read (must be non-negative; `0` means
+    unlimited).
 
 To stream a file to an `io.Writer` (useful for large files without buffering
 them into memory):

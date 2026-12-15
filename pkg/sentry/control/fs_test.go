@@ -17,6 +17,7 @@ package control
 import (
 	"errors"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -300,6 +302,129 @@ func TestFsMountCheckDirectFS(t *testing.T) {
 			}
 			if errors.Is(err, wantErr) || err == nil || !strings.Contains(err.Error(), "failed to find process associated with container") {
 				t.Errorf("Mount() = %v, want container-not-found error past guard", err)
+			}
+		})
+	}
+}
+
+func TestFsRead(t *testing.T) {
+	k, err := testutil.Boot()
+	if err != nil {
+		t.Fatalf("testutil.Boot() failed: %v", err)
+	}
+	defer k.Timekeeper().Destroy()
+
+	ctx := k.SupervisorContext()
+	creds := auth.CredentialsFromContext(ctx)
+	mntns, err := k.VFS().NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{}, k)
+	if err != nil {
+		t.Fatalf("NewMountNamespace() failed: %v", err)
+	}
+	defer mntns.DecRef(ctx)
+	root := mntns.Root(ctx)
+	defer root.DecRef(ctx)
+
+	mntns.IncRef()
+	if _, err := testutil.CreateTask(ctx, "init", k.GlobalInit(), mntns, root, root); err != nil {
+		t.Fatalf("CreateTask() failed: %v", err)
+	}
+
+	// Create a regular file, a FIFO, a character device, and a directory in the root tmpfs.
+	regFD, err := k.VFS().OpenAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("/hello.txt"),
+	}, &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0644,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt(/hello.txt) failed: %v", err)
+	}
+	if _, err := regFD.Write(ctx, usermem.BytesIOSequence([]byte("hello-world")), vfs.WriteOptions{}); err != nil {
+		regFD.DecRef(ctx)
+		t.Fatalf("Write(/hello.txt) failed: %v", err)
+	}
+	regFD.DecRef(ctx)
+
+	if err := k.VFS().MknodAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("/pipe"),
+	}, &vfs.MknodOptions{Mode: linux.S_IFIFO | 0644}); err != nil {
+		t.Fatalf("MknodAt(/pipe) failed: %v", err)
+	}
+
+	if err := k.VFS().MknodAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("/chardev"),
+	}, &vfs.MknodOptions{Mode: linux.S_IFCHR | 0644, DevMajor: 250, DevMinor: 0}); err != nil {
+		t.Fatalf("MknodAt(/chardev) failed: %v", err)
+	}
+
+	if err := k.VFS().MkdirAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("/dir"),
+	}, &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(/dir) failed: %v", err)
+	}
+
+	fs := &Fs{Kernel: k}
+	tmpDir := t.TempDir()
+	readToString := func(path string, offset, size int64) (string, error) {
+		f, err := os.CreateTemp(tmpDir, "fsread-*")
+		if err != nil {
+			t.Fatalf("os.CreateTemp() failed: %v", err)
+		}
+		defer f.Close()
+		err = fs.Read(&ReadOpts{
+			Path:        path,
+			Offset:      offset,
+			Size:        size,
+			FilePayload: urpc.FilePayload{Files: []*os.File{f}},
+		}, nil)
+		if err != nil {
+			return "", err
+		}
+		data, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatalf("os.ReadFile() failed: %v", err)
+		}
+		return string(data), nil
+	}
+
+	for _, tc := range []struct {
+		name    string
+		path    string
+		offset  int64
+		size    int64
+		want    string
+		wantErr string
+	}{
+		{name: "full", path: "/hello.txt", offset: 0, size: 0, want: "hello-world"},
+		{name: "prefix_truncated", path: "/hello.txt", offset: 0, size: 5, want: "hello"},
+		{name: "middle_slice", path: "/hello.txt", offset: 2, size: 3, want: "llo"},
+		{name: "offset_to_eof", path: "/hello.txt", offset: 6, size: 0, want: "world"},
+		{name: "offset_at_eof", path: "/hello.txt", offset: 11, size: 0, want: ""},
+		{name: "offset_max_int64", path: "/hello.txt", offset: math.MaxInt64, size: 0, want: ""},
+		{name: "fifo", path: "/pipe", wantErr: "not a regular file"},
+		{name: "chardev", path: "/chardev", wantErr: "not a regular file"},
+		{name: "dir", path: "/dir", wantErr: "not a regular file"},
+		{name: "negative_offset", path: "/hello.txt", offset: -1, wantErr: "offset must be non-negative"},
+		{name: "negative_size", path: "/hello.txt", size: -1, wantErr: "size must be non-negative"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := readToString(tc.path, tc.offset, tc.size)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("Read(%q, %d, %d) err = %v, want substring %q", tc.path, tc.offset, tc.size, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Errorf("Read(%q, %d, %d) = (%q, %v), want (%q, nil)", tc.path, tc.offset, tc.size, got, err, tc.want)
 			}
 		})
 	}
