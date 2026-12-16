@@ -31,7 +31,7 @@ def go_generics_test(name, inputs, output, types = None, consts = None, **kwargs
         out = generated,
         types = types,
         consts = consts,
-        **kwargs
+        **kwargs,
     )
     native_test(
         name = name + "_test",

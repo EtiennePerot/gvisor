@@ -77,5 +77,5 @@ def yaml_test(
         ] + args,
         data = [":" + options, ":" + sources] + data,
         toolchains = [":" + options] + toolchains,
-        **kwargs
+        **kwargs,
     )

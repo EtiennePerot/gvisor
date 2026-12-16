@@ -27,5 +27,5 @@ def go_host_layout_struct_test(go_test_rule_func, generate_hostlayout, name, src
             library,
             "//tools/go_hostlayout/hostlayoutcheck",
         ],
-        **kwargs
+        **kwargs,
     )

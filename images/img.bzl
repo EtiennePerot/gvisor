@@ -57,7 +57,7 @@ def executable_image(name, image_name, executables, **kwargs):
         layers = [":" + name + "_layer"],
         tags = ["manual"],
         target_compatible_with = ["@platforms//os:linux"],
-        **kwargs
+        **kwargs,
     )
     image_outputs(
         name = name,

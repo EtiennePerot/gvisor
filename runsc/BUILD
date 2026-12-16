@@ -187,13 +187,13 @@ go_cov(
     ],
     outs = ["runsc_cov"],
     cmd =
-        "\"$(location //tools:build_cover.sh)\" " +
-        "\"$(location //runsc:runsc_cov)\" " +
-        "\"$(location //:gopath)\" " +
-        "\"$(location //:go.mod)\" " +
-        "\"$(location //:go.sum)\" " +
-        "\"$(location main.go)\" " +
-        "\"$(location //tools:go_cover_toolchain)\" " +
+        "\"$(execpath //tools:build_cover.sh)\" " +
+        "\"$(execpath //runsc:runsc_cov)\" " +
+        "\"$(execpath //:gopath)\" " +
+        "\"$(execpath //:go.mod)\" " +
+        "\"$(execpath //:go.sum)\" " +
+        "\"$(execpath main.go)\" " +
+        "\"$(execpath //tools:go_cover_toolchain)\" " +
         "\"false\" ",
     tags = ["manual"],
     visibility = ["//debian:__pkg__"],
@@ -211,13 +211,13 @@ go_cov(
     ],
     outs = ["runsc_race_cov"],
     cmd =
-        "\"$(location //tools:build_cover.sh)\" " +
-        "\"$(location //runsc:runsc_race_cov)\" " +
-        "\"$(location //:gopath)\" " +
-        "\"$(location //:go.mod)\" " +
-        "\"$(location //:go.sum)\" " +
-        "\"$(location main.go)\" " +
-        "\"$(location //tools:go_cover_toolchain)\" " +
+        "\"$(execpath //tools:build_cover.sh)\" " +
+        "\"$(execpath //runsc:runsc_race_cov)\" " +
+        "\"$(execpath //:gopath)\" " +
+        "\"$(execpath //:go.mod)\" " +
+        "\"$(execpath //:go.sum)\" " +
+        "\"$(execpath main.go)\" " +
+        "\"$(execpath //tools:go_cover_toolchain)\" " +
         "\"true\" ",
     tags = ["manual"],
     visibility = ["//debian:__pkg__"],

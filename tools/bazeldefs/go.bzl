@@ -57,7 +57,7 @@ def _go_proto_or_grpc_library(go_library_func, name, **kwargs):
         importpath = "gvisor.dev/gvisor/" + native.package_name() + "/" + name + "_go_proto",
         proto = ":" + name + "_proto",
         deps = deps,
-        **kwargs
+        **kwargs,
     )
 
 def go_proto_library(name, **kwargs):
@@ -100,7 +100,7 @@ def go_binary(name, static = False, pure = False, x_defs = None, **kwargs):
         name = name,
         x_defs = x_defs,
         gc_goopts = gc_goopts,
-        **kwargs
+        **kwargs,
     )
 
 def go_importpath(target):
@@ -180,7 +180,7 @@ def go_library(name, bazel_cgo = False, bazel_cdeps = [], bazel_clinkopts = [], 
         copts = bazel_copts,
         clinkopts = bazel_clinkopts,
         importpath = importpath,
-        **kwargs
+        **kwargs,
     )
 
 def go_test(name, static = False, pure = False, library = None, **kwargs):
@@ -209,7 +209,7 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
     })
     _go_test(
         name = name,
-        **kwargs
+        **kwargs,
     )
 
 def go_rule(rule, implementation, **kwargs):

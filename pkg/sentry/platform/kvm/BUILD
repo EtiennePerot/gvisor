@@ -179,8 +179,8 @@ go_test(
         "vdso_test.go",
     ],
     args = [
-        "--objcopy=$(location {})".format(cc_objcopy),
-        "--objdump=$(location {})".format(cc_objdump),
+        "--objcopy=$(rootpath {})".format(cc_objcopy),
+        "--objdump=$(rootpath {})".format(cc_objdump),
     ],
     data = [
         cc_objcopy,

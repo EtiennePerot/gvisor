@@ -42,5 +42,5 @@ def compatibility_test(name, srcs, deps = [], data = [], tags = [], size = "larg
             data = target_data,
             tags = tags + ["manual"],
             deps = deps,
-            **kwargs
+            **kwargs,
         )

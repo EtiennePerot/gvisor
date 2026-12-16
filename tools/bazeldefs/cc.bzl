@@ -72,7 +72,7 @@ def cc_binary(name, static = False, tcmalloc = False, **kwargs):
 
     _cc_binary(
         name = name,
-        **kwargs
+        **kwargs,
     )
 
 def _sidecar_options(settings, _attr):

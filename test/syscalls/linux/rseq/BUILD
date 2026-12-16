@@ -36,13 +36,13 @@ genrule(
           "-ffreestanding " +
           "-fno-exceptions " +
           "-o " +
-          "$(location rseq) " +
+          "$(execpath rseq) " +
           select_arch(
-              amd64 = "$(location critical_amd64.S) $(location start_amd64.S) ",
-              arm64 = "$(location critical_arm64.S) $(location start_arm64.S) ",
+              amd64 = "$(execpath critical_amd64.S) $(execpath start_amd64.S) ",
+              arm64 = "$(execpath critical_arm64.S) $(execpath start_arm64.S) ",
               no_match_error = "unsupported architecture",
           ) +
-          "$(location rseq.cc)",
+          "$(execpath rseq.cc)",
     toolchains = [
         cc_toolchain,
         ":no_pie_cc_flags",

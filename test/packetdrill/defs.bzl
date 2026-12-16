@@ -72,7 +72,7 @@ def packetdrill_linux_test(name, **kwargs):
     _packetdrill_test(
         name = name,
         flags = ["--dut_platform", "linux"],
-        **kwargs
+        **kwargs,
     )
 
 def packetdrill_netstack_test(name, **kwargs):
@@ -81,7 +81,7 @@ def packetdrill_netstack_test(name, **kwargs):
     _packetdrill_test(
         name = name,
         flags = ["--dut_platform", "netstack"],
-        **kwargs
+        **kwargs,
     )
 
 def packetdrill_test(name, **kwargs):

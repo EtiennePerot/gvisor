@@ -80,7 +80,7 @@ def runtime_test(name, **kwargs):
             "no-sandbox",
             "manual",
         ] + local_test_tags,
-        **kwargs
+        **kwargs,
     )
 
 def exclude_test(name, exclude_file):

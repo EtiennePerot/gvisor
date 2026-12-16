@@ -27,7 +27,7 @@ def short_path(path):
 def proto_library(name, has_services = None, **kwargs):  # buildifier: disable=unused-variable
     _proto_library(
         name = name,
-        **kwargs
+        **kwargs,
     )
 
 def select_arch(amd64 = None, arm64 = None, riscv64 = None, default = None, **kwargs):

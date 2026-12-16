@@ -185,7 +185,7 @@ def release_tars(name, flavor, bins, basename = None, visibility = None):
         "/set uid=0 gid=0 time=946684800 mode=0755",
         "./gvisor-bin type=dir",
     ] + [
-        "./%s type=file content=$(location %s)" % (path, src)
+        "./%s type=file content=$(execpath %s)" % (path, src)
         for src, path in files.items()
     ]
     for suffix, compress, compressor in (

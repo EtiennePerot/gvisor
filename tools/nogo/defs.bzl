@@ -494,7 +494,7 @@ def nogo_test(name, args = [], **kwargs):
     _nogo_test(
         name = name,
         args = nogo_test_args(args),
-        **kwargs
+        **kwargs,
     )
 
 def _nogo_aspect_tricorder_impl(target, _ctx):

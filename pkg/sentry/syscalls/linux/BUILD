@@ -147,7 +147,7 @@ genrule(
     name = "linux_syscalls_test",
     srcs = [":zsysnum_linux"],
     outs = ["linux_syscalls_test.go"],
-    cmd = "$(location //pkg/sentry/syscalls/linux/genlinuxsyscalls) --package=linux --out=$@ $(SRCS)",
+    cmd = "$(execpath //pkg/sentry/syscalls/linux/genlinuxsyscalls) --package=linux --out=$@ $(SRCS)",
     tools = ["//pkg/sentry/syscalls/linux/genlinuxsyscalls"],
 )
 

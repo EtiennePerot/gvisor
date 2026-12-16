@@ -45,7 +45,7 @@ genrule(
         "      echo \"$$line\";" +
         "    fi;" +
         "  done" +
-        "  < $(location :secfuzz_covermeup.tmpl.go)" +
+        "  < $(execpath :secfuzz_covermeup.tmpl.go)" +
         "  > $@"
     ),
 )

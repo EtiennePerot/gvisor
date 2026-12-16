@@ -99,7 +99,7 @@ def packetimpact_native_test(
         flags = expect_failure_flag + ["--variant", "native"],
         dut_binary = "//test/packetimpact/dut/native",
         tags = PACKETIMPACT_TAGS,
-        **kwargs
+        **kwargs,
     )
 
 def packetimpact_netstack_test(
@@ -125,7 +125,7 @@ def packetimpact_netstack_test(
         flags = expect_failure_flag + ["--variant", "gvisor"],
         dut_binary = "//test/packetimpact/dut/runsc",
         tags = PACKETIMPACT_TAGS,
-        **kwargs
+        **kwargs,
     )
 
 def packetimpact_go_test(name, expect_native_failure = False, expect_netstack_failure = False, num_duts = 1, **kwargs):
@@ -144,14 +144,14 @@ def packetimpact_go_test(name, expect_native_failure = False, expect_netstack_fa
         expect_failure = expect_native_failure,
         num_duts = num_duts,
         testbench_binary = testbench_binary,
-        **kwargs
+        **kwargs,
     )
     packetimpact_netstack_test(
         name = name,
         expect_failure = expect_netstack_failure,
         num_duts = num_duts,
         testbench_binary = testbench_binary,
-        **kwargs
+        **kwargs,
     )
 
 def packetimpact_testbench(name, size = "small", pure = True, **kwargs):
@@ -172,7 +172,7 @@ def packetimpact_testbench(name, size = "small", pure = True, **kwargs):
             "manual",
             "notap",
         ],
-        **kwargs
+        **kwargs,
     )
 
 PacketimpactTestInfo = provider(

@@ -48,23 +48,23 @@ genrule(
           "T=$$(mktemp -d); " +
           "mkdir -p $$T/input && " +
           "mkdir -p $$T/output/_site && " +
-          "tar -xf $(location :config)    -C $$T/input && " +
-          "tar -xf $(location :css)       -C $$T/input && " +
-          "tar -xf $(location :docs)      -C $$T/input && " +
-          "tar -xf $(location :syscallmd) -C $$T/input && " +
-          "tar -xf $(location //website/blog:posts) -C $$T/input && " +
+          "tar -xf $(execpath :config)    -C $$T/input && " +
+          "tar -xf $(execpath :css)       -C $$T/input && " +
+          "tar -xf $(execpath :docs)      -C $$T/input && " +
+          "tar -xf $(execpath :syscallmd) -C $$T/input && " +
+          "tar -xf $(execpath //website/blog:posts) -C $$T/input && " +
           "find $$T/input -type f -exec chmod u+rw {} \\; && " +
           "docker run -i --user $$(id -u):$$(id -g) " +
           "-v $$(readlink -m $$T/input):/input " +
           "-v $$(readlink -m $$T/output/_site):/output " +
           "gvisor.dev/images/jekyll && " +
-          "tar -xf $(location :static) -C $$T/output/_site && " +
+          "tar -xf $(execpath :static) -C $$T/output/_site && " +
           "docker run -i --user $$(id -u):$$(id -g) " +
           "-v $$(readlink -m $$T/output/_site):/output " +
           "gvisor.dev/images/jekyll " +
           "ruby /checks.rb " +
           "/output && " +
-          "cp $(location //website/cmd/server) $$T/output/server && " +
+          "cp $(execpath //website/cmd/server) $$T/output/server && " +
           "tar -zcf $@ -C $$T/output . && " +
           "rm -rf $$T",
     tags = [
@@ -202,7 +202,7 @@ docs(
 genrule(
     name = "syscalljson",
     outs = ["syscalls.json"],
-    cmd = "$(location //runsc/cmd/sentry:gvisor_sentry) -- help syscalls -format json -filename $@",
+    cmd = "$(execpath //runsc/cmd/sentry:gvisor_sentry) -- help syscalls -format json -filename $@",
     tools = ["//runsc/cmd/sentry:gvisor_sentry"],
 )
 
@@ -212,7 +212,7 @@ genrule(
     srcs = [":syscalljson"],
     outs = ["syscallsmd"],
     cmd = "T=$$(mktemp -d) && " +
-          "$(location //website/cmd/syscalldocs) -in $< -out $$T && " +
+          "$(execpath //website/cmd/syscalldocs) -in $< -out $$T && " +
           "tar -C $$T -czf $@ . && " +
           "rm -rf $$T",
     tools = ["//website/cmd/syscalldocs"],
