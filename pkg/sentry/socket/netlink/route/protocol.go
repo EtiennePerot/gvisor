@@ -102,7 +102,7 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 
 	ifaces := stack.Interfaces()
 	for _, idx := range stack.InterfaceIDs() {
-		p.AddNewLinkMessage(ms, idx, ifaces[idx])
+		p.AddNewLinkMessage(ms, idx, ifaces[idx], 0 /* change */)
 	}
 
 	return nil
@@ -159,7 +159,7 @@ func (p *Protocol) getLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 			return syserr.ErrInvalidArgument
 		}
 
-		p.AddNewLinkMessage(ms, idx, i)
+		p.AddNewLinkMessage(ms, idx, i, 0 /* change */)
 		found = true
 		break
 	}
@@ -236,12 +236,15 @@ func (p *Protocol) delLink(ctx context.Context, s *netlink.Socket, msg *nlmsg.Me
 	return syserr.FromError(stack.RemoveInterface(ctx, ifinfomsg.Index))
 }
 
-func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
+// writeLinkInfo writes the link message for interface i. change holds the
+// interface flags that the reported change modified, like Linux's ifi_change.
+func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface, change uint32) {
 	m.Put(&linux.InterfaceInfoMessage{
 		Family: linux.AF_UNSPEC,
 		Type:   i.DeviceType,
 		Index:  idx,
 		Flags:  i.Flags,
+		Change: change,
 	})
 
 	m.PutAttrString(linux.IFLA_IFNAME, i.Name)
@@ -279,11 +282,11 @@ func writeLinkInfo(m *nlmsg.Message, idx int32, i inet.Interface) {
 // AddNewLinkMessage appends an RTM_NEWLINK message for the given interface into
 // the message set.
 // AddNewLinkMessage implements netlink.RouteProtocol.AddNewLinkMessage.
-func (p *Protocol) AddNewLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Interface) {
+func (p *Protocol) AddNewLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Interface, change uint32) {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
 		Type: linux.RTM_NEWLINK,
 	})
-	writeLinkInfo(m, idx, i)
+	writeLinkInfo(m, idx, i, change)
 }
 
 // AddDelLinkMessage appends an RTM_DELLINK message for the given interface into
@@ -293,7 +296,7 @@ func (p *Protocol) AddDelLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Int
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
 		Type: linux.RTM_DELLINK,
 	})
-	writeLinkInfo(m, idx, i)
+	writeLinkInfo(m, idx, i, 0 /* change */)
 }
 
 // dumpAddrs handles RTM_GETADDR dump requests.

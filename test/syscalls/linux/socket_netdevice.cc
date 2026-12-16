@@ -19,6 +19,7 @@
 #include <linux/if.h>
 #include <linux/if_addr.h>
 #include <linux/if_arp.h>
+#include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/sockios.h>
@@ -518,16 +519,103 @@ TEST(NetdeviceTest, SetInterfaceFlagsUnsupportedFlags) {
 
   for (int16_t flag :
        {IFF_PROMISC, IFF_ALLMULTI, IFF_NOARP, IFF_DEBUG, IFF_NOTRAILERS,
-        IFF_DYNAMIC, IFF_MULTICAST, IFF_PORTSEL, IFF_AUTOMEDIA}) {
+        IFF_DYNAMIC, IFF_PORTSEL, IFF_AUTOMEDIA}) {
     SCOPED_TRACE(flag);
-    // The request also clears IFF_UP: nothing is applied if any part fails.
-    ifr.ifr_flags = (current ^ flag) & ~IFF_UP;
+    // The request also changes IFF_MULTICAST and clears IFF_UP: nothing is
+    // applied if any part fails.
+    ifr.ifr_flags = (current ^ flag ^ IFF_MULTICAST) & ~IFF_UP;
     EXPECT_THAT(ioctl(sock.get(), SIOCSIFFLAGS, &ifr),
                 SyscallFailsWithErrno(EOPNOTSUPP));
     ifr.ifr_flags = 0;
     ASSERT_THAT(ioctl(sock.get(), SIOCGIFFLAGS, &ifr), SyscallSucceeds());
     EXPECT_EQ(ifr.ifr_flags, current);
   }
+}
+
+// SIOCSIFFLAGS takes the complete flag set, so a request without
+// IFF_MULTICAST clears it. slirp4netns brings up its TAP device this way.
+TEST(NetdeviceTest, SetInterfaceFlagsMulticast) {
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // Don't do cooperative save/restore because netstack state is not restored.
+  const DisableSave ds;
+
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup defer_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  const FileDescriptor tap =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/net/tun", O_RDWR));
+  struct ifreq ifr = {};
+  snprintf(ifr.ifr_name, IFNAMSIZ, "tap0");
+  ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
+  ASSERT_THAT(ioctl(tap.get(), TUNSETIFF, &ifr), SyscallSucceeds());
+
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  ifr = {};
+  snprintf(ifr.ifr_name, IFNAMSIZ, "tap0");
+  ASSERT_THAT(ioctl(sock.get(), SIOCGIFFLAGS, &ifr), SyscallSucceeds());
+  EXPECT_EQ(ifr.ifr_flags & IFF_MULTICAST, IFF_MULTICAST);
+
+  ifr.ifr_flags = IFF_UP | IFF_RUNNING;
+  ASSERT_THAT(ioctl(sock.get(), SIOCSIFFLAGS, &ifr), SyscallSucceeds());
+  ASSERT_THAT(ioctl(sock.get(), SIOCGIFFLAGS, &ifr), SyscallSucceeds());
+  EXPECT_EQ(ifr.ifr_flags & (IFF_UP | IFF_MULTICAST), IFF_UP);
+
+  ASSERT_THAT(ioctl(sock.get(), SIOCGIFINDEX, &ifr), SyscallSucceeds());
+  const int tap_index = ifr.ifr_ifindex;
+  struct sockaddr_nl mcast_addr = {};
+  mcast_addr.nl_family = AF_NETLINK;
+  mcast_addr.nl_groups = RTMGRP_LINK;
+  FileDescriptor nlsk =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &mcast_addr));
+
+  // Changing only IFF_MULTICAST updates the flag and notifies RTMGRP_LINK.
+  ifr.ifr_flags = IFF_UP | IFF_MULTICAST;
+  ASSERT_THAT(ioctl(sock.get(), SIOCSIFFLAGS, &ifr), SyscallSucceeds());
+  ASSERT_THAT(ioctl(sock.get(), SIOCGIFFLAGS, &ifr), SyscallSucceeds());
+  EXPECT_EQ(ifr.ifr_flags & (IFF_UP | IFF_MULTICAST), IFF_UP | IFF_MULTICAST);
+
+  struct pollfd pfd = {.fd = nlsk.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+  bool notified = false;
+  unsigned int change = 0;
+  ASSERT_NO_ERRNO(NetlinkResponse(
+      nlsk,
+      [&](const struct nlmsghdr* hdr) {
+        if (hdr->nlmsg_type != RTM_NEWLINK) {
+          return;
+        }
+        const struct ifinfomsg* msg =
+            reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
+        if (msg->ifi_family == AF_UNSPEC && msg->ifi_index == tap_index &&
+            (msg->ifi_flags & (IFF_UP | IFF_MULTICAST)) ==
+                (IFF_UP | IFF_MULTICAST)) {
+          notified = true;
+          change = msg->ifi_change;
+        }
+      },
+      /*expect_nlmsgerr=*/false));
+  EXPECT_TRUE(notified);
+  // ifi_change holds the flags that changed.
+  EXPECT_EQ(change, static_cast<unsigned int>(IFF_MULTICAST));
+
+  // Writing the same flags again changes nothing and is not announced.
+  ASSERT_THAT(ioctl(sock.get(), SIOCSIFFLAGS, &ifr), SyscallSucceeds());
+  char buf[256];
+  EXPECT_THAT(recv(nlsk.get(), buf, sizeof(buf), MSG_DONTWAIT),
+              SyscallFailsWithErrno(EAGAIN));
+
+  // One request can clear both IFF_UP and IFF_MULTICAST together.
+  ifr.ifr_flags = 0;
+  ASSERT_THAT(ioctl(sock.get(), SIOCSIFFLAGS, &ifr), SyscallSucceeds());
+  ASSERT_THAT(ioctl(sock.get(), SIOCGIFFLAGS, &ifr), SyscallSucceeds());
+  EXPECT_EQ(ifr.ifr_flags & (IFF_UP | IFF_MULTICAST), 0);
 }
 
 TEST(NetdeviceTest, InterfaceMTU) {
