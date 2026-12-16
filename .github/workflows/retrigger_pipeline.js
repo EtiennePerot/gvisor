@@ -36,6 +36,10 @@ module.exports = async ({github, context, core, buildkiteToken}) => {
 
   // Is the new head commit approved? Reviews are listed in chronological
   // order, so each one supersedes its reviewer's earlier opinion.
+  //
+  // Note that while by default GitHub allows *any* user to approve a PR,
+  // we have "Code review limits" enabled on the `gvisor` organization, so
+  // we can trust here that approvals are from org members.
   const reviews = await github.paginate(
       github.rest.pulls.listReviews,
       {owner, repo, pull_number: pr.number, per_page: 100});
