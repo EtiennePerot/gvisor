@@ -1,0 +1,249 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package gvisor.bootprofile.v1;
+
+// Summary records for BenchmarkSandboxBoot wall-time and profiling runs.
+//
+// Records are archived long-term as JSON with proto field names. Fields may be
+// added or removed, but never renamed, retyped, or renumbered. When you remove
+// a field, reserve its name and number so they are never reused. Paths are
+// relative to the suite's versioned storage directory (for example,
+// benchmarks/boot/v1/).
+
+// RunMeta describes the commit, CI job, machine, and sandbox configuration of
+// a benchmark run.
+message RunMeta {
+  // Benchmark suite, matching its storage directory (e.g. "boot").
+  string suite = 1;
+  // Sandbox configuration label (e.g. "systrap_overlay").
+  string variant = 2;
+  // Git commit SHA under test.
+  string commit_sha = 3;
+  // Git committer time, in UTC with whole seconds (e.g.
+  // "2026-12-09T22:27:54Z").
+  string commit_timestamp = 4;
+  CIJob ci = 5;
+  Host host = 6;
+  // Go version used to build the benchmark and runsc.
+  string go_version = 7;
+  // Version of the runsc binary under test.
+  string runsc_version = 8;
+  // runsc flags that the benchmark sets on purpose (e.g. platform and overlay),
+  // by flag name.
+  map<string, string> override_flags = 9;
+  // 12-character hash of override_flags. It identifies the benchmark
+  // configuration and stays the same when runsc defaults change.
+  string override_flags_hash = 10;
+  // Every runsc flag in effect, including defaults, by flag name. Per-run file
+  // paths are left out.
+  map<string, string> runsc_flags = 11;
+  // 12-character hash of runsc_flags. It changes whenever any runsc flag or
+  // default changes.
+  string runsc_flags_hash = 12;
+  // Directory holding this job's raw files (logs, timelines, and unmerged
+  // profiles).
+  string raw_dir = 13;
+}
+
+// CIJob identifies the CI job attempt that produced a record.
+message CIJob {
+  // ID of the CI build, which runs many jobs.
+  string build_id = 1;
+  // ID of this job within the build.
+  string job_id = 2;
+  // Build number shown in the CI UI.
+  int32 build_number = 3;
+  // Number of earlier attempts of this job (0 on the first attempt).
+  int32 retry_count = 4;
+  // Start time of this attempt, in UTC with whole seconds (e.g.
+  // "2026-12-09T23:00:00Z").
+  string attempt_timestamp = 5;
+  // Link to the CI job page.
+  string url = 6;
+}
+
+// Host describes the machine that ran the benchmark, which can be a cloud VM
+// or a bare-metal machine.
+message Host {
+  // Machine type: a cloud machine type (e.g. "c3-standard-8"), or a hardware
+  // model name on bare metal.
+  string machine_type = 1;
+  // CPU model name (e.g. "Intel(R) Xeon(R) Platinum 8481C").
+  string cpu_model = 2;
+  // CPU architecture (e.g. "amd64").
+  string arch = 3;
+  // Number of CPUs the kernel can schedule on: hardware threads on bare metal,
+  // or vCPUs on a VM.
+  int32 cpu_count = 4;
+  // Cloud zone (e.g. "us-central1-a"). Empty outside a cloud.
+  string zone = 5;
+  // Linux kernel release.
+  string kernel = 6;
+}
+
+// PhaseStats stores duration statistics for one boot phase across the
+// measured boots.
+message PhaseStats {
+  // Phase name (e.g. "Boot", "RunscCreate", "New", "Run").
+  string phase = 1;
+  // Median duration in nanoseconds.
+  double p50_ns = 2;
+  // Mean duration in nanoseconds.
+  double avg_ns = 3;
+  // 90th percentile duration in nanoseconds.
+  double p90_ns = 4;
+  // Number of measured boots.
+  int32 sample_count = 5;
+}
+
+// WallTimesSummary stores the boot phase timings of one unprofiled run.
+message WallTimesSummary {
+  // Major version of the schema, matching the storage directory (1 for v1/).
+  int32 schema_version = 1;
+  RunMeta meta = 2;
+  // Duration statistics of each boot phase.
+  repeated PhaseStats phases = 3;
+  // Whether Sentry installed a seccomp filter that was compiled ahead of time,
+  // instead of compiling it during boot. Unset if unknown.
+  optional bool seccomp_precompiled = 4;
+}
+
+// ProfileSummary stores the results of one multi-pass profiling run.
+message ProfileSummary {
+  // Major version of the schema, matching the storage directory (1 for v1/).
+  int32 schema_version = 1;
+  // Run metadata. Its flags come from the baseline pass, so its flag hashes
+  // match the WallTimesSummary records of the same configuration.
+  RunMeta meta = 2;
+  // Boot timings of each pass.
+  repeated PassStats passes = 3;
+  // Merged profiles, each with its top functions and packages.
+  repeated ProfileArtifact profiles = 4;
+}
+
+// PassStats stores the boot timings of one pass of a profiling run.
+message PassStats {
+  // Pass name: "baseline" (no profiling), "cpu", "trace", or "pprof".
+  string pass = 1;
+  // Duration statistics of each boot phase.
+  repeated PhaseStats phases = 2;
+  // Median Boot time of this pass divided by that of the baseline pass. It
+  // shows how much profiling slowed the boots.
+  double overhead_ratio = 3;
+  // Whether Sentry installed a seccomp filter that was compiled ahead of time,
+  // instead of compiling it during boot. Unset if unknown.
+  optional bool seccomp_precompiled = 4;
+}
+
+// ProfileArtifact describes one merged pprof profile and the functions and
+// packages that account for most of it.
+//
+// A profile measures one value, named by sample_type, such as CPU time or
+// bytes allocated. Fields ending in _per_boot are that value divided by
+// boot_count, so runs with different numbers of boots can be compared.
+message ProfileArtifact {
+  // Pass that produced the profile.
+  string pass = 1;
+  // Profiled process: "sentry", "gofer", "runsc", or "all" (one profile that
+  // covers every process).
+  string process = 2;
+  // What the profile measures: "cpu" (CPU time), "wait" (time goroutines spent
+  // blocked or waiting), "heap" (memory allocated), "block" (time goroutines
+  // spent blocked on channels and sync primitives), or "mutex" (time
+  // goroutines spent waiting for locks).
+  string kind = 3;
+  // Path to the merged profile file, which can be opened with `go tool pprof`.
+  string path = 4;
+  // Number of boots merged into the profile.
+  int32 boot_count = 5;
+  // pprof name of the measured value: "cpu" or "samples" (CPU time),
+  // "alloc_space" (bytes allocated), or "delay" (time spent waiting).
+  string sample_type = 6;
+  // Unit of sample_type (e.g. "nanoseconds", "bytes", "count").
+  string sample_unit = 7;
+  // pprof name of a second value that counts events, such as "samples",
+  // "alloc_objects" (allocations), or "contentions" (times a goroutine had to
+  // wait). Empty if the profile has none.
+  string secondary_type = 8;
+  // Unit of secondary_type (e.g. "count").
+  string secondary_unit = 9;
+  // How hotspots are ranked: "flat" (by flat_per_boot) or "cumulative" (by
+  // cumulative_per_boot).
+  string sort_by = 10;
+  // Total sample_type value of the whole profile per boot (e.g. CPU
+  // nanoseconds per boot). It leaves out excluded_shares.
+  double total_per_boot = 11;
+  // total_per_boot split by process ("sentry", "gofer", "runsc", or "other").
+  // Processes with nothing measured are left out.
+  map<string, double> process_totals_per_boot = 12;
+  // Fraction (0 to 1) of the profile's total, before anything was removed,
+  // that was left out of every other value, by reason. "seccomp_compile" is
+  // seccomp filter compilation that happened only because profiling was on.
+  map<string, double> excluded_shares = 13;
+  // Top functions of each process, ranked by sort_by.
+  repeated HotspotEntry hotspots = 14;
+  // Top packages of each process, ranked by flat_per_boot.
+  repeated PackageRollup package_rollups = 15;
+}
+
+// HotspotEntry stores one of the functions that account for most of a
+// profile. Per-boot values are in the profile's sample_unit, except
+// secondary_per_boot, which is in secondary_unit.
+//
+// Time or memory used inside allocation and locking helpers, such as
+// runtime.mallocgc and sync.(*Mutex).Lock, counts toward the function that
+// called them.
+message HotspotEntry {
+  // Position within its process, starting at 1.
+  int32 rank = 1;
+  // Process the function ran in: "sentry", "gofer", "runsc", or "other" (a
+  // sample in an "all" profile that names no known process).
+  string process = 2;
+  // Function name, including its package path.
+  string function = 3;
+  // Go package path, or library name for non-Go code.
+  string package_name = 4;
+  // sample_type value per boot spent in this function's own code, not in the
+  // functions it calls.
+  double flat_per_boot = 5;
+  // sample_type value per boot spent in this function and every function it
+  // calls.
+  double cumulative_per_boot = 6;
+  // Fraction (0 to 1) of total_per_boot taken by flat_per_boot or
+  // cumulative_per_boot, whichever sort_by names. Fractions of cumulative
+  // values can add up to more than 1, because a caller's value includes its
+  // callees'.
+  double share = 7;
+  // secondary_type value per boot for this function, counted the same way
+  // (flat or cumulative) as share. For example, the number of allocations per
+  // boot.
+  double secondary_per_boot = 8;
+}
+
+// PackageRollup stores how much of a profile one package's code accounts for.
+// Values are in the profile's sample_unit.
+message PackageRollup {
+  // Process name: "sentry", "gofer", "runsc", or "other".
+  string process = 1;
+  // Go package path, or library name for non-Go code.
+  string package_name = 2;
+  // sample_type value per boot spent in the package's own code: the sum of
+  // flat_per_boot over all of its functions, not only the top-ranked ones.
+  double flat_per_boot = 3;
+  // Fraction (0 to 1) of total_per_boot taken by flat_per_boot.
+  double share = 4;
+}
