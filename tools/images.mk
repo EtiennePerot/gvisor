@@ -76,6 +76,8 @@ ifeq ($(ARCH),x86_64)
 BAZEL_IMAGE_CONTEXTS += benchmarks_syscallbench=//images/benchmarks/syscallbench:syscallbench_context
 endif
 BAZEL_IMAGES        := $(foreach entry,$(BAZEL_IMAGE_CONTEXTS),$(word 1,$(subst =, ,$(entry))))
+CUDA_CONTEXT_IMAGES := gpu_cuda-tests gpu_cuda-tests-12-8
+BAZEL_COPY_IMAGES   := $(BAZEL_IMAGES) $(CUDA_CONTEXT_IMAGES)
 ALL_IMAGES          := $(BAZEL_IMAGES) $(subst /,_,$(subst images/,,$(shell find images/ -name Dockerfile -o -name Dockerfile.$(ARCH) | sed 's,/[^/]*$$,,' | sort -u)))
 NON_TEST_IMAGES     := gpu/ollama/bench\|gpu/vllm\|gpu/triton\|tpu/vllm
 TEST_IMAGES         := $(BAZEL_IMAGES) $(subst /,_,$(subst images/,,$(shell find images/ -name Dockerfile -o -name Dockerfile.$(ARCH) | sed 's,/[^/]*$$,,' | sort -u | grep -v "$(NON_TEST_IMAGES)")))
@@ -92,6 +94,18 @@ SHARDED_GPU_IMAGES  := $(shell echo "$(GPU_TEST_IMAGES)" | tr ' ' '\n' | sort | 
 SHARDED_ALL_IMAGES  := $(shell echo "$(TEST_IMAGES)" | tr ' ' '\n' | sort | awk 'NR % $(TOTAL_PARTITIONS) == ($(PARTITION) % $(TOTAL_PARTITIONS))' | tr '\n' ' ')
 SUB_IMAGES          := $(foreach image,$(ALL_IMAGES),$(if $(findstring _,$(image)),$(image),))
 IMAGE_GROUPS        := $(sort $(foreach image,$(SUB_IMAGES),$(firstword $(subst _, ,$(image)))))
+
+image_list_goals := list-all-images list-all-test-images list-cpu-images list-gpu-images
+image_check_goals := test-all-test-images test-cpu-images test-gpu-images
+image_check_bazel_images := $(filter $(BAZEL_COPY_IMAGES), \
+  $(if $(filter test-all-test-images,$(MAKECMDGOALS)),$(SHARDED_ALL_IMAGES)) \
+  $(if $(filter test-cpu-images,$(MAKECMDGOALS)),$(SHARDED_CPU_IMAGES)) \
+  $(if $(filter test-gpu-images,$(MAKECMDGOALS)),$(SHARDED_GPU_IMAGES)))
+# Load the Bazel wrappers for ordinary goals and for image checks that need
+# Bazel-built contexts. Start one builder before the parallel image checks.
+bazel_wrapper_goals := $(strip \
+  $(filter-out $(image_list_goals) $(image_check_goals),$(or $(MAKECMDGOALS),default)) \
+  $(image_check_bazel_images))
 
 # If set to 'true', will skip loading any image from remote.
 # This will only work if local images already exist in Docker.
@@ -294,7 +308,7 @@ $(_image_context_targets):
 .PHONY: $(_image_context_targets)
 
 _cuda_context_options = $(_image_context_options) --@io_bazel_rules_go//go/config:race=false
-_cuda_context_targets := $(foreach op,$(_image_context_operations),$(addprefix $(op)-,gpu_cuda-tests gpu_cuda-tests-12-8))
+_cuda_context_targets := $(foreach op,$(_image_context_operations),$(addprefix $(op)-,$(CUDA_CONTEXT_IMAGES)))
 $(_cuda_context_targets):
 	@set -eu; image_context_dir=$$(mktemp -d); trap 'rm -rf "$$image_context_dir"' EXIT; \
 	$(MAKE) --no-print-directory -C "$(dir $(_image_root_makefile))" -f "$(_image_root_makefile)" copy \

@@ -93,7 +93,7 @@ include tools/images.mk
 # addition to the $(BRANCH_NAME) and $(BUILD_ROOTS) variables.
 ifneq (,$(wildcard tools/google.mk))
 include tools/google.mk
-else
+else ifneq (,$(bazel_wrapper_goals))
 include tools/bazel.mk
 endif
 
