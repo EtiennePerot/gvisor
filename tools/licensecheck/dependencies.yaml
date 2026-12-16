@@ -1352,10 +1352,10 @@
   sha256: 327b3fcacde97b9665424db2b6c37e6f8da59ecc783dc5b8683c69396f820a12
   license: Apache-2.0
 - dependency: rules_go
-  version: https://github.com/bazel-contrib/rules_go/releases/download/v0.65.0/rules_go-v0.65.0.zip
-  retrieved: "2026-10-27"
-  commit: fb591bc876354b939ef767887e772c15f679a283
-  sha256: d4a6e93dc63944172bc3b915a11bfa8d7391c9f1fdc11d7e43724f497617f0e5
+  version: https://github.com/bazel-contrib/rules_go/releases/download/v0.66.0/rules_go-v0.66.0.zip
+  retrieved: "2026-12-13"
+  commit: 10a759531aa6474114ffcc5a1d28fed26d8e2d8d
+  sha256: f27f6f8c2efc359ca23ee8c149180c75d6fefe6435236046c769fc387e8c8297
   license: Apache-2.0
 - dependency: rules_img
   version: https://github.com/bazel-contrib/rules_img/releases/download/v0.3.23/rules_img-v0.3.23.tar.gz
