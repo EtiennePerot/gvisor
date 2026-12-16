@@ -359,6 +359,24 @@ img_pull(
     tag = "1.4.3",
 )
 
+# Platform manifests from UBI 10 init index:
+# sha256:9aedd4bb69c2ba7a3fc0a1c78aa096bb6a21950cc326102a7c791118b5181191
+img_pull(
+    name = "test_ubi10_init_amd64",
+    digest = "sha256:63830301bcc3f82d6c661c3bb5798efe0e8ecfa964f82533f6376a7b93ae10d5",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "redhat/ubi10-init",
+)
+
+img_pull(
+    name = "test_ubi10_init_arm64",
+    digest = "sha256:53ff736e313e7966e6505dcc265f41e14302083a3c19c0f4423c23c8e36dc3cb",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "redhat/ubi10-init",
+)
+
 # Both platform manifests belong to the official mariadb:12.3.2 index:
 # sha256:a02fe89cb597d4375812b2eac90cf9d0775d4686daa7f7cc750ebbcad7525bbc
 img_pull(
