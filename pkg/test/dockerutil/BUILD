@@ -1,17 +1,8 @@
-load("@bazel_lib//lib:copy_file.bzl", "copy_file")
 load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
-)
-
-# go:embed can only match files in this package or a subdirectory.
-copy_file(
-    name = "run_sniffer_bin",
-    src = "//tools/ioctl_sniffer:run_sniffer",
-    out = "run_sniffer_copy",
-    allow_symlink = True,
 )
 
 go_library(
@@ -24,10 +15,6 @@ go_library(
         "gpu.go",
         "profile.go",
     ],
-    embedsrcs = [
-        ":run_sniffer_bin",  # keep
-    ],
-    nogo = False,
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/sync",

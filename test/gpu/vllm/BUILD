@@ -8,6 +8,7 @@ package(
 benchmark_test(
     name = "vllm_test",
     srcs = ["vllm_test.go"],
+    data = ["//test/gpu:gpu_test_data"],
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/test/dockerutil",

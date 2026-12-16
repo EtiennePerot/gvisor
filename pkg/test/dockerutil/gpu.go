@@ -17,7 +17,6 @@ package dockerutil
 
 import (
 	"context"
-	_ "embed" // Needed for go:embed.
 	"flag"
 	"fmt"
 	"os"
@@ -28,15 +27,13 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 )
 
 // Flags.
 var (
 	setCOSGPU = flag.Bool("cos-gpu", false, "set to configure GPU settings for COS, as opposed to Docker")
 )
-
-//go:embed run_sniffer_copy
-var runSnifferBinary []byte
 
 const (
 	// ioctlSnifferMountPath is the in-container path at which the ioctl sniffer is mounted.
@@ -56,7 +53,15 @@ const (
 func GPURunOpts(sniffGPUOpts SniffGPUOpts) (RunOpts, error) {
 	var mounts []mount.Mount
 	if sniffGPUOpts.DisableSnifferReason == "" {
-		// Extract the sniffer binary to a temporary location.
+		snifferPath, err := testutil.FindFile("tools/ioctl_sniffer/run_sniffer")
+		if err != nil {
+			return RunOpts{}, fmt.Errorf("locating the ioctl sniffer: %w", err)
+		}
+		runSnifferBinary, err := os.ReadFile(snifferPath)
+		if err != nil {
+			return RunOpts{}, fmt.Errorf("reading the ioctl sniffer: %w", err)
+		}
+		// Copy the runfile to a path visible to the Docker daemon.
 		runSniffer, err := os.CreateTemp("", "run_sniffer.*")
 		if err != nil {
 			return RunOpts{}, fmt.Errorf("failed to create temporary file: %w", err)
