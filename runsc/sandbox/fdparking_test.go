@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/gvisorbinaries"
 )
 
 // TestSlowLinkFiles checks which files of the network arguments the FD
@@ -87,8 +88,9 @@ func TestSlowLinkFiles(t *testing.T) {
 }
 
 // sidecarsOf returns the PIDs of the FD parking sidecars whose FD 3 is a
-// pidfd of the process `pid`.
-func sidecarsOf(t *testing.T, pid int) []string {
+// pidfd of the process `pid`. `binaryPath` is the resolved path of the
+// sidecar binary.
+func sidecarsOf(t *testing.T, pid int, binaryPath string) []string {
 	t.Helper()
 	infos, err := filepath.Glob("/proc/[0-9]*/fdinfo/3")
 	if err != nil {
@@ -102,7 +104,7 @@ func sidecarsOf(t *testing.T, pid int) []string {
 		}
 		dir := filepath.Dir(filepath.Dir(info))
 		exe, err := os.Readlink(filepath.Join(dir, "exe"))
-		if err != nil || filepath.Base(strings.TrimSuffix(exe, " (deleted)")) != "runsc-fd-parking" {
+		if err != nil || strings.TrimSuffix(exe, " (deleted)") != binaryPath {
 			continue
 		}
 		pids = append(pids, filepath.Base(dir))
@@ -135,6 +137,14 @@ func TestStartFDParking(t *testing.T) {
 	}
 	if err := os.Symlink(path, filepath.Join(os.Getenv("GVISOR_SIDECAR_BINARIES_DIR"), filepath.Base(path))); err != nil && !errors.Is(err, os.ErrExist) {
 		t.Fatalf("cannot add the sidecar binary: %v", err)
+	}
+	binary, err := gvisorbinaries.FDParking.Path()
+	if err != nil {
+		t.Fatalf("cannot find the added sidecar binary: %v", err)
+	}
+	resolvedBinary, err := filepath.EvalSymlinks(binary)
+	if err != nil {
+		t.Fatalf("cannot resolve the sidecar binary %q: %v", binary, err)
 	}
 	const (
 		vm            = "anon_inode:kvm-vm"
@@ -203,7 +213,7 @@ func TestStartFDParking(t *testing.T) {
 				if got, want := socket != nil, len(tc.wantPredicates) > 0; got != want {
 					t.Fatalf("startFDParking returned a socket: %t, expected %t", got, want)
 				}
-				sidecars := sidecarsOf(t, sbx.Process.Pid)
+				sidecars := sidecarsOf(t, sbx.Process.Pid, resolvedBinary)
 				if tc.files == 0 && len(tc.wantPredicates) == 0 {
 					if len(sidecars) != 0 {
 						t.Fatalf("sandbox has sidecars %v, expected none", sidecars)

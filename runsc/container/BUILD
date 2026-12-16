@@ -109,6 +109,7 @@ go_test(
         "//runsc/cgroup",
         "//runsc/config",
         "//runsc/flag",
+        "//runsc/gvisorbinaries",
         "//runsc/sandbox",
         "//runsc/specutils",
         "//test/metricclient",
