@@ -2704,11 +2704,15 @@ func (s *Stack) SetNFTables(nft NFTablesInterface) {
 }
 
 // LockNFTablesUpdate locks the stack's nftables update mutex for netlink batch modification.
+//
+// +checklocksacquire:s.nftablesUpdateMu
 func (s *Stack) LockNFTablesUpdate() {
 	s.nftablesUpdateMu.Lock()
 }
 
 // UnlockNFTablesUpdate unlocks the stack's nftables update mutex.
+//
+// +checklocksrelease:s.nftablesUpdateMu
 func (s *Stack) UnlockNFTablesUpdate() {
 	s.nftablesUpdateMu.Unlock()
 }
