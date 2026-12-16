@@ -11,9 +11,6 @@ go_library(
     visibility = [
         "//runsc:__subpackages__",
     ],
-    deps = [
-        "//pkg/tcpip/header",
-    ],
 )
 
 go_test(

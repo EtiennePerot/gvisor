@@ -21,8 +21,12 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+)
 
-	"gvisor.dev/gvisor/pkg/tcpip/header"
+var (
+	ipv4Broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+	// ipv4CurrentNetwork is 0.0.0.0/8, the "this network" block.
+	ipv4CurrentNetwork = netip.PrefixFrom(netip.IPv4Unspecified(), 8)
 )
 
 // Options configures an egress Filter.
@@ -105,7 +109,7 @@ func (f *Filter) AllowsAddr(addr netip.Addr) bool {
 	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() {
 		return false
 	}
-	if addr == header.IPv4Broadcast || header.IPv4CurrentNetworkSubnet.Contains(addr) {
+	if addr == ipv4Broadcast || ipv4CurrentNetwork.Contains(addr) {
 		return false
 	}
 	return true

@@ -418,6 +418,10 @@ type Args struct {
 	// NoRootContainer boots without a root container: no gofer FDs, no root
 	// process. See container.Args.NoRootContainer.
 	NoRootContainer bool
+
+	// CheckedPasstBinary, if non-zero, is a passt binary whose version was
+	// already verified by CheckPasstVersion in this process.
+	CheckedPasstBinary CheckedPasstBinary
 }
 
 // New creates the sandbox process. The caller must call Destroy() on the
@@ -1241,8 +1245,10 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return err
 	}
 	if passtBinary != "" {
-		if err := checkPasstVersion(passtBinary); err != nil {
-			return err
+		if !args.CheckedPasstBinary.verified(passtBinary) {
+			if _, err := CheckPasstVersion(passtBinary); err != nil {
+				return err
+			}
 		}
 	} else if conf.PasstBinary != "" {
 		log.Warningf("Ignoring --passt-binary: passt mode requires rootless mode with --network=sandbox")

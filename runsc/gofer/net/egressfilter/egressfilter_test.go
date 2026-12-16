@@ -211,6 +211,8 @@ func TestAllowsAddr(t *testing.T) {
 		{name: "multicast", addr: netip.AddrFrom4([4]byte{224, 0, 0, 1}), want: false},
 		{name: "broadcast", addr: header.IPv4Broadcast, want: false},
 		{name: "unspecified", addr: header.IPv4Any, want: false},
+		{name: "current_network_last", addr: netip.AddrFrom4([4]byte{0, 255, 255, 255}), want: false},
+		{name: "after_current_network", addr: netip.AddrFrom4([4]byte{1, 0, 0, 0}), want: true},
 		{name: "ipv6_link_local", addr: netip.AddrFrom16([16]byte{0xfe, 0x80, 15: 1}), want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

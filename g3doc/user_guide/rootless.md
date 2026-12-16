@@ -49,9 +49,11 @@ standard "rootful" code paths.
     case. The `--rootless` flag is mainly only suitable for `runsc do`.
 *   Save/restore functionality is not supported.
 *   Sandbox networking (Netstack) requires `passt` (`/usr/bin/passt` or
-    `--passt-binary`); see [Sandbox networking with passt](#passt). Without
-    `passt`, use `--network=host` or `--network=none`. `runsc do` does not use
-    `passt`: it switches sandbox networking to host networking.
+    `--passt-binary`); see [Sandbox networking with passt](#passt). Without a
+    supported `/usr/bin/passt`, bare `runsc --rootless do` warns and switches to
+    `--network=host`; explicit `--network=sandbox`, sandbox-only network flags,
+    and other commands fail unless you pass `--network=host` or
+    `--network=none`.
 *   Configuration errors related to cgroups are ignored.
 
 ### Method 2: Caller-Configured Userns (Docker / Podman)
@@ -95,7 +97,11 @@ non-root user and explicitly specify the user namespace mappings within the OCI
     forwarded load balancer IPs on GCE).
 *   passt gives the sandbox no DNS server. The container `/etc/resolv.conf` must
     name a DNS server that the sandbox can reach, not a host loopback address
-    such as `127.0.0.53`.
+    such as `127.0.0.53`. For `runsc --rootless do`, runsc mounts a filtered
+    copy of the host `/etc/resolv.conf`. If no reachable IPv4 nameserver
+    remains, runsc uses the systemd-resolved upstream servers in
+    `/run/systemd/resolve/resolv.conf`, or else `8.8.8.8`. A root from `--root`
+    or `--erofs` keeps its own `/etc/resolv.conf`.
 *   runsc requires passt `2024_07_26` or newer (the Ubuntu 24.04 package is
     older), because older releases accept UDP datagrams from other hosts on
     an active sandbox source port.

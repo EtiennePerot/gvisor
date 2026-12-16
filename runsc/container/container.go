@@ -219,6 +219,11 @@ type Args struct {
 	// neither Process nor Root, and no gofer is started. Only valid when ID is
 	// the sandbox ID.
 	NoRootContainer bool
+
+	// CheckedPasstBinary, if non-zero, is a passt binary whose version was
+	// already verified in this process. It applies only when creating a new
+	// sandbox.
+	CheckedPasstBinary sandbox.CheckedPasstBinary
 }
 
 // New creates the container in a new Sandbox process, unless the metadata
@@ -509,6 +514,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			FSRestoreDirect:     args.FSRestoreDirect,
 			NoRootContainer:     args.NoRootContainer,
 			NvidiaDriverVersion: nvidiaDriverVersion,
+			CheckedPasstBinary:  args.CheckedPasstBinary,
 		}
 		sand, err := sandbox.New(conf, sandArgs)
 		if err != nil {

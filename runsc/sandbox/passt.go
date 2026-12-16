@@ -123,6 +123,48 @@ const (
 	passtRequirement = "rootless sandbox networking requires passt (https://passt.top) " + config.MinPasstRelease + " or newer"
 )
 
+// PasstGuestIPv4 returns the fixed IPv4 address assigned to eth0 in passt mode.
+func PasstGuestIPv4() [4]byte {
+	return passtGuestAddr.As4()
+}
+
+// CheckedPasstBinary is a passt binary path whose version was verified by
+// CheckPasstVersion, and the identity of the file it named at that time.
+type CheckedPasstBinary struct {
+	path string
+	file passtFileID
+}
+
+// passtFileID identifies the file that a passt path named.
+type passtFileID struct {
+	dev, ino     uint64
+	size         int64
+	mtime, ctime unix.Timespec
+}
+
+func statPasstFile(path string) (passtFileID, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return passtFileID{}, err
+	}
+	return passtFileID{dev: st.Dev, ino: st.Ino, size: st.Size, mtime: st.Mtim, ctime: st.Ctim}, nil
+}
+
+// Path returns the verified passt binary path, or "" for the zero value.
+func (b CheckedPasstBinary) Path() string {
+	return b.path
+}
+
+// verified reports whether path still names the file whose version was
+// checked. A package upgrade or rollback can replace the file at the same path.
+func (b CheckedPasstBinary) verified(path string) bool {
+	if b.path == "" || b.path != path {
+		return false
+	}
+	file, err := statPasstFile(path)
+	return err == nil && file == b.file
+}
+
 // ResolvePasstBinary returns the passt binary for a new sandbox, or "" if the
 // sandbox does not use passt mode.
 //
@@ -194,16 +236,22 @@ type passtVersionResult struct {
 	runErr error
 }
 
-func checkPasstVersion(passtBinary string) error {
+// CheckPasstVersion verifies that passtBinary reports at least
+// config.MinPasstRelease.
+func CheckPasstVersion(passtBinary string) (CheckedPasstBinary, error) {
 	if err := SetCloExeOnAllFDs(); err != nil {
-		return fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
+		return CheckedPasstBinary{}, fmt.Errorf("setting CLOEXEC on all FDs: %w", err)
+	}
+	file, err := statPasstFile(passtBinary)
+	if err != nil {
+		return CheckedPasstBinary{}, fmt.Errorf("%s: stat %q: %w", passtRequirement, passtBinary, err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), passtVersionTimeout)
 	defer cancel()
 
 	res, err := runPasstVersionSocket(ctx, passtBinary)
 	if err != nil {
-		return err
+		return CheckedPasstBinary{}, err
 	}
 	if res.runErr == nil && len(res.stdout) == 0 {
 		// Some passt releases (such as Debian 13's package) call _exit() after
@@ -211,26 +259,31 @@ func checkPasstVersion(passtBinary string) error {
 		// fully buffered and dropped; a private PTY makes stdout line-buffered.
 		ptyRes, ptyErr := runPasstVersionPTY(ctx, passtBinary)
 		if ptyErr != nil {
-			return fmt.Errorf("%s: %q --version produced no output on stdout (stderr: %q), and retrying with a PTY failed: %w", passtRequirement, passtBinary, res.stderr, ptyErr)
+			return CheckedPasstBinary{}, fmt.Errorf("%s: %q --version produced no output on stdout (stderr: %q), and retrying with a PTY failed: %w", passtRequirement, passtBinary, res.stderr, ptyErr)
 		}
 		res = ptyRes
 	}
 	if res.runErr != nil {
 		combined := combinePasstOutput(res.stdout, res.stderr)
 		if ctx.Err() != nil {
-			return fmt.Errorf("%s: %q --version timed out after %v: %w, output: %q", passtRequirement, passtBinary, passtVersionTimeout, res.runErr, combined)
+			return CheckedPasstBinary{}, fmt.Errorf("%s: %q --version timed out after %v: %w, output: %q", passtRequirement, passtBinary, passtVersionTimeout, res.runErr, combined)
 		}
-		return fmt.Errorf("%s: %q --version failed: %w, output: %q", passtRequirement, passtBinary, res.runErr, combined)
+		return CheckedPasstBinary{}, fmt.Errorf("%s: %q --version failed: %w, output: %q", passtRequirement, passtBinary, res.runErr, combined)
 	}
 
 	version, date := parsePasstRelease(res.stdout)
 	if date == "" {
-		return fmt.Errorf("%s: cannot read the release date from the output of %q --version: %q: build passt from a release with \"make VERSION=<release name>\", install a passt package, or use --network=none or --network=host", passtRequirement, passtBinary, combinePasstOutput(res.stdout, res.stderr))
+		return CheckedPasstBinary{}, fmt.Errorf("%s: cannot read the release date from the output of %q --version: %q: build passt from a release with \"make VERSION=<release name>\", install a passt package, or use --network=none or --network=host", passtRequirement, passtBinary, combinePasstOutput(res.stdout, res.stderr))
 	}
 	if date < config.MinPasstRelease {
-		return fmt.Errorf("%s: %q --version reports %q: upgrade passt, or use --network=none or --network=host", passtRequirement, passtBinary, version)
+		return CheckedPasstBinary{}, fmt.Errorf("%s: %q --version reports %q: upgrade passt, or use --network=none or --network=host", passtRequirement, passtBinary, version)
 	}
-	return nil
+	// If the file changed during the probe, the probe may have run another
+	// file. Return the zero value so that createSandboxProcess checks again.
+	if after, err := statPasstFile(passtBinary); err != nil || after != file {
+		return CheckedPasstBinary{}, nil
+	}
+	return CheckedPasstBinary{path: passtBinary, file: file}, nil
 }
 
 func combinePasstOutput(stdout, stderr []byte) []byte {
