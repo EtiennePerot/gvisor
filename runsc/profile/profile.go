@@ -280,12 +280,14 @@ func updatePath(path string, suffix string, isGofer bool) string {
 		//
 		// TODO(b/243183772): Merge gofer profile data with sentry profile data
 		// into a single file.
+		// LINT.IfChange
 		path += ".gofer"
 		if !strings.Contains(path, "%CID%") {
 			// Add the container ID to the path to avoid collisions with profile
 			// files from other gofers in multi-container sandboxes.
 			path += ".%CID%"
 		}
+		// LINT.ThenChange(../../tools/bootprofile/bootoutput/bootoutput.go)
 	}
 	return path
 }

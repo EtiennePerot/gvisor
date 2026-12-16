@@ -39,6 +39,7 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/specutils"
+	"gvisor.dev/gvisor/tools/bootprofile/bootoutput"
 )
 
 // Raw sandbox boot benchmarks. They boot containers that run
@@ -95,24 +96,6 @@ type bootOpts struct {
 	enablePerf bool
 }
 
-// bootTimelineRecord wraps Sentry's exported startup timeline with the outer
-// host-side CLI timestamps recorded around `runsc create` and `runsc start`.
-type bootTimelineRecord struct {
-	CreateExecStart time.Time                `json:"create_exec_start"`
-	StartExecStart  time.Time                `json:"start_exec_start"`
-	StartExecEnd    time.Time                `json:"start_exec_end"`
-	Timeline        *timing.ExportedTimeline `json:"timeline"`
-}
-
-// bootFlagsSnapshot records a variant's canonical measured-boot runsc flags
-// (with excludedSnapshotFlags stripped) so override_flags and runsc_flags
-// hashes stay identical across runs.
-type bootFlagsSnapshot struct {
-	Variant       string            `json:"variant"`
-	OverrideFlags map[string]string `json:"override_flags"`
-	RunscFlags    map[string]string `json:"runsc_flags"`
-}
-
 // validateBootOutputFlags checks that --boot-output-dir does not contain '%'
 // (which runsc expands as log-path tokens such as %COMMAND%), that
 // --boot-profile is "", "trace", or "pprof", and that "trace" and "pprof" are
@@ -137,7 +120,7 @@ func validateBootOutputFlags(outDir, profile string) error {
 // configureBootOutputs sets the profiling flags and output paths in conf for
 // one boot in the given --boot-profile mode. It returns the timeline path and
 // the profile paths that Sentry writes; the gofer writes each profile to
-// <path>.gofer.<cid>. It does nothing if outDir is empty.
+// bootoutput.GoferProfile(path, cid). It does nothing if outDir is empty.
 //
 // Only "pprof" sets ProfileEnable: runsc requires --profile=true for heap,
 // block, and mutex profiles but not for --trace, and --profile=true changes
@@ -146,22 +129,22 @@ func configureBootOutputs(conf *config.Config, outDir string, idx int, profile s
 	if outDir == "" {
 		return "", nil
 	}
-	prefix := filepath.Join(outDir, fmt.Sprintf("boot-%04d", idx))
+	prefix := filepath.Join(outDir, bootoutput.BootName(idx))
 	switch profile {
 	case bootProfileTrace:
-		conf.TraceFile = prefix + ".trace"
+		conf.TraceFile = prefix + bootoutput.TraceSuffix
 		profilePaths = []string{conf.TraceFile}
 	case bootProfilePprof:
 		conf.ProfileEnable = true
-		conf.ProfileHeap = prefix + ".heap.pprof"
-		conf.ProfileBlock = prefix + ".block.pprof"
-		conf.ProfileMutex = prefix + ".mutex.pprof"
+		conf.ProfileHeap = prefix + bootoutput.HeapSuffix
+		conf.ProfileBlock = prefix + bootoutput.BlockSuffix
+		conf.ProfileMutex = prefix + bootoutput.MutexSuffix
 		profilePaths = []string{conf.ProfileHeap, conf.ProfileBlock, conf.ProfileMutex}
 	}
-	return prefix + ".timeline.json", profilePaths
+	return prefix + bootoutput.TimelineSuffix, profilePaths
 }
 
-func snapshotBootFlags(variant string, conf *config.Config) (bootFlagsSnapshot, error) {
+func snapshotBootFlags(variant string, conf *config.Config) (bootoutput.Flags, error) {
 	fs := flag.NewFlagSet("defaults", flag.ContinueOnError)
 	config.RegisterFlags(fs)
 	resolved := make(map[string]string)
@@ -176,7 +159,7 @@ func snapshotBootFlags(variant string, conf *config.Config) (bootFlagsSnapshot, 
 		}
 		fl := fs.Lookup(name)
 		if fl == nil {
-			return bootFlagsSnapshot{}, fmt.Errorf("config flag %q not registered", name)
+			return bootoutput.Flags{}, fmt.Errorf("config flag %q not registered", name)
 		}
 		resolved[name] = fl.DefValue
 	}
@@ -185,7 +168,7 @@ func snapshotBootFlags(variant string, conf *config.Config) (bootFlagsSnapshot, 
 		kv, hasPrefix := strings.CutPrefix(arg, "--")
 		name, val, hasEq := strings.Cut(kv, "=")
 		if !hasPrefix || !hasEq {
-			return bootFlagsSnapshot{}, fmt.Errorf("unexpected ToFlags entry %q", arg)
+			return bootoutput.Flags{}, fmt.Errorf("unexpected ToFlags entry %q", arg)
 		}
 		if excludedSnapshotFlags[name] {
 			continue
@@ -200,7 +183,7 @@ func snapshotBootFlags(variant string, conf *config.Config) (bootFlagsSnapshot, 
 			overrides[name] = val
 		}
 	}
-	return bootFlagsSnapshot{
+	return bootoutput.Flags{
 		Variant:       variant,
 		OverrideFlags: overrides,
 		RunscFlags:    resolved,
@@ -245,16 +228,15 @@ func writeBootFlagsSnapshot(outDir, variant string, conf *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("marshal flags snapshot: %w", err)
 	}
-	return writeNewFile(filepath.Join(outDir, "flags.json"), data)
+	return writeNewFile(filepath.Join(outDir, bootoutput.FlagsFile), data)
 }
 
-func writeBootTimeline(path string, r bootResult) error {
-	rec := bootTimelineRecord{
-		CreateExecStart: r.createExecStart.UTC(),
-		StartExecStart:  r.startExecStart.UTC(),
-		StartExecEnd:    r.startExecEnd.UTC(),
-		Timeline:        r.tl,
-	}
+// writeBootTimeline writes t to path with its host times in UTC.
+func writeBootTimeline(path string, t *bootoutput.Timeline) error {
+	rec := *t
+	rec.CreateExecStart = t.CreateExecStart.UTC()
+	rec.StartExecStart = t.StartExecStart.UTC()
+	rec.StartExecEnd = t.StartExecEnd.UTC()
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("marshal boot timeline: %w", err)
@@ -374,44 +356,6 @@ func minimalSpec(root string, conf *config.Config) *specs.Spec {
 	// Test spec comes with pre-defined mounts that we don't want.
 	spec.Mounts = nil
 	return spec
-}
-
-// bootResult holds host-side CLI timestamps and the Sentry-exported startup
-// timeline for a single sandbox boot.
-type bootResult struct {
-	// createExecStart is the host time recorded immediately before invoking
-	// `runsc create`.
-	createExecStart time.Time
-	// startExecStart is the host time recorded immediately before invoking
-	// `runsc start`.
-	startExecStart time.Time
-	// startExecEnd is the host time recorded immediately after `runsc start`
-	// exits.
-	startExecEnd time.Time
-	// tl is the startup timeline exported by `runsc boot` to --boot-times-log.
-	tl *timing.ExportedTimeline
-}
-
-func invalidTimelineReason(tl *timing.ExportedTimeline) string {
-	if tl.InvalidReason != "" {
-		return tl.InvalidReason
-	}
-	for i := range tl.Children {
-		if reason := invalidTimelineReason(&tl.Children[i]); reason != "" {
-			return reason
-		}
-	}
-	return ""
-}
-
-func validateTimeline(tl *timing.ExportedTimeline) error {
-	if tl == nil {
-		return fmt.Errorf("missing startup timeline")
-	}
-	if reason := invalidTimelineReason(tl); tl.Start.IsZero() || tl.End.IsZero() || reason != "" {
-		return fmt.Errorf("invalid startup timeline %q: start=%v end=%v reason=%q", tl.Name, tl.Start, tl.End, reason)
-	}
-	return nil
 }
 
 // runCLIWithFileStderr runs the runsc binary with stderr redirected to a
@@ -544,10 +488,11 @@ func loadSandboxPIDs(rootDir, cid string) (sentryPID int, sentryID uint64, gofer
 
 // bootMinimal boots the minimal container at root once via the `runsc` CLI
 // (`create`, `start`, and `delete --force`), runs it to completion, and returns
-// the host timestamps and startup timeline that the sandbox exported.
+// the host times and startup timeline that the sandbox exported, or nil if
+// perf failed.
 //
 // Preconditions: opts.outDir, if set, is an existing directory.
-func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) bootResult {
+func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) *bootoutput.Timeline {
 	tb.Helper()
 	timelinePath, profilePaths := configureBootOutputs(&conf, opts.outDir, opts.bootIdx, opts.profile)
 	spec := minimalSpec(root, &conf)
@@ -617,7 +562,7 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 	if opts.enablePerf {
 		testutil.WithPerf(tb, runCreateAndStart)
 		if tb.Failed() {
-			return bootResult{}
+			return nil
 		}
 	} else {
 		runCreateAndStart()
@@ -676,13 +621,12 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 		tb.Fatalf("waiting for gofer pid %d: %v (create.stderr: %s)", goferPID, err, readCreateStderr())
 	}
 
-	// Check that Sentry and the gofer each wrote valid profile output. The gofer
-	// writes to <path>.gofer.<cid>.
+	// Check that Sentry and the gofer each wrote valid profile output.
 	for _, p := range profilePaths {
 		if err := verifyProfileOutput(p, opts.profile); err != nil {
 			tb.Fatalf("sentry profile output: %v (create.stderr: %s)", err, readCreateStderr())
 		}
-		if err := verifyProfileOutput(p+".gofer."+cid, opts.profile); err != nil {
+		if err := verifyProfileOutput(bootoutput.GoferProfile(p, cid), opts.profile); err != nil {
 			tb.Fatalf("gofer profile output: %v (create.stderr: %s)", err, readCreateStderr())
 		}
 	}
@@ -691,14 +635,14 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 	if err != nil {
 		tb.Fatalf("ReadExportedTimeline: %v", err)
 	}
-	if err := validateTimeline(tl); err != nil {
-		tb.Fatal(err)
+	res := &bootoutput.Timeline{
+		CreateExecStart: createExecStart,
+		StartExecStart:  startExecStart,
+		StartExecEnd:    startExecEnd,
+		Sentry:          tl,
 	}
-	res := bootResult{
-		createExecStart: createExecStart,
-		startExecStart:  startExecStart,
-		startExecEnd:    startExecEnd,
-		tl:              tl,
+	if err := res.Validate(); err != nil {
+		tb.Fatal(err)
 	}
 	if timelinePath != "" {
 		if err := writeBootTimeline(timelinePath, res); err != nil {
@@ -708,87 +652,10 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 	return res
 }
 
-// bootPhase defines a named sub-benchmark metric derived from a bootResult.
-type bootPhase struct {
-	name   string
-	metric func(bootResult) (time.Duration, error)
-}
-
-// LINT.IfChange
-
-// runscCreateTime returns the host-side duration from spawning `runsc create`
-// until it records Sentry spawn via starttime.SpawnEnviron.
-func runscCreateTime(r bootResult) (time.Duration, error) {
-	if r.tl == nil || r.tl.Start.IsZero() {
-		return 0, fmt.Errorf("missing startup timeline start time")
-	}
-	if r.createExecStart.IsZero() {
-		return 0, fmt.Errorf("missing createExecStart timestamp")
-	}
-	return r.tl.Start.Sub(r.createExecStart), nil
-}
-
-// sentrySpawnTime returns the duration from Sentry process spawn until Go code
-// starts executing in main.
-func sentrySpawnTime(r bootResult) (time.Duration, error) {
-	if r.tl == nil || r.tl.Start.IsZero() {
-		return 0, fmt.Errorf("missing startup timeline start time")
-	}
-	end, err := r.tl.Reached("Go code running")
-	if err != nil {
-		return 0, err
-	}
-	return end.Sub(r.tl.Start), nil
-}
-
-// phaseBetween returns a metric extractor for the duration between two named
-// midpoints in the Sentry startup timeline.
-func phaseBetween(startName, endName string) func(bootResult) (time.Duration, error) {
-	return func(r bootResult) (time.Duration, error) {
-		if r.tl == nil {
-			return 0, fmt.Errorf("missing startup timeline")
-		}
-		start, err := r.tl.Reached(startName)
-		if err != nil {
-			return 0, err
-		}
-		end, err := r.tl.Reached(endName)
-		if err != nil {
-			return 0, err
-		}
-		return end.Sub(start), nil
-	}
-}
-
-// bootPhases lists the sibling phase sub-benchmarks reported from each Boot
-// run. Because sandbox.New returns before "control server started", the
-// `runsc create` exit tail and `runsc start` CLI spawn overlap concurrently
-// with Sentry startup, so WaitForStart covers metrics setup, control server
-// startup, and waiting for `runsc start`.
-var bootPhases = []bootPhase{
-	{name: "RunscCreate", metric: runscCreateTime},
-	{name: "SentrySpawn", metric: sentrySpawnTime},
-	{name: "SentrySetup", metric: phaseBetween("Go code running", "creating loader")},
-	{name: "New", metric: phaseBetween("creating loader", "loader created")},
-	{name: "WaitForStart", metric: phaseBetween("loader created", "start signal received")},
-	{name: "Run", metric: phaseBetween("start signal received", "kernel started")},
-}
-
-// LINT.ThenChange(../starttime/starttime.go, ../cmd/sentry/sentrycmd/boot.go, ../boot/loader.go)
-
-// e2eBootTime returns the end-to-end wall-clock duration from spawning
-// `runsc create` until `runsc start` exits.
-func e2eBootTime(r bootResult) (time.Duration, error) {
-	if r.createExecStart.IsZero() || r.startExecEnd.IsZero() {
-		return 0, fmt.Errorf("missing outer boot timestamps: createExecStart=%v startExecEnd=%v", r.createExecStart, r.startExecEnd)
-	}
-	return r.startExecEnd.Sub(r.createExecStart), nil
-}
-
-// reportTimes extracts and reports metric durations from results, failing the
-// benchmark if any sample is missing or has a non-positive duration (for
-// example, from a backward wall-clock step).
-func reportTimes(b *testing.B, name string, results []bootResult, metric func(bootResult) (time.Duration, error)) {
+// reportTimes reports the mean and percentiles of phase over results, failing
+// the benchmark if any duration is missing or not positive (for example, after
+// a backward wall-clock step).
+func reportTimes(b *testing.B, phase bootoutput.Phase, results []*bootoutput.Timeline) {
 	b.Helper()
 	if len(results) == 0 {
 		b.Fatal("no startup timelines: the Boot sub-benchmark did not run or failed")
@@ -796,12 +663,12 @@ func reportTimes(b *testing.B, name string, results []bootResult, metric func(bo
 	samples := make([]time.Duration, 0, len(results))
 	var total time.Duration
 	for i, r := range results {
-		d, err := metric(r)
+		d, err := phase.Duration(r)
 		if err != nil {
 			b.Fatal(err)
 		}
 		if d <= 0 {
-			b.Fatalf("phase %s sample %d had non-positive duration %v (possible clock step)", name, i, d)
+			b.Fatalf("phase %s sample %d had non-positive duration %v (possible clock step)", phase.Name, i, d)
 		}
 		samples = append(samples, d)
 		total += d
@@ -811,12 +678,12 @@ func reportTimes(b *testing.B, name string, results []bootResult, metric func(bo
 	testutil.ReportPercentiles(b, samples)
 }
 
-// newPhaseSubBenchmark returns a b.Run callback that reports phase metrics from
-// the corresponding Boot invocation in runs.
-func newPhaseSubBenchmark(runs [][]bootResult, phase bootPhase) func(*testing.B) {
+// newPhaseSubBenchmark returns a b.Run callback that reports phase from the
+// corresponding Boot invocation in runs.
+func newPhaseSubBenchmark(runs [][]*bootoutput.Timeline, phase bootoutput.Phase) func(*testing.B) {
 	runIdx := 0
 	return func(b *testing.B) {
-		var results []bootResult
+		var results []*bootoutput.Timeline
 		if runIdx < len(runs) {
 			results = runs[runIdx]
 		}
@@ -824,7 +691,7 @@ func newPhaseSubBenchmark(runs [][]bootResult, phase bootPhase) func(*testing.B)
 		// Use b.Loop so testing.B runs this callback once per (-count, -cpu) run.
 		for b.Loop() {
 		}
-		reportTimes(b, phase.name, results, phase.metric)
+		reportTimes(b, phase, results)
 	}
 }
 
@@ -845,17 +712,8 @@ func runSubBenchmark(parent *testing.B, name string, fn func(*testing.B)) {
 	}
 }
 
-// BenchmarkSandboxBoot measures sandbox startup durations across platforms:
-//
-//   - Boot:         End-to-end wall-clock time from `runsc create` spawn to
-//     `runsc start` exit.
-//   - RunscCreate:  Host-side `runsc create` setup before Sentry spawn.
-//   - SentrySpawn:  Namespace creation, prewarmer, ELF load, and Go init.
-//   - SentrySetup:  Sentry initialization before boot.New.
-//   - New:          Loader creation (boot.New).
-//   - WaitForStart: Metrics setup, control server start, and wait for
-//     `runsc start`.
-//   - Run:          Loader startup (Loader.Run).
+// BenchmarkSandboxBoot measures sandbox startup time across platforms. It
+// reports bootoutput.Boot and each of bootoutput.Parts as sub-benchmarks.
 //
 // Boot runs one throwaway warm-up boot per variant, then runs N timed boots
 // (for example, 30 boots with -test.benchtime=30x). The remaining six
@@ -906,9 +764,9 @@ func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config)
 				warmed     bool
 				wroteFlags bool
 				bootIdx    int
-				runs       [][]bootResult
+				runs       [][]*bootoutput.Timeline
 			)
-			runSubBenchmark(b, "Boot", func(b *testing.B) {
+			runSubBenchmark(b, bootoutput.Boot.Name, func(b *testing.B) {
 				// Reserve this run's slot upfront so a failed Boot run leaves a nil
 				// entry instead of shifting later -test.count runs out of alignment.
 				runIdx := len(runs)
@@ -932,7 +790,7 @@ func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config)
 					}
 					warmed = true
 				}
-				var results []bootResult
+				var results []*bootoutput.Timeline
 				for b.Loop() {
 					idx := bootIdx
 					bootIdx++
@@ -946,13 +804,13 @@ func benchmarkSandboxBoot(b *testing.B, newConf func(*testing.B) *config.Config)
 						return
 					}
 				}
-				reportTimes(b, "Boot", results, e2eBootTime)
+				reportTimes(b, bootoutput.Boot, results)
 				if !b.Failed() {
 					runs[runIdx] = results
 				}
 			})
-			for _, phase := range bootPhases {
-				runSubBenchmark(b, phase.name, newPhaseSubBenchmark(runs, phase))
+			for _, phase := range bootoutput.Parts {
+				runSubBenchmark(b, phase.Name, newPhaseSubBenchmark(runs, phase))
 			}
 		})
 	}

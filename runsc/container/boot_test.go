@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
+	"gvisor.dev/gvisor/tools/bootprofile/bootoutput"
 )
 
 // TestMinimalBoot verifies that booting a container via the `runsc` CLI with
@@ -56,26 +57,26 @@ func TestMinimalBoot(t *testing.T) {
 			conf.SharedRootDir = sharedRoot
 
 			res := bootMinimal(t, conf, root, bootOpts{})
-			tl := res.tl
+			tl := res.Sentry
 			if tl.Start.IsZero() || tl.End.IsZero() {
 				t.Fatalf("startup timeline %q has zero bounds: Start=%v End=%v", tl.Name, tl.Start, tl.End)
 			}
-			if !tl.Start.After(res.createExecStart) {
-				t.Errorf("Start (%v) is not after createExecStart (%v)", tl.Start, res.createExecStart)
+			if !tl.Start.After(res.CreateExecStart) {
+				t.Errorf("Start (%v) is not after CreateExecStart (%v)", tl.Start, res.CreateExecStart)
 			}
-			if !res.startExecStart.After(res.createExecStart) {
-				t.Errorf("startExecStart (%v) is not after createExecStart (%v)", res.startExecStart, res.createExecStart)
+			if !res.StartExecStart.After(res.CreateExecStart) {
+				t.Errorf("StartExecStart (%v) is not after CreateExecStart (%v)", res.StartExecStart, res.CreateExecStart)
 			}
-			if !res.startExecEnd.After(res.startExecStart) {
-				t.Errorf("startExecEnd (%v) is not after startExecStart (%v)", res.startExecEnd, res.startExecStart)
+			if !res.StartExecEnd.After(res.StartExecStart) {
+				t.Errorf("StartExecEnd (%v) is not after StartExecStart (%v)", res.StartExecEnd, res.StartExecStart)
 			}
 			prev := tl.Start
 			for _, name := range []string{
-				"Go code running",
-				"creating loader",
-				"loader created",
-				"start signal received",
-				"kernel started",
+				bootoutput.MidpointGoCodeRunning,
+				bootoutput.MidpointCreatingLoader,
+				bootoutput.MidpointLoaderCreated,
+				bootoutput.MidpointStartSignalReceived,
+				bootoutput.MidpointKernelStarted,
 			} {
 				when, err := tl.Reached(name)
 				if err != nil {
@@ -89,8 +90,8 @@ func TestMinimalBoot(t *testing.T) {
 			if tl.End.Before(prev) {
 				t.Errorf("End (%v) is before last midpoint (%v)", tl.End, prev)
 			}
-			if !res.startExecEnd.After(prev) {
-				t.Errorf("startExecEnd (%v) is not after last midpoint (%v)", res.startExecEnd, prev)
+			if !res.StartExecEnd.After(prev) {
+				t.Errorf("StartExecEnd (%v) is not after last midpoint (%v)", res.StartExecEnd, prev)
 			}
 			if !slices.ContainsFunc(tl.Children, func(c timing.ExportedTimeline) bool {
 				return c.Name == "root container"
@@ -98,15 +99,14 @@ func TestMinimalBoot(t *testing.T) {
 				t.Errorf("startup timeline has no %q child timeline; got %+v", "root container", tl.Children)
 			}
 
-			allPhases := append([]bootPhase{{name: "Boot", metric: e2eBootTime}}, bootPhases...)
-			for _, phase := range allPhases {
-				d, err := phase.metric(res)
+			for _, phase := range bootoutput.Phases() {
+				d, err := phase.Duration(res)
 				if err != nil {
-					t.Errorf("phase %s: %v", phase.name, err)
+					t.Errorf("phase %s: %v", phase.Name, err)
 					continue
 				}
 				if d <= 0 {
-					t.Errorf("phase %s = %v, want > 0", phase.name, d)
+					t.Errorf("phase %s = %v, want > 0", phase.Name, d)
 				}
 			}
 
@@ -130,43 +130,14 @@ func TestMinimalBoot(t *testing.T) {
 	}
 }
 
-// TestValidateTimeline verifies that validateTimeline accepts valid timelines
-// and rejects nil timelines, zero bounds, and root or nested InvalidReason.
-func TestValidateTimeline(t *testing.T) {
-	base := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
-	valid := &timing.ExportedTimeline{
-		Name:  "runsc boot",
-		Start: base,
-		End:   base.Add(time.Millisecond),
+// partNamed returns the bootoutput.Parts phase called name.
+func partNamed(t *testing.T, name string) bootoutput.Phase {
+	t.Helper()
+	i := slices.IndexFunc(bootoutput.Parts, func(p bootoutput.Phase) bool { return p.Name == name })
+	if i < 0 {
+		t.Fatalf("no boot phase %q", name)
 	}
-	if err := validateTimeline(valid); err != nil {
-		t.Errorf("validateTimeline(valid) = %v, want nil", err)
-	}
-	for _, tc := range []struct {
-		name string
-		tl   *timing.ExportedTimeline
-	}{
-		{name: "nil_timeline"},
-		{name: "zero_start", tl: &timing.ExportedTimeline{End: base}},
-		{name: "zero_end", tl: &timing.ExportedTimeline{Start: base}},
-		{name: "invalid_reason", tl: &timing.ExportedTimeline{Start: base, End: base, InvalidReason: "aborted"}},
-		{name: "child_invalid_reason", tl: &timing.ExportedTimeline{
-			Start: base,
-			End:   base.Add(time.Millisecond),
-			Children: []timing.ExportedTimeline{{
-				Name:          "root container",
-				Start:         base,
-				End:           base.Add(time.Millisecond),
-				InvalidReason: "aborted",
-			}},
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := validateTimeline(tc.tl); err == nil {
-				t.Errorf("validateTimeline(%s) = nil, want error", tc.name)
-			}
-		})
-	}
+	return bootoutput.Parts[i]
 }
 
 // TestReportTimes verifies mean and percentile reporting on valid samples and
@@ -182,12 +153,12 @@ func TestReportTimes(t *testing.T) {
 			30 * time.Millisecond, 40 * time.Millisecond, 50 * time.Millisecond,
 			100 * time.Millisecond, 150 * time.Millisecond,
 		}
-		results := make([]bootResult, 0, len(durations))
+		results := make([]*bootoutput.Timeline, 0, len(durations))
 		for _, d := range durations {
-			results = append(results, bootResult{createExecStart: base, startExecEnd: base.Add(d)})
+			results = append(results, &bootoutput.Timeline{CreateExecStart: base, StartExecEnd: base.Add(d)})
 		}
 		res := testing.Benchmark(func(b *testing.B) {
-			reportTimes(b, "Boot", results, e2eBootTime)
+			reportTimes(b, bootoutput.Boot, results)
 		})
 		if res.N == 0 {
 			t.Fatalf("expected benchmark to succeed, got N=0")
@@ -203,64 +174,58 @@ func TestReportTimes(t *testing.T) {
 		}
 	})
 
+	runscCreate := partNamed(t, "RunscCreate")
 	for _, tc := range []struct {
 		name    string
-		phase   string
-		results []bootResult
-		metric  func(bootResult) (time.Duration, error)
+		phase   bootoutput.Phase
+		results []*bootoutput.Timeline
 	}{
 		{
 			name:  "negative_duration_fails",
-			phase: "RunscCreate",
-			results: []bootResult{{
-				createExecStart: base.Add(5 * time.Millisecond),
-				tl:              &timing.ExportedTimeline{Start: base},
+			phase: runscCreate,
+			results: []*bootoutput.Timeline{{
+				CreateExecStart: base.Add(5 * time.Millisecond),
+				Sentry:          &timing.ExportedTimeline{Start: base},
 			}},
-			metric: runscCreateTime,
 		},
 		{
 			name:  "zero_duration_fails",
-			phase: "RunscCreate",
-			results: []bootResult{{
-				createExecStart: base,
-				tl:              &timing.ExportedTimeline{Start: base},
+			phase: runscCreate,
+			results: []*bootoutput.Timeline{{
+				CreateExecStart: base,
+				Sentry:          &timing.ExportedTimeline{Start: base},
 			}},
-			metric: runscCreateTime,
 		},
 		{
 			name:  "mixed_sign_negative_fails",
-			phase: "RunscCreate",
-			results: []bootResult{
-				{createExecStart: base, tl: &timing.ExportedTimeline{Start: base.Add(10 * time.Millisecond)}},
-				{createExecStart: base.Add(5 * time.Millisecond), tl: &timing.ExportedTimeline{Start: base}},
+			phase: runscCreate,
+			results: []*bootoutput.Timeline{
+				{CreateExecStart: base, Sentry: &timing.ExportedTimeline{Start: base.Add(10 * time.Millisecond)}},
+				{CreateExecStart: base.Add(5 * time.Millisecond), Sentry: &timing.ExportedTimeline{Start: base}},
 			},
-			metric: runscCreateTime,
 		},
 		{
 			name:  "missing_midpoint_fails",
-			phase: "New",
-			results: []bootResult{{
-				tl: &timing.ExportedTimeline{Start: base, End: base.Add(time.Millisecond)},
+			phase: partNamed(t, "New"),
+			results: []*bootoutput.Timeline{{
+				Sentry: &timing.ExportedTimeline{Start: base, End: base.Add(time.Millisecond)},
 			}},
-			metric: phaseBetween("creating loader", "loader created"),
 		},
 		{
 			name:    "nil_timeline_fails",
-			phase:   "RunscCreate",
-			results: []bootResult{{createExecStart: base}},
-			metric:  runscCreateTime,
+			phase:   runscCreate,
+			results: []*bootoutput.Timeline{{CreateExecStart: base}},
 		},
 		{
 			name:    "zero_outer_timestamps_fails",
-			phase:   "Boot",
-			results: []bootResult{{createExecStart: base}},
-			metric:  e2eBootTime,
+			phase:   bootoutput.Boot,
+			results: []*bootoutput.Timeline{{CreateExecStart: base}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			completed := false
 			res := testing.Benchmark(func(b *testing.B) {
-				reportTimes(b, tc.phase, tc.results, tc.metric)
+				reportTimes(b, tc.phase, tc.results)
 				completed = true
 			})
 			if completed || res.N != 0 {
@@ -271,26 +236,26 @@ func TestReportTimes(t *testing.T) {
 }
 
 // TestPhaseSubBenchmark verifies that sibling phase sub-benchmarks align with
-// each Boot run across failed intermediate slots, evaluate each run's metric
-// extractor once, and fail closed when Boot did not run.
+// each Boot run across failed intermediate slots, evaluate each run's phase
+// once, and fail closed when Boot did not run.
 func TestPhaseSubBenchmark(t *testing.T) {
 	base := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
-	mkRun := func(d time.Duration) []bootResult {
-		return []bootResult{{createExecStart: base, startExecEnd: base.Add(d)}}
+	mkRun := func(d time.Duration) []*bootoutput.Timeline {
+		return []*bootoutput.Timeline{{CreateExecStart: base, StartExecEnd: base.Add(d)}}
 	}
 
 	t.Run("multi_run_alignment_and_single_eval_per_b", func(t *testing.T) {
-		runs := [][]bootResult{
+		runs := [][]*bootoutput.Timeline{
 			mkRun(10 * time.Millisecond),
 			nil, // simulates a failed intermediate Boot run
 			mkRun(30 * time.Millisecond),
 		}
-		var metricCalls int
-		phase := bootPhase{
-			name: "Boot",
-			metric: func(r bootResult) (time.Duration, error) {
-				metricCalls++
-				return e2eBootTime(r)
+		var durationCalls int
+		phase := bootoutput.Phase{
+			Name: "Boot",
+			Duration: func(r *bootoutput.Timeline) (time.Duration, error) {
+				durationCalls++
+				return bootoutput.Boot.Duration(r)
 			},
 		}
 		fn := newPhaseSubBenchmark(runs, phase)
@@ -302,8 +267,8 @@ func TestPhaseSubBenchmark(t *testing.T) {
 		if got, want := res0.Extra["ns/op"], float64(10*time.Millisecond); got != want {
 			t.Errorf("run 0 ns/op = %g, want %g", got, want)
 		}
-		if metricCalls != 1 {
-			t.Errorf("run 0 metricCalls = %d, want 1 across testing.B re-entries", metricCalls)
+		if durationCalls != 1 {
+			t.Errorf("run 0 durationCalls = %d, want 1 across testing.B re-entries", durationCalls)
 		}
 
 		res1 := testing.Benchmark(fn)
@@ -318,13 +283,13 @@ func TestPhaseSubBenchmark(t *testing.T) {
 		if got, want := res2.Extra["ns/op"], float64(30*time.Millisecond); got != want {
 			t.Errorf("run 2 ns/op = %g, want %g", got, want)
 		}
-		if metricCalls != 2 {
-			t.Errorf("total metricCalls = %d, want 2 across runs 0 and 2", metricCalls)
+		if durationCalls != 2 {
+			t.Errorf("total durationCalls = %d, want 2 across runs 0 and 2", durationCalls)
 		}
 	})
 
 	t.Run("missing_boot_fails_closed", func(t *testing.T) {
-		fn := newPhaseSubBenchmark(nil, bootPhase{name: "Boot", metric: e2eBootTime})
+		fn := newPhaseSubBenchmark(nil, bootoutput.Boot)
 		if res := testing.Benchmark(fn); res.N != 0 {
 			t.Errorf("missing Boot succeeded with N=%d, want failure", res.N)
 		}
@@ -472,18 +437,15 @@ func verifyTimelineRecord(t *testing.T, path string) {
 	if err != nil {
 		t.Fatalf("ReadFile(%q): %v", path, err)
 	}
-	var rec bootTimelineRecord
+	var rec bootoutput.Timeline
 	if err := json.Unmarshal(data, &rec); err != nil {
 		t.Fatalf("Unmarshal(%q): %v", path, err)
 	}
-	if rec.CreateExecStart.IsZero() || rec.StartExecStart.IsZero() || rec.StartExecEnd.IsZero() {
-		t.Fatalf("%s has zero outer timestamps: %+v", path, rec)
+	if err := rec.Validate(); err != nil {
+		t.Fatalf("%s: %v", path, err)
 	}
 	if !rec.StartExecStart.After(rec.CreateExecStart) || !rec.StartExecEnd.After(rec.StartExecStart) {
 		t.Errorf("%s outer timestamps out of order: create=%v start=%v end=%v", path, rec.CreateExecStart, rec.StartExecStart, rec.StartExecEnd)
-	}
-	if err := validateTimeline(rec.Timeline); err != nil {
-		t.Errorf("%s invalid timeline: %v", path, err)
 	}
 }
 
@@ -585,7 +547,7 @@ func TestWriteBootFlagsSnapshotAndWriteNewFile(t *testing.T) {
 		if len(data) == 0 || data[len(data)-1] != '\n' {
 			t.Errorf("flags.json missing trailing newline: %q", data)
 		}
-		var snap bootFlagsSnapshot
+		var snap bootoutput.Flags
 		if err := json.Unmarshal(data, &snap); err != nil {
 			t.Fatalf("Unmarshal(flags.json): %v", err)
 		}
@@ -971,7 +933,7 @@ func TestBenchmarkSandboxBootPerfAndOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(flags.json): %v", err)
 	}
-	var snap bootFlagsSnapshot
+	var snap bootoutput.Flags
 	if err := json.Unmarshal(flagsData, &snap); err != nil {
 		t.Fatalf("Unmarshal(flags.json): %v", err)
 	}
@@ -1068,7 +1030,7 @@ func TestBenchmarkSandboxBootProfile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ReadFile(flags.json): %v", err)
 			}
-			var snap bootFlagsSnapshot
+			var snap bootoutput.Flags
 			if err := json.Unmarshal(flagsData, &snap); err != nil {
 				t.Fatalf("Unmarshal(flags.json): %v", err)
 			}
@@ -1093,7 +1055,7 @@ func TestBenchmarkSandboxBootProfile(t *testing.T) {
 				if err := verifyProfileOutput(p, tc.profile); err != nil {
 					t.Error(err)
 				}
-				if err := verifyProfileOutput(requireSingleGlob(t, p+".gofer.*"), tc.profile); err != nil {
+				if err := verifyProfileOutput(requireSingleGlob(t, bootoutput.GoferProfile(p, "*")), tc.profile); err != nil {
 					t.Error(err)
 				}
 			}
