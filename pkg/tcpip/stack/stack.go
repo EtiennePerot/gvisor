@@ -2367,8 +2367,25 @@ func (s *Stack) Destroy() {
 	s.Wait()
 }
 
-// Pause pauses any protocol level background workers.
+func (s *Stack) pausableLinkEndpoints() []PausableLinkEndpoint {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var eps []PausableLinkEndpoint
+	for _, n := range s.nics {
+		if p, ok := n.NetworkLinkEndpoint.(PausableLinkEndpoint); ok {
+			eps = append(eps, p)
+		}
+	}
+	return eps
+}
+
+// Pause pauses the background workers of protocols and of link endpoints that
+// implement PausableLinkEndpoint. It pauses link endpoints first, so that they
+// do not deliver packets to paused protocols.
 func (s *Stack) Pause() {
+	for _, ep := range s.pausableLinkEndpoints() {
+		ep.Pause()
+	}
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
 	}
@@ -2511,9 +2528,13 @@ func (s *Stack) Resume() {
 	for _, e := range eps {
 		e.Resume()
 	}
-	// Now resume any protocol level background workers.
+	// Now resume any protocol level background workers, and then the
+	// link-layer background workers that deliver packets to them.
 	for _, p := range s.transportProtocols {
 		p.proto.Resume()
+	}
+	for _, ep := range s.pausableLinkEndpoints() {
+		ep.Resume()
 	}
 }
 
