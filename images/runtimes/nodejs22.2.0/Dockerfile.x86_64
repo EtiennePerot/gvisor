@@ -38,6 +38,12 @@ RUN patch -p1 --no-backup-if-mismatch < /tmp/tls-loopback.patch \
   && out/Release/node --check test/parallel/test-tls-autoselectfamily-servername.js \
   && rm -f /tmp/tls-loopback.patch
 
+# Allow multiple HTTP header-timeout checks before completing the request.
+COPY headers-timeout.patch /tmp/headers-timeout.patch
+RUN patch -p1 --no-backup-if-mismatch < /tmp/headers-timeout.patch \
+  && out/Release/node --check test/parallel/test-http-server-headers-timeout-keepalive.js \
+  && rm -f /tmp/headers-timeout.patch
+
 # Including dumb-init emulates the Linux "init" process, preventing the failure
 # of tests involving worker processes.
 ENTRYPOINT ["/usr/bin/dumb-init"]
