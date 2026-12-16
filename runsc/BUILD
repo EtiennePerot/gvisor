@@ -120,6 +120,10 @@ deps_test(
         "//runsc/boot/sentryapi",
         "//runsc/boot/procfs",
 
+        # Hook that initializes custom profilers. Keep its implementations free
+        # of Sentry dependencies.
+        "//runsc/boot/pprof",
+
         # Coverage support, linked through //pkg/coverage.
         "@io_bazel_rules_go//go/tools/coverdata",
     ],

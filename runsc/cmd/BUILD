@@ -66,6 +66,7 @@ go_library(
         "//pkg/state/statefile",
         "//pkg/unet",
         "//pkg/urpc",
+        "//runsc/boot/pprof",
         "//runsc/boot/sentryapi",
         "//runsc/client",
         "//runsc/cmd/metricserver/metricservercmd",

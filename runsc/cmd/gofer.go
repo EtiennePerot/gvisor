@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
+	bootpprof "gvisor.dev/gvisor/runsc/boot/pprof"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 	"gvisor.dev/gvisor/runsc/config"
@@ -262,6 +263,9 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	// Start profiling. This will be a noop if no profiling arguments were passed.
 	// This *must* happen while procfs is still mounted (need `/proc/self/maps`).
 	profileOpts := profile.MakeOpts(&g.profileFDs, conf.ProfileGCInterval)
+	if profileOpts.PprofEnabled() {
+		bootpprof.Initialize()
+	}
 	g.stopProfiling = profile.Start(profileOpts)
 
 	// Find what path is going to be served by this gofer.
