@@ -111,6 +111,22 @@ var (
 	stackSysmsg = []string{progStub, progSyscall, progSysmsg}
 )
 
+// stubProgram is a stub program with its variables for one layout.
+type stubProgram struct {
+	name string
+	vars precompiledseccomp.Values
+	fn   func(precompiledseccomp.Values) *seccomp.Program
+}
+
+// stubPrograms returns the stub programs with their variables for `l`.
+func stubPrograms(l stubfilter.StubLayout) []stubProgram {
+	return append([]stubProgram{
+		{progStub, stubfilter.StubProcessVars(l), stubfilter.StubProcess},
+		{progSysmsg, stubfilter.SysmsgThreadVars(l.Start, l.SysmsgStart), stubfilter.SysmsgThread},
+		{progSyscall, nil, stubfilter.SyscallThread},
+	}, archStubPrograms(l)...)
+}
+
 // testLayout returns a StubLayout with the test offsets at stubStart.
 func testLayout(maxUserAddr, stubStart uint64) stubfilter.StubLayout {
 	return stubfilter.StubLayout{
@@ -151,15 +167,7 @@ func TestStubFilterPrecompiled(t *testing.T) {
 	}
 	prev := map[string][]bpf.Instruction{}
 	for _, l := range layouts {
-		for _, test := range []struct {
-			name string
-			vars precompiledseccomp.Values
-			fn   func(precompiledseccomp.Values) *seccomp.Program
-		}{
-			{progStub, stubfilter.StubProcessVars(l), stubfilter.StubProcess},
-			{progSysmsg, stubfilter.SysmsgThreadVars(l.Start, l.SysmsgStart), stubfilter.SysmsgThread},
-			{progSyscall, nil, stubfilter.SyscallThread},
-		} {
+		for _, test := range stubPrograms(l) {
 			want, _, err := test.fn(test.vars).Build()
 			if err != nil {
 				t.Fatalf("%s (layout=%+v): cannot build program: %v", test.name, l, err)
@@ -240,18 +248,13 @@ type stubFilters map[string]bpf.Program
 // compileStubFilters renders and compiles the stub programs for l.
 func compileStubFilters(t *testing.T, l stubfilter.StubLayout) stubFilters {
 	t.Helper()
-	vars := map[string]precompiledseccomp.Values{
-		progStub:    stubfilter.StubProcessVars(l),
-		progSysmsg:  stubfilter.SysmsgThreadVars(l.Start, l.SysmsgStart),
-		progSyscall: nil,
-	}
 	filters := stubFilters{}
-	for name, v := range vars {
-		prog, err := bpf.Compile(renderStubFilter(name, v), true)
+	for _, p := range stubPrograms(l) {
+		prog, err := bpf.Compile(renderStubFilter(p.name, p.vars), true)
 		if err != nil {
-			t.Fatalf("cannot compile %s: %v", name, err)
+			t.Fatalf("cannot compile %s: %v", p.name, err)
 		}
-		filters[name] = prog
+		filters[p.name] = prog
 	}
 	return filters
 }
@@ -414,7 +417,7 @@ func stubSyscalls() []stubSyscall {
 		{"futex_wait_sysmsg", sharedCodeFromSysmsg, unix.SYS_FUTEX, [6]uint64{testContextData, linux.FUTEX_WAIT, 0}, sysmsgStacks, allow},
 		{"futex_wake_sysmsg", sharedCodeFromSysmsg, unix.SYS_FUTEX, [6]uint64{testContextQueue, linux.FUTEX_WAKE, 1}, sysmsgStacks, allow},
 		{"rt_sigreturn", restorerCode, unix.SYS_RT_SIGRETURN, [6]uint64{}, sysmsgStacks, allow},
-	}, archStubSyscalls(sysmsgStacks)...)
+	}, archStubSyscalls()...)
 }
 
 // TestStubFilterStubSyscalls checks the combined action of the programs of
@@ -721,7 +724,7 @@ func TestRealStubFilterGuestMmap(t *testing.T) {
 // other architectures.
 func TestStubFilterBadArch(t *testing.T) {
 	f := compileStubFilters(t, testLayout(testMaxUserAddr, testStubStart))
-	for _, prog := range []string{progStub, progSysmsg, progSyscall} {
+	for prog := range f {
 		if got := f.run(t, prog, testBadArch, unix.SYS_RT_SIGRETURN, testSysmsgIP, [6]uint64{}); got != trap {
 			t.Errorf("%s: got %#x, want %#x", prog, got, trap)
 		}
@@ -732,10 +735,17 @@ func TestStubFilterBadArch(t *testing.T) {
 // Current OS thread stays locked until end of test.
 func newTestStub(t *testing.T) *thread {
 	t.Helper()
+	return newTestStubFrom(t, createStub)
+}
+
+// newTestStubFrom creates a stub process for the test with `create`.
+// Current OS thread gets locked until end of test.
+func newTestStubFrom(t *testing.T, create func() (*thread, error)) *thread {
+	t.Helper()
 	newSystrapTest(t)
 	runtime.LockOSThread()
 	t.Cleanup(runtime.UnlockOSThread)
-	th, err := createStub()
+	th, err := create()
 	if err != nil {
 		t.Fatalf("cannot create stub: %v", err)
 	}

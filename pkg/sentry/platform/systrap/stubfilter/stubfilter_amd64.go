@@ -18,18 +18,36 @@
 package stubfilter
 
 import (
+	"slices"
+
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 )
 
+// StubProcessArchPrctlName is the program installed in stub processes on
+// hosts without FSGSBASE.
+const StubProcessArchPrctlName = "systrap_stub_process_arch_prctl"
+
 func setSysmsgThreadArchVars(vars precompiledseccomp.Values, stubStart uint64) {
 	vars.SetUint64(stubStartVar, stubStart)
 }
 
-func stubProcessArchRules(stubSysmsgStart, stubExecMapEnd, stubROMapEnd uint64) []seccomp.RuleSet {
-	return []seccomp.RuleSet{
+func archPrograms() []stubProgram {
+	return []stubProgram{
+		{StubProcessArchPrctlName, stubProcessVars(StubLayout{}), StubProcessPlusArchPrctl},
+	}
+}
+
+// StubProcessPlusArchPrctl returns the same program as `StubProcess`, plus a
+// rule to allow stub-specific uses of `arch_prctl(2)`.
+func StubProcessPlusArchPrctl(vars precompiledseccomp.Values) *seccomp.Program {
+	stubSysmsgStart := stubAddr(vars, stubSysmsgStartLow32Var)
+	stubExecMapEnd := stubAddr(vars, stubExecMapEndLow32Var)
+	stubROMapEnd := stubAddr(vars, stubROMapEndLow32Var)
+	p := StubProcess(vars)
+	p.RuleSets = slices.Concat(p.RuleSets, []seccomp.RuleSet{
 		{
 			Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 				unix.SYS_ARCH_PRCTL: ipInRange(stubSysmsgStart, stubExecMapEnd, seccomp.Or{
@@ -47,7 +65,8 @@ func stubProcessArchRules(stubSysmsgStart, stubExecMapEnd, stubROMapEnd uint64) 
 			}),
 			Action: seccomp.Allow,
 		},
-	}
+	})
+	return p
 }
 
 func sysmsgThreadArchRules(vars precompiledseccomp.Values) []seccomp.RuleSet {

@@ -20,6 +20,7 @@ package systrap
 import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/stubfilter"
 )
 
 // testBadArch is a compat architecture.
@@ -30,8 +31,13 @@ func setStubExpectedPPID(regs *arch.Registers, ppid uint64) {
 	regs.Regs[7] = ppid
 }
 
+// archStubPrograms returns nothing for arm64.
+func archStubPrograms(stubfilter.StubLayout) []stubProgram {
+	return nil
+}
+
 // archStubSyscalls returns no system calls: the arm64 sysmsg code has no
 // arch-specific system calls.
-func archStubSyscalls([][]string) []stubSyscall {
+func archStubSyscalls() []stubSyscall {
 	return nil
 }
