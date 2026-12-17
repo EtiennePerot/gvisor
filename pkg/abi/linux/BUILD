@@ -79,6 +79,8 @@ go_library(
         "sem_arm64.go",
         "shm.go",
         "signal.go",
+        "signal_amd64.go",
+        "signal_arm64.go",
         "signalfd.go",
         "socket.go",
         "splice.go",

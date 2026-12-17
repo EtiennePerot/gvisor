@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -75,6 +76,31 @@ TEST(CreateTest, CreateExclusively) {
   EXPECT_NO_ERRNO(Open(path, O_CREAT | O_RDWR, 0644));
   EXPECT_THAT(open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0644),
               SyscallFailsWithErrno(EEXIST));
+}
+
+TEST(CreateTest, DirectoryWithCreate) {
+  if (!IsRunningOnGvisor()) {
+    // Older kernels do not consistently reject O_CREAT | O_DIRECTORY.
+    auto kernel = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    SKIP_IF(kernel.major < 6 || (kernel.major == 6 && kernel.minor < 4));
+  }
+
+  constexpr int flags = O_CREAT | O_DIRECTORY;
+#ifdef SYS_open
+  EXPECT_THAT(syscall(SYS_open, "/dev/null", flags, 0),
+              SyscallFailsWithErrno(EINVAL));
+#endif
+  EXPECT_THAT(openat(AT_FDCWD, "/dev/null", flags, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(openat(AT_FDCWD, "", flags, 0), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_openat, AT_FDCWD, nullptr, flags, 0),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(CreateTest, OPathIgnoresCreateWithDirectory) {
+  constexpr int flags = O_PATH | O_CREAT | O_DIRECTORY;
+  EXPECT_NO_ERRNO(Open(".", flags));
+  EXPECT_THAT(open("/dev/null", flags, 0), SyscallFailsWithErrno(ENOTDIR));
 }
 
 TEST(CreateTest, CreatWithOTrunc) {

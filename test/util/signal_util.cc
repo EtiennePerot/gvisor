@@ -93,6 +93,18 @@ PosixErrorOr<Cleanup> ScopedSigaction(int sig, struct sigaction const& sa) {
   });
 }
 
+PosixErrorOr<Cleanup> ScopedSigaltstack(stack_t const& stack) {
+  stack_t old_stack;
+  int rc = sigaltstack(&stack, &old_stack);
+  MaybeSave();
+  if (rc < 0) {
+    return PosixError(errno, "sigaltstack failed");
+  }
+  return Cleanup([old_stack] {
+    EXPECT_THAT(sigaltstack(&old_stack, nullptr), SyscallSucceeds());
+  });
+}
+
 PosixErrorOr<Cleanup> ScopedSignalMask(int how, sigset_t const& set) {
   sigset_t old;
   int rc = sigprocmask(how, &set, &old);

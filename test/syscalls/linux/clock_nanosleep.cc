@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
+#include <initializer_list>
 #include <utility>
 
 #include "gmock/gmock.h"
@@ -58,6 +59,38 @@ PosixErrorOr<absl::Time> GetTime(clockid_t clk) {
     return PosixError(errno, "clock_gettime");
   }
   return absl::TimeFromTimespec(ts);
+}
+
+TEST(ClockNanosleepTest, UnsupportedClock) {
+  const struct timespec duration = {};
+  const struct timespec invalid = {.tv_sec = 0, .tv_nsec = -1};
+  for (clockid_t clock : {CLOCK_MONOTONIC_RAW, CLOCK_REALTIME_COARSE,
+                          CLOCK_MONOTONIC_COARSE, CLOCK_THREAD_CPUTIME_ID}) {
+    SCOPED_TRACE(clock);
+    EXPECT_THAT(sys_clock_nanosleep(clock, 0, &duration, nullptr),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(sys_clock_nanosleep(clock, 0, &invalid, nullptr),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    EXPECT_THAT(sys_clock_nanosleep(clock, 0, nullptr, nullptr),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+  }
+}
+
+TEST(ClockNanosleepTest, InvalidClock) {
+  const struct timespec duration = {};
+  EXPECT_THAT(sys_clock_nanosleep(INT32_MAX, 0, &duration, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(sys_clock_nanosleep(INT32_MAX, 0, nullptr, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(ClockNanosleepTest, BadRequest) {
+  for (clockid_t clock : {-1, CLOCK_MONOTONIC, CLOCK_REALTIME_ALARM,
+                          CLOCK_BOOTTIME_ALARM, CLOCK_TAI}) {
+    SCOPED_TRACE(clock);
+    EXPECT_THAT(sys_clock_nanosleep(clock, 0, nullptr, nullptr),
+                SyscallFailsWithErrno(EFAULT));
+  }
 }
 
 class WallClockNanosleepTest : public ::testing::TestWithParam<clockid_t> {};

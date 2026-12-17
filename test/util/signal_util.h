@@ -44,6 +44,9 @@ inline int tgkill(pid_t tgid, pid_t tid, int sig) {
 // previous handler when it goes out of scope.
 PosixErrorOr<Cleanup> ScopedSigaction(int sig, struct sigaction const& sa);
 
+// Installs an alternate signal stack and restores the old stack on cleanup.
+PosixErrorOr<Cleanup> ScopedSigaltstack(stack_t const& stack);
+
 // Updates the signal mask as per sigprocmask(2) and returns a cleanup function
 // to restore the previous signal mask when it goes out of scope.
 PosixErrorOr<Cleanup> ScopedSignalMask(int how, sigset_t const& set);
