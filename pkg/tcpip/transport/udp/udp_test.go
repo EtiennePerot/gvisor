@@ -23,6 +23,7 @@ import (
 	"math/rand"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 
@@ -342,6 +343,63 @@ func TestV4ReadOnV4(t *testing.T) {
 	close(start)
 	wg.Wait()
 	c.ReadFromEndpointExpectSuccess(payload, context.UnicastV4)
+}
+
+type peekWriter func([]byte) (int, error)
+
+func (w peekWriter) Write(p []byte) (int, error) {
+	return w(p)
+}
+
+func TestPeekAcrossDequeue(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV4, udp.ProtocolNumber)
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind: %s", err)
+	}
+
+	payload := []byte("abcdef")
+	packet := context.BuildUDPPacket(payload, context.UnicastV4, context.Incoming, testTOS, testTTL, false)
+	const tag = 0x1234
+	options := header.IPv4OptionsSerializer{&header.IPv4SerializableExperimentOption{Tag: tag}}
+	packet = slices.Insert(packet, header.IPv4MinimumSize, make([]byte, options.Length())...)
+	ip := header.IPv4(packet)
+	ip.SetHeaderLength(header.IPv4MinimumSize + options.Serialize(packet[header.IPv4MinimumSize:]))
+	ip.SetTotalLength(uint16(len(packet)))
+	ip.SetChecksum(0)
+	ip.SetChecksum(^ip.CalculateChecksum())
+
+	split := len(packet) - 3
+	buf := buffer.MakeWithData(packet[:split])
+	tail := buffer.MakeWithData(packet[split:])
+	buf.Merge(&tail)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
+	defer pkt.DecRef()
+	c.LinkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
+
+	// Dequeue while the first reader is still copying the first fragment.
+	var peeked, consumed bytes.Buffer
+	w := peekWriter(func(p []byte) (int, error) {
+		if peeked.Len() == 0 {
+			if len(p) >= len(payload) {
+				t.Fatal("expected a fragmented payload")
+			}
+			res, err := c.EP.Read(&consumed, tcpip.ReadOptions{NeedReceivedExperimentOption: true})
+			if err != nil || res.ReceivedExperimentOption != tag {
+				t.Fatalf("Read: got (%#x, %v), want (%#x, nil)", res.ReceivedExperimentOption, err, tag)
+			}
+		}
+		return peeked.Write(p)
+	})
+	res, err := c.EP.Read(w, tcpip.ReadOptions{Peek: true, NeedReceivedExperimentOption: true})
+	if err != nil || res.ReceivedExperimentOption != tag {
+		t.Fatalf("Peek: got (%#x, %v), want (%#x, nil)", res.ReceivedExperimentOption, err, tag)
+	}
+	if !bytes.Equal(peeked.Bytes(), payload) || !bytes.Equal(consumed.Bytes(), payload) {
+		t.Errorf("peeked %q, consumed %q, want both %q", peeked.Bytes(), consumed.Bytes(), payload)
+	}
+	c.ReadFromEndpointExpectNoPacket()
 }
 
 // TestV4ReadOnV4WithTrailingPadding tests that IP payload padding is trimmed
