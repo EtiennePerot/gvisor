@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -62,6 +63,24 @@ func mountOverlay(t *testing.T, dir string) string {
 		t.Skipf("overlayfs at %q reports filesystem type %#x, want OVERLAYFS_SUPER_MAGIC", merged, statfs.Type)
 	}
 	return merged
+}
+
+func TestResolveSymlinksBranching(t *testing.T) {
+	// s0 to s3 each name the next link 6 times and s4 is ".", so resolving
+	// s0 follows 1+6+6^2+6^3+6^4 = 1555 symlinks, nested only 5 deep.
+	root := t.TempDir()
+	if err := os.Symlink(".", filepath.Join(root, "s4")); err != nil {
+		t.Fatalf("os.Symlink(s4) failed: %v", err)
+	}
+	for i := 3; i >= 0; i-- {
+		target := strings.Repeat(fmt.Sprintf("s%d/", i+1), 5) + fmt.Sprintf("s%d", i+1)
+		if err := os.Symlink(target, filepath.Join(root, fmt.Sprintf("s%d", i))); err != nil {
+			t.Fatalf("os.Symlink(s%d) failed: %v", i, err)
+		}
+	}
+	if _, err := ResolveSymlinks(root, "s0"); err == nil || !strings.Contains(err.Error(), "too many symlinks") {
+		t.Errorf("ResolveSymlinks(root, %q) = %v, want too many symlinks error", "s0", err)
+	}
 }
 
 func TestAdjustMountOptions(t *testing.T) {
