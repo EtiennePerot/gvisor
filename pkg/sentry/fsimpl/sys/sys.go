@@ -221,16 +221,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			}
 		}
 	}
-	if len(pciDevices) > 0 || len(pciDrivers) > 0 {
-		pciSub := map[string]kernfs.Inode{}
-		if len(pciDevices) > 0 {
-			pciSub["devices"] = fs.newDir(ctx, creds, defaultSysDirMode, pciDevices)
-		}
-		if len(pciDrivers) > 0 {
-			pciSub["drivers"] = fs.newDir(ctx, creds, defaultSysDirMode, pciDrivers)
-		}
-		busSub["pci"] = fs.newDir(ctx, creds, defaultSysDirMode, pciSub)
-	}
+	busSub["pci"] = fs.newBusPCIDir(ctx, creds, pciDevices, pciDrivers)
 	devicesSub["system"] = fs.newDir(ctx, creds, defaultSysDirMode, systemSub)
 
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
@@ -474,6 +465,15 @@ type dir struct {
 	kernfs.OrderedChildren
 
 	locks vfs.FileLocks
+}
+
+// newBusPCIDir builds /sys/bus/pci with both devices and drivers directories.
+// Linux exposes /sys/bus/pci/{devices,drivers} on any machine with a PCI bus.
+func (fs *filesystem) newBusPCIDir(ctx context.Context, creds *auth.Credentials, devices, drivers map[string]kernfs.Inode) kernfs.Inode {
+	return fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+		"devices": fs.newDir(ctx, creds, defaultSysDirMode, devices),
+		"drivers": fs.newDir(ctx, creds, defaultSysDirMode, drivers),
+	})
 }
 
 func (fs *filesystem) newDir(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, contents map[string]kernfs.Inode) kernfs.Inode {

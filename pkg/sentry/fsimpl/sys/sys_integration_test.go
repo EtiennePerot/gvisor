@@ -340,6 +340,17 @@ func TestSysRootContainsExpectedEntries(t *testing.T) {
 	})
 }
 
+func TestSysBusPCIExistsWithoutDevices(t *testing.T) {
+	s := newTestSystem(t, "" /*pciTestDir*/)
+	defer s.Destroy()
+	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/bus/pci")), map[string]testutil.DirentType{
+		"devices": linux.DT_DIR,
+		"drivers": linux.DT_DIR,
+	})
+	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/bus/pci/devices")), map[string]testutil.DirentType{})
+	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/bus/pci/drivers")), map[string]testutil.DirentType{})
+}
+
 func TestSysDevContainsBlockAndChar(t *testing.T) {
 	s := newTestSystem(t, "" /*pciTestDir*/)
 	defer s.Destroy()
@@ -833,6 +844,10 @@ func TestProductNameCompleteRestore(t *testing.T) {
 		t.Fatalf("CompleteRestore failed: %v", err)
 	}
 	checkDMI("after CompleteRestore")
+	s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot("/bus/pci")), map[string]testutil.DirentType{
+		"devices": linux.DT_DIR,
+		"drivers": linux.DT_DIR,
+	})
 }
 
 // rdmaTestPCIConfig is a fake raw PCI config space blob; deliberately not

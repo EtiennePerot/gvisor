@@ -107,9 +107,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	if err != nil {
 		return err
 	}
-	busSub["pci"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-		"devices": fs.newDir(ctx, creds, defaultSysDirMode, pciDevicesSub),
-	})
+	busSub["pci"] = fs.newBusPCIDir(ctx, creds, pciDevicesSub, nil)
 
 	iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos, dr)
 	if err != nil {
