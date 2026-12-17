@@ -141,7 +141,7 @@ func TestRejectPipExtension(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := graph.repoRefs(); err == nil || !strings.Contains(err.Error(), "requires wheel license auditing") {
+	if _, err := graph.repoRefs(nil); err == nil || !strings.Contains(err.Error(), "requires wheel license auditing") {
 		t.Fatalf("repoRefs = %v, want unaudited pip extension error", err)
 	}
 }
