@@ -28,6 +28,7 @@ go_library(
 go_test(
     name = "tests_test",
     size = "small",
+    timeout = "moderate",
     srcs = [
         "array_test.go",
         "bench_test.go",

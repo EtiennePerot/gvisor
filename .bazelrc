@@ -25,10 +25,9 @@ common --module_mirrors=https://bcr.cloudflaremirrors.com
 # Python interpreter to bootstrap it.
 build --@rules_python//python/config_settings:bootstrap_impl=script
 
-# Build with C++17.
-# com_google_protobuf is compiled with a few warnings.
-build --cxxopt=-std=c++17 --cxxopt=-Wno-error=maybe-uninitialized
-build --host_cxxopt=-std=c++17 --host_cxxopt=-Wno-error=maybe-uninitialized
+# Build C with GNU17 and C++ with C++17.
+build --conlyopt=-std=gnu17 --cxxopt=-std=c++17
+build --host_conlyopt=-std=gnu17 --host_cxxopt=-std=c++17
 
 # Build C/C++ sources in the main repository (labels that start with "//")
 # without C++ exceptions. External dependencies keep their own flags.
@@ -75,12 +74,10 @@ test:syscalls-arm64 --test_tag_filters=-allsave,runsc_ptrace,runsc_systrap
 test:syscalls-arm64-64k --test_tag_filters=-allsave,runsc_systrap
 
 # Set flags for x86_64.
-build:x86_64 --crosstool_top=@crosstool//:toolchains
 build:x86_64 --cpu=k8
 build:x86_64 --platforms=//tools/bazeldefs:linux_amd64
 
 # Set flags for aarch64.
-build:aarch64 --crosstool_top=@crosstool//:toolchains
 build:aarch64 --cpu=aarch64
 build:aarch64 --platforms=//tools/bazeldefs:linux_arm64
 

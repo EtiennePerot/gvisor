@@ -13,6 +13,10 @@ _templates:
     timeout_in_minutes: 55
     retry:
       <<: *retry_settings
+  llvm_build: &llvm_build
+    timeout_in_minutes: 440
+    retry:
+      <<: *retry_settings
   source_test: &source_test
     if: build.env("STAGED_BINARIES") == null
   docker: &docker
@@ -41,12 +45,10 @@ steps:
     command: make lint-cc
 
   # Basic unit tests.
-  - <<: *common
-    <<: *source_test
+  - <<: [*llvm_build, *source_test]
     label: ":golang: Nogo tests"
     command: make nogo-tests
-  - <<: *common
-    <<: *source_test
+  - <<: [*llvm_build, *source_test]
     label: ":test_tube: Unit tests (cgroupv2)"
     command: make unit-tests BAZEL_OPTIONS+=--build_tests_only
   - <<: *common

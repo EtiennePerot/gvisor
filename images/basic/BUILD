@@ -1,6 +1,6 @@
 load("@rules_img//img:image.bzl", "image_manifest")
 load("@rules_img//img:layer.bzl", "file_metadata", "image_layer")
-load("//images:img.bzl", "image_outputs")
+load("//images:img.bzl", "image_outputs", "static_image_binary")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -49,11 +49,16 @@ image_outputs(
     image_name = "basic/busybox",
 )
 
+static_image_binary(
+    name = "fsstress_static",
+    binary = "@ltp//:fsstress",
+)
+
 image_layer(
     name = "fsstress_layer",
     srcs = {
         "/run.sh": "fsstress/run.sh",
-        "/usr/bin/fsstress": "@ltp//:fsstress",
+        "/usr/bin/fsstress": ":fsstress_static",
         "/usr/share/doc/fsstress/COPYING": "@ltp//:COPYING",
     },
     create_parent_directories = "enabled",

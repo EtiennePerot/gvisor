@@ -267,8 +267,12 @@ def _nogo_aspect_impl(target, ctx):
     # since there is guaranteed to be no conflict. However for consistency,
     # we should not introduce new go_tool_library dependencies unless strictly
     # necessary.
+    if ctx.rule.kind == "go_cross_binary":
+        return [ctx.rule.attr.target[NogoInfo]]
+
     is_binary = ctx.rule.kind in ("go_binary", "go_non_executable_binary")
-    analyze_sources = is_binary or ctx.rule.kind in ("go_library", "go_tool_library", "go_test")
+    is_test = ctx.rule.kind in ("go_test", "_static_go_test")
+    analyze_sources = is_binary or is_test or ctx.rule.kind in ("go_library", "go_tool_library")
     if analyze_sources:
         srcs = ctx.rule.files.srcs
         deps = ctx.rule.attr.deps
@@ -320,7 +324,7 @@ def _nogo_aspect_impl(target, ctx):
         objfiles = (archive.file, archive.export_file)
         binaries = list(objfiles)
     else:
-        importpath = "test" if ctx.rule.kind == "go_test" else go_importpath(target)
+        importpath = "test" if is_test else go_importpath(target)
         binaries = target.files.to_list()
         compilation_outputs = binaries
         if hasattr(target.output_groups, "compilation_outputs"):
@@ -384,6 +388,7 @@ nogo_aspect = go_rule(
         "deps",
         "library",
         "embed",
+        "target",
     ],
     attrs = {
         "_nogo": attr.label(

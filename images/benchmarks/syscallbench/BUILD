@@ -1,7 +1,7 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
 load("@rules_img//img:image.bzl", "image_manifest")
 load("@rules_img//img:layer.bzl", "file_metadata", "image_layer")
-load("//images:img.bzl", "image_outputs")
-load("//tools:defs.bzl", "cc_binary")
+load("//images:img.bzl", "image_outputs", "static_image_binary")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -12,7 +12,9 @@ cc_binary(
     name = "syscallbench",
     srcs = ["syscallbench.c"],
     copts = ["-O2"],
-    static = True,
+    # The BusyBox image does not need to carry a libc loader for this binary.
+    linkopts = ["-static"],
+    tags = ["manual"],
     # The assembly loop and seccomp filters use the Linux x86-64 ABI.
     target_compatible_with = [
         "@platforms//cpu:x86_64",
@@ -20,9 +22,14 @@ cc_binary(
     ],
 )
 
+static_image_binary(
+    name = "syscallbench_static",
+    binary = ":syscallbench",
+)
+
 image_layer(
     name = "syscallbench_layer",
-    srcs = {"/usr/bin/syscallbench": ":syscallbench"},
+    srcs = {"/usr/bin/syscallbench": ":syscallbench_static"},
     default_metadata = file_metadata(mode = "0755"),
 )
 

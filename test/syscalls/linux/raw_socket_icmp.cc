@@ -115,7 +115,7 @@ void RawSocketICMPTest::TearDown() {
 }
 
 TEST_F(RawSocketICMPTest, IPv6ChecksumNotSupported) {
-  int v;
+  int v = 0;
   EXPECT_THAT(setsockopt(s_, SOL_IPV6, IPV6_CHECKSUM, &v, sizeof(v)),
               SyscallFailsWithErrno(ENOPROTOOPT));
   socklen_t len = sizeof(v);

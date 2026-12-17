@@ -4,11 +4,19 @@
 DepsInfo = provider(
     "lists dependencies encountered while building",
     fields = {
+        "direct": "the dependencies of the target receiving this provider",
         "nodes": "a dict from targets to a list of their dependencies",
     },
 )
 
 def _deps_check_impl(target, ctx):
+    if ctx.rule.kind == "go_cross_binary":
+        original = ctx.rule.attr.target[DepsInfo]
+        nodes = dict(original.nodes)
+        if original.direct:
+            nodes[target] = original.direct
+        return [DepsInfo(direct = original.direct, nodes = nodes)]
+
     # Check the target's dependencies and add any of our own deps.
     deps = []
     if hasattr(ctx.rule.attr, "deps"):
@@ -25,20 +33,11 @@ def _deps_check_impl(target, ctx):
             if DepsInfo in dep:
                 nodes.update(dep[DepsInfo].nodes)
 
-    if hasattr(ctx.rule.attr, "actual_binary"):
-        dep = ctx.rule.attr.actual_binary
-        if dep and DepsInfo in dep:
-            nodes.update(dep[DepsInfo].nodes)
-
-            # Map target (the wrapper target) as depending on the wrapped target's deps.
-            if dep in dep[DepsInfo].nodes:
-                nodes[target] = dep[DepsInfo].nodes[dep]
-
-    return [DepsInfo(nodes = nodes)]
+    return [DepsInfo(direct = deps, nodes = nodes)]
 
 _deps_check = aspect(
     implementation = _deps_check_impl,
-    attr_aspects = ["deps", "actual_binary"],
+    attr_aspects = ["deps", "target"],
 )
 
 def _workspace_of(label):
