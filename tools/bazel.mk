@@ -172,10 +172,6 @@ endif
 endif
 DOCKER_RUN_OPTIONS += -v "$(shell $(REALPATH_M) $(GCLOUD_CONFIG)):$(GCLOUD_CONFIG)"
 DOCKER_RUN_OPTIONS += -v "/tmp:/tmp"
-DOCKER_EXEC_OPTIONS += --interactive
-ifeq (true,$(shell test -t 1 && echo true))
-DOCKER_EXEC_OPTIONS += --tty
-endif
 # If kernel headers are available, mount them too.
 ifneq (,$(wildcard /lib/modules))
 DOCKER_RUN_OPTIONS += -v "/lib/modules:/lib/modules"
@@ -271,11 +267,14 @@ endif
 # exit in the middle of running a build, but also it won't stick around
 # forever. The build commands wrap around an appropriate exec into the
 # container in order to perform work via the bazel client.
+# Commands that read stdin must use wrapper_stdin instead of wrapper.
 ifeq ($(DOCKER_BUILD),true)
 wrapper = docker exec $(DOCKER_EXEC_OPTIONS) $(DOCKER_NAME) $(1)
+wrapper_stdin = docker exec --interactive $(DOCKER_EXEC_OPTIONS) $(DOCKER_NAME) $(1)
 wrapper_timeout = timeout $(1) docker exec $(DOCKER_EXEC_OPTIONS) $(DOCKER_NAME) $(2)
 else
 wrapper = $(1)
+wrapper_stdin = $(1)
 wrapper_timeout = timeout $(1) $(2)
 endif
 
@@ -294,7 +293,7 @@ endif
 .PHONY: bazel-shutdown
 
 bazel-alias: ## Emits an alias that can be used within the shell.
-	@echo "alias bazel='$(call wrapper,$(BAZEL))'"
+	@echo "alias bazel='$(call wrapper_stdin,$(BAZEL))'"
 .PHONY: bazel-alias
 
 # A cached load only tags the image; executing the builder still needs QEMU.
@@ -380,7 +379,7 @@ build_paths = \
   (set -euo pipefail; \
   $(call wrapper,$(BAZEL) build $(BASE_OPTIONS) $(BAZEL_OPTIONS) --remote_download_outputs=toplevel $(1)) && \
   $(call wrapper,$(BAZEL) cquery $(BASE_OPTIONS) $(BAZEL_OPTIONS) --output=starlark --starlark:file=tools/show_paths.bzl $(if $(3),$(3),$(1))) \
-  | $(call wrapper,xargs -r -n 2 bash -c 'set -euo pipefail; test -e "$$0" || exit 0; output_path="$$($(REALPATH_M) "$$0")"; printf "%s %s\n" "$$output_path" "$$1"') \
+  | $(call wrapper_stdin,xargs -r -n 2 bash -c 'set -euo pipefail; test -e "$$0" || exit 0; output_path="$$($(REALPATH_M) "$$0")"; printf "%s %s\n" "$$output_path" "$$1"') \
   | sed 's~^$(HOME)/\.cache/bazel/~$(patsubst %/,%,$(BAZEL_CACHE))/~' \
   | xargs -r -n 2 bash -c 'set -euo pipefail; test -e "$$0" || exit 0; output_path="$$($(REALPATH_M) "$$0")"; printf "%s %s\n" "$$output_path" "$$1"' \
   | xargs -r -n 2 bash -c 'set -euo pipefail; $(2)')
