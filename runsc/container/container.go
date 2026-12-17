@@ -56,10 +56,12 @@ import (
 
 const cgroupParentAnnotation = "dev.gvisor.spec.cgroup-parent"
 
+// idRegex matches valid container and sandbox IDs.
+// See libcontainer/factory_linux.go.
+var idRegex = regexp.MustCompile(`^[\w+\.-]+$`)
+
 // validateID validates the container id.
 func validateID(id string) error {
-	// See libcontainer/factory_linux.go.
-	idRegex := regexp.MustCompile(`^[\w+\.-]+$`)
 	if !idRegex.MatchString(id) {
 		return fmt.Errorf("invalid container id: %v", id)
 	}

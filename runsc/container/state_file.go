@@ -16,6 +16,7 @@ package container
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -24,12 +25,15 @@ import (
 	"strings"
 
 	"github.com/gofrs/flock"
+	"golang.org/x/sys/unix"
 
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
 const stateFileExtension = "state"
+
+var stateFileNameRegex = regexp.MustCompile(`([\w+-\.]+)_sandbox:([\w+-\.]+)\.` + stateFileExtension)
 
 // LoadOpts provides options for Load()ing a container.
 type LoadOpts struct {
@@ -62,7 +66,7 @@ func Load(rootDir string, id FullID, opts LoadOpts) (*Container, error) {
 	log.Debugf("Load container, rootDir: %q, id: %+v, opts: %+v", rootDir, id, opts)
 	if !opts.Exact {
 		var err error
-		id, err = findContainerID(rootDir, id.ContainerID)
+		id, err = findContainerID(rootDir, id.ContainerID, opts.RootContainer)
 		if err != nil {
 			// Preserve error so that callers can distinguish 'not found' errors.
 			return nil, err
@@ -187,7 +191,22 @@ func LoadSandbox(rootDir, id string, opts LoadOpts) ([]*Container, error) {
 	return containers, nil
 }
 
-func findContainerID(rootDir, partialID string) (FullID, error) {
+func findContainerID(rootDir, partialID string, rootOnly bool) (FullID, error) {
+	// When the caller only accepts a root container, the sandbox and container
+	// IDs are equal and the state filename is unique. Probe the exact root state
+	// path directly to avoid scanning the shared state directory, falling back
+	// to the glob below for abbreviated IDs or overlong names. When rootOnly is
+	// false, a subcontainer in another sandbox may share the same ContainerID,
+	// so we must scan to preserve ambiguity detection.
+	if rootOnly && validateID(partialID) == nil {
+		exactRootID := FullID{SandboxID: partialID, ContainerID: partialID}
+		if _, err := os.Stat(buildPath(rootDir, exactRootID, stateFileExtension)); err == nil {
+			return exactRootID, nil
+		} else if !os.IsNotExist(err) && !errors.Is(err, unix.ENAMETOOLONG) {
+			return FullID{}, err
+		}
+	}
+
 	// Check whether the id fully specifies an existing container.
 	pattern := buildPath(rootDir, FullID{SandboxID: "*", ContainerID: partialID + "*"}, stateFileExtension)
 	list, err := filepath.Glob(pattern)
@@ -201,32 +220,47 @@ func findContainerID(rootDir, partialID string) (FullID, error) {
 		return parseFileName(filepath.Base(list[0]))
 	}
 
-	// Now see whether id could be an abbreviation of exactly 1 of the
-	// container ids. If id is ambiguous (it could match more than 1
-	// container), it is an error.
+	// Now see whether id is an exact container ID or an abbreviation of
+	// exactly 1 of the container ids. If id is ambiguous (it could match more
+	// than 1 container), it is an error.
 	ids, err := List(rootDir)
 	if err != nil {
 		return FullID{}, err
 	}
-	var rv *FullID
-	for _, id := range ids {
-		if strings.HasPrefix(id.ContainerID, partialID) {
-			if rv != nil {
-				return FullID{}, fmt.Errorf("id %q is ambiguous and could refer to multiple containers: %q, %q", partialID, rv, id)
+	var exact *FullID
+	var prefix *FullID
+	var prefixSecond *FullID
+	for i := range ids {
+		id := &ids[i]
+		if id.ContainerID == partialID {
+			if exact != nil {
+				return FullID{}, fmt.Errorf("id %q is ambiguous and could refer to multiple containers: %q, %q", partialID, exact, id)
 			}
-			rv = &id
+			exact = id
+		}
+		if strings.HasPrefix(id.ContainerID, partialID) {
+			if prefix == nil {
+				prefix = id
+			} else if prefixSecond == nil {
+				prefixSecond = id
+			}
 		}
 	}
-	if rv == nil {
+	if exact != nil {
+		return *exact, nil
+	}
+	if prefixSecond != nil {
+		return FullID{}, fmt.Errorf("id %q is ambiguous and could refer to multiple containers: %q, %q", partialID, prefix, prefixSecond)
+	}
+	if prefix == nil {
 		return FullID{}, os.ErrNotExist
 	}
-	log.Debugf("abbreviated id %q resolves to full id %v", partialID, *rv)
-	return *rv, nil
+	log.Debugf("abbreviated id %q resolves to full id %v", partialID, *prefix)
+	return *prefix, nil
 }
 
 func parseFileName(name string) (FullID, error) {
-	re := regexp.MustCompile(`([\w+-\.]+)_sandbox:([\w+-\.]+)\.` + stateFileExtension)
-	groups := re.FindStringSubmatch(name)
+	groups := stateFileNameRegex.FindStringSubmatch(name)
 	if len(groups) != 3 {
 		return FullID{}, fmt.Errorf("invalid state file name format: %q", name)
 	}
