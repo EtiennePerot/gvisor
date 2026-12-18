@@ -18,9 +18,11 @@
 #include <linux/unistd.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -28,6 +30,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_format.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
@@ -131,6 +134,61 @@ TEST(MemfdTest, Mmap) {
   const Mapping m2 = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
       nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, memfd.get(), 0));
   EXPECT_EQ(0, memcmp(m1.ptr(), m2.ptr(), kPageSize));
+}
+
+// Returns the size of a PMD-mapped huge page.
+size_t HugePageSize() {
+  const PosixErrorOr<std::string> contents =
+      GetContents("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size");
+  size_t size;
+  if (contents.ok() && absl::SimpleAtoi(contents.ValueOrDie(), &size)) {
+    return size;
+  }
+  return kHugePageSize;
+}
+
+// Faulting in a sparse memfd does not allocate a whole huge page if the huge
+// page extends beyond the mapping or already has pages.
+TEST(MemfdTest, MmapFaultStaysSparse) {
+  const size_t huge = HugePageSize();
+  struct {
+    // If not 0, the file size when page 0 is faulted in first.
+    size_t populated_size;
+    size_t file_size;
+    off_t map_offset;
+    size_t map_size;
+    int map_flags;
+    size_t touch_offset;
+  } const kCases[] = {
+      {0, huge * 3 / 4, 0, huge * 3 / 4, 0, 0},
+      {0, 4 * huge, static_cast<off_t>(huge), kPageSize, 0, 0},
+      {0, 2 * huge, static_cast<off_t>(huge - kPageSize), 2 * kPageSize,
+       MAP_POPULATE, 0},
+      {kPageSize, huge, 0, huge, 0, huge / 2},
+  };
+  for (const auto& c : kCases) {
+    // On Linux, khugepaged may collapse a populated huge page at any time.
+    if (c.populated_size != 0 && !IsRunningOnGvisor()) {
+      continue;
+    }
+    const FileDescriptor memfd =
+        ASSERT_NO_ERRNO_AND_VALUE(MemfdCreate(kMemfdName, 0));
+    if (c.populated_size != 0) {
+      ASSERT_THAT(ftruncate(memfd.get(), c.populated_size), SyscallSucceeds());
+      const Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
+          Mmap(nullptr, c.populated_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+               memfd.get(), 0));
+      *reinterpret_cast<volatile char*>(m.ptr()) = 1;
+    }
+    ASSERT_THAT(ftruncate(memfd.get(), c.file_size), SyscallSucceeds());
+    const Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, c.map_size, PROT_READ | PROT_WRITE,
+             MAP_SHARED | c.map_flags, memfd.get(), c.map_offset));
+    reinterpret_cast<volatile char*>(m.ptr())[c.touch_offset] = 1;
+    struct stat st;
+    ASSERT_THAT(fstat(memfd.get(), &st), SyscallSucceeds());
+    EXPECT_LT(st.st_blocks * 512, std::min(c.file_size, huge));
+  }
 }
 
 TEST(MemfdTest, DuplicateFDsShareContent) {
