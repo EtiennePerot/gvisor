@@ -12,7 +12,7 @@ name: "Stage Release"
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 20260921.0)'
+        description: 'Point release version (e.g. 20260921.1)'
         required: true
         type: string
 

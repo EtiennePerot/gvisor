@@ -5,7 +5,7 @@
 # architectures and uploads the artifacts to gs://gvisor/releases/. This
 # workflow waits for those artifacts to appear, verifies them against the
 # published sha512 digests, and attaches them to a GitHub Release created from
-# the tag pushed by tools/tag_release.sh.
+# the release tag.
 #
 # The GCS bucket and the apt repository remain the canonical distribution
 # channels; see g3doc/user_guide/install.md.
