@@ -1107,7 +1107,6 @@ go_deps.gazelle_override(
     directives = [
         "gazelle:go_naming_convention go_default_library",
         # In Hey's generated BUILD file, @@// points to the gVisor workspace.
-        # buildifier: disable=canonical-repository
         "gazelle:go_visibility @@//images/benchmarks/hey:__pkg__",
     ],
     path = "github.com/rakyll/hey",
