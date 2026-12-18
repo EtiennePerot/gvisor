@@ -15,6 +15,7 @@
 package sys_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -26,13 +27,17 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/sys"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state"
 )
 
 const (
@@ -626,6 +631,155 @@ func TestEnableTPUProxyPathsV5(t *testing.T) {
 		s.AssertAllDirentTypes(s.ListDirents(pop), map[string]testutil.DirentType{
 			tc.pciAddr: linux.DT_LNK,
 		})
+	}
+}
+
+func TestTPUCompleteRestoreRemappedIOMMUGroups(t *testing.T) {
+	sysfsTestDir := t.TempDir()
+	pciPath0 := path.Join(sysfsTestDir, "sys", "devices", "pci0000:00")
+	// Target host exposes two TPU devices in host groups 4 and 5, plus an
+	// unrelated host group 0 that collides with guest group 0.
+	type hostDev struct {
+		pciAddr string
+		group   string
+		vfio    string
+	}
+	hostDevs := []hostDev{
+		{pciAddr: "0000:00:02.0", group: "0", vfio: ""},
+		{pciAddr: "0000:00:04.0", group: "4", vfio: "vfio0"},
+		{pciAddr: "0000:00:05.0", group: "5", vfio: "vfio1"},
+	}
+	for _, dev := range hostDevs {
+		devDir := path.Join(pciPath0, dev.pciAddr)
+		if err := os.MkdirAll(devDir, 0755); err != nil {
+			t.Fatalf("Failed to create %q: %v", devDir, err)
+		}
+		if dev.vfio != "" {
+			vfioDir := path.Join(devDir, vfioDev, dev.vfio)
+			if err := os.MkdirAll(vfioDir, 0755); err != nil {
+				t.Fatalf("Failed to create %q: %v", vfioDir, err)
+			}
+		}
+		groupDevsDir := path.Join(sysfsTestDir, "sys", "kernel", "iommu_groups", dev.group, "devices")
+		if err := os.MkdirAll(groupDevsDir, 0755); err != nil {
+			t.Fatalf("Failed to create %q: %v", groupDevsDir, err)
+		}
+		if err := os.Symlink(path.Join("..", "..", "..", "kernel", "iommu_groups", dev.group), path.Join(devDir, "iommu_group")); err != nil {
+			t.Fatalf("Failed to create iommu_group symlink: %v", err)
+		}
+		if err := os.Symlink(path.Join("..", "..", "..", "..", "devices", "pci0000:00", dev.pciAddr), path.Join(groupDevsDir, dev.pciAddr)); err != nil {
+			t.Fatalf("Failed to create iommu_groups device symlink: %v", err)
+		}
+	}
+
+	s := newTestSystem(t, sysfsTestDir)
+	defer s.Destroy()
+
+	// Remap guest group 0 -> host group 5 (0000:00:05.0) and
+	// guest group 1 -> host group 4 (0000:00:04.0).
+	dr := &vfio.TPUDeviceRemapping{
+		NewGroupByOldGroup: map[uint32]uint32{0: 5, 1: 4},
+		OldGroupByNewGroup: map[uint32]uint32{5: 0, 4: 1},
+	}
+	restoreCtx := context.WithValue(s.Ctx, vfio.CtxTPUDeviceRemapping, dr)
+	if err := s.VFS.CompleteRestore(restoreCtx, &vfs.CompleteRestoreOptions{}); err != nil {
+		t.Fatalf("CompleteRestore failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		guestGroup string
+		pciAddr    string
+	}{
+		{guestGroup: "0", pciAddr: "0000:00:05.0"},
+		{guestGroup: "1", pciAddr: "0000:00:04.0"},
+	} {
+		// /sys/kernel/iommu_groups/<guestGroup>/devices should contain the target host BDF.
+		pop := s.PathOpAtRoot(path.Join("kernel", "iommu_groups", tc.guestGroup, "devices"))
+		s.AssertAllDirentTypes(s.ListDirents(pop), map[string]testutil.DirentType{
+			tc.pciAddr: linux.DT_LNK,
+		})
+		// /sys/bus/pci/devices/<hostBDF>/iommu_group should point to <guestGroup>.
+		linkPop := s.PathOpAtRoot(path.Join("bus", "pci", "devices", tc.pciAddr, "iommu_group"))
+		got, err := s.VFS.ReadlinkAt(s.Ctx, s.Creds, linkPop)
+		if err != nil {
+			t.Fatalf("ReadlinkAt(%q) failed: %v", tc.pciAddr, err)
+		}
+		want := "../../../kernel/iommu_groups/" + tc.guestGroup
+		if got != want {
+			t.Errorf("ReadlinkAt(%q) = %q, want %q", tc.pciAddr, got, want)
+		}
+	}
+
+	// The unrelated host device (0000:00:02.0) in shadowed host group 0 must
+	// not advertise an iommu_group symlink pointing at guest group 0 (which now
+	// belongs to 0000:00:05.0).
+	shadowedLinkPop := s.PathOpAtRoot(path.Join("bus", "pci", "devices", "0000:00:02.0", "iommu_group"))
+	if target, err := s.VFS.ReadlinkAt(s.Ctx, s.Creds, shadowedLinkPop); !errors.Is(err, linuxerr.ENOENT) {
+		t.Errorf("ReadlinkAt(0000:00:02.0/iommu_group) = (%q, %v), want ENOENT", target, err)
+	}
+
+	// Register VFIO devices 0 and 1 in a savable VFS and save/load it under
+	// restoreCtx so a subsequent fresh sysfs mount with an ordinary context
+	// (no CtxTPUDeviceRemapping) must read the active remapping from the VFS
+	// registry via CurrentTPUDeviceRemapping.
+	var freshVFS vfs.VirtualFilesystem
+	if err := freshVFS.Init(s.Ctx); err != nil {
+		t.Fatalf("freshVFS.Init failed: %v", err)
+	}
+	freshVFS.MustRegisterFilesystemType(sys.Name, &sys.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+		AllowUserMount: true,
+	})
+	if err := vfio.Register(&freshVFS, true /* useDevGofer */); err != nil {
+		t.Fatalf("vfio.Register failed: %v", err)
+	}
+	for _, g := range []uint32{0, 1} {
+		if _, _, err := vfio.RegisterTPUDevice(&freshVFS, g, g, true); err != nil {
+			t.Fatalf("vfio.RegisterTPUDevice(%d) failed: %v", g, err)
+		}
+	}
+	var buf bytes.Buffer
+	if _, err := state.Save(s.Ctx, &buf, &freshVFS); err != nil {
+		t.Fatalf("state.Save(freshVFS) failed: %v", err)
+	}
+	freshVFS.Release(s.Ctx)
+	var restoredVFS vfs.VirtualFilesystem
+	if _, err := state.Load(restoreCtx, &buf, &restoredVFS); err != nil {
+		t.Fatalf("state.Load(restoredVFS) failed: %v", err)
+	}
+	defer restoredVFS.Release(s.Ctx)
+
+	// Mounting a fresh sysfs after restore with an ordinary context (e.g., when
+	// a subcontainer restarts in the same sandbox) must apply the active
+	// remapping from the restored VFS VFIO registry.
+	freshMNS, err := restoredVFS.NewMountNamespace(s.Ctx, s.Creds, "", sys.Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			InternalData: &sys.InternalData{
+				EnableTPUProxyPaths: true,
+				TestSysfsPathPrefix: sysfsTestDir,
+			},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace(fresh sysfs) failed: %v", err)
+	}
+	defer freshMNS.DecRef(s.Ctx)
+	freshRoot := freshMNS.Root(s.Ctx)
+	defer freshRoot.DecRef(s.Ctx)
+	freshLinkPop := &vfs.PathOperation{
+		Root:  freshRoot,
+		Start: freshRoot,
+		Path:  fspath.Parse("bus/pci/devices/0000:00:05.0/iommu_group"),
+	}
+	if got, err := restoredVFS.ReadlinkAt(s.Ctx, s.Creds, freshLinkPop); err != nil || got != "../../../kernel/iommu_groups/0" {
+		t.Errorf("fresh sysfs ReadlinkAt(0000:00:05.0/iommu_group) = (%q, %v), want ../../../kernel/iommu_groups/0", got, err)
+	}
+	freshShadowPop := &vfs.PathOperation{
+		Root:  freshRoot,
+		Start: freshRoot,
+		Path:  fspath.Parse("bus/pci/devices/0000:00:02.0/iommu_group"),
+	}
+	if target, err := restoredVFS.ReadlinkAt(s.Ctx, s.Creds, freshShadowPop); !errors.Is(err, linuxerr.ENOENT) {
+		t.Errorf("fresh sysfs ReadlinkAt(0000:00:02.0/iommu_group) = (%q, %v), want ENOENT", target, err)
 	}
 }
 

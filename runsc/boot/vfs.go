@@ -2091,6 +2091,7 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		return fmt.Errorf("specified device at %q has invalid type %q", devSpec.Path, devSpec.Type)
 	}
 	// Convert host-assigned device major numbers to sentry-assigned ones.
+	devPath := devSpec.Path
 	if strings.HasPrefix(devSpec.Path, "/dev/vfio") || strings.HasPrefix(devSpec.Path, "/dev/accel") {
 		if devSpec.Path == "/dev/vfio/vfio" {
 			if err := vfio.Register(vfsObj, true /* useDevGofer */); err != nil {
@@ -2102,15 +2103,16 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 				return fmt.Errorf("registering TPUv4 device: %w", err)
 			}
 		} else if tpuproxy.TPUv5DeviceRegex.MatchString(devSpec.Path) {
-			if err := tpuproxy.RegisterTPUv5Device(vfsObj, devSpec.Path, minor); err != nil {
+			var err error
+			devPath, minor, err = tpuproxy.RegisterTPUv5Device(vfsObj, devSpec.Path, minor)
+			if err != nil {
 				return fmt.Errorf("registering TPUv5 device: %w", err)
 			}
-			var err error
 			major, err = vfio.GetTPUDeviceMajor(vfsObj)
 			if err != nil {
 				return fmt.Errorf("getting TPU device major number: %w", err)
 			}
-			log.Infof("Switching %v device major number from %d to %d", devSpec.Path, devSpec.Major, major)
+			log.Infof("Switching %v device major number from %d to %d", devPath, devSpec.Major, major)
 		}
 	} else if nvInfo := info.nvproxyDevInfo; nvInfo != nil {
 		var nvMajor uint32
@@ -2127,7 +2129,7 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 			log.Infof("Switching %s device major number from %d to %d", devSpec.Path, devSpec.Major, major)
 		}
 	}
-	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)
+	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devPath, major, minor, mode, devSpec.UID, devSpec.GID)
 }
 
 func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, nvidiaDriverVersion nvconf.DriverVersion) error {
