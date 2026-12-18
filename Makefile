@@ -355,8 +355,8 @@ endif
 .PHONY: moby-tests
 
 do-tests: $(RUNTIME_BIN)
-	@$(RUNTIME_BIN) --rootless do true
-	@$(RUNTIME_BIN) --rootless -network=none do true
+	@$(RUNTIME_BIN) --rootless --ignore-cgroups do true
+	@$(RUNTIME_BIN) --rootless --ignore-cgroups -network=none do true
 	@sudo $(RUNTIME_BIN) do true
 .PHONY: do-tests
 

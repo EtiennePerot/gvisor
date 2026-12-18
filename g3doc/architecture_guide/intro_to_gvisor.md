@@ -226,7 +226,7 @@ This takes place before any untrusted code runs. For sandboxes that don't
 require networking, it is possible to run in rootless mode without sudo:
 
 ```shell
-$ runsc --rootless --network=none do echo Hello world
+$ runsc --rootless --ignore-cgroups --network=none do echo Hello world
 Hello world
 ```
 
@@ -240,7 +240,7 @@ $ dmesg
 dmesg: read kernel buffer failed: Operation not permitted
 
 ＃ With gVisor (sandboxed):
-$ runsc --rootless --network=none do dmesg
+$ runsc --rootless --ignore-cgroups --network=none do dmesg
 [ 0.000000] Starting gVisor...
 [ 0.498943] Waiting for children...
 [ 0.972223] Committing treasure map to memory...

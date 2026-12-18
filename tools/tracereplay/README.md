@@ -43,7 +43,7 @@ $ cat > /tmp/pod_init.json <<EOL
   }
 }
 EOL
-$ runsc --rootless --network=none --pod-init-config=/tmp/pod_init.json do /bin/true
+$ runsc --rootless --ignore-cgroups --network=none --pod-init-config=/tmp/pod_init.json do /bin/true
 ```
 
 You should see the following output from `tracereplay save`:

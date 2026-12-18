@@ -15,6 +15,7 @@
 package container
 
 import (
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
@@ -300,6 +302,55 @@ func TestSandboxDeviceRulesHostDevices(t *testing.T) {
 			}
 			if !maps.Equal(got, tc.want) {
 				t.Errorf("sandboxDeviceRules() allows %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+type deviceTestCgroup struct {
+	cgroup.Cgroup
+	err   error
+	rules []cgroup.DeviceRule
+}
+
+func (cg *deviceTestCgroup) AllowDevices(rules []cgroup.DeviceRule) error {
+	cg.rules = rules
+	return cg.err
+}
+
+func TestDeviceCgroupPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		policy     config.DeviceCgroupPolicy
+		rootless   bool
+		installErr error
+		wantErr    error
+		wantRules  bool
+	}{
+		{"enforce", config.DeviceCgroupEnforce, false, nil, nil, true},
+		{"enforce-denied", config.DeviceCgroupEnforce, false, unix.EPERM, unix.EPERM, true},
+		{"rootless-enforce-denied", config.DeviceCgroupEnforce, true, unix.EPERM, unix.EPERM, true},
+		{"best-effort", config.DeviceCgroupBestEffort, false, nil, nil, true},
+		{"best-effort-denied", config.DeviceCgroupBestEffort, false, unix.EPERM, nil, true},
+		{"rootless-best-effort-io-error", config.DeviceCgroupBestEffort, true, unix.EIO, nil, true},
+		{"skip", config.DeviceCgroupSkip, false, unix.EPERM, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs strings.Builder
+			previous := log.Log().Emitter
+			log.SetTarget(&log.Writer{Next: &logs})
+			defer log.SetTarget(previous)
+			cg := &deviceTestCgroup{err: tc.installErr}
+			conf := &config.Config{Platform: "systrap", Rootless: tc.rootless}
+			if err := allowDevices(conf, tc.policy, cg, &specs.Spec{}); !errors.Is(err, tc.wantErr) {
+				t.Errorf("allowDevices: got %v, want %v", err, tc.wantErr)
+			}
+			wantWarning := tc.policy == config.DeviceCgroupSkip || (tc.policy == config.DeviceCgroupBestEffort && tc.installErr != nil)
+			if got := strings.Contains(logs.String(), "SECURITY:"); got != wantWarning {
+				t.Errorf("security warning: got %t, want %t (logs: %q)", got, wantWarning, logs.String())
+			}
+			if got := len(cg.rules) != 0; got != tc.wantRules {
+				t.Errorf("attempted to install device rules: got %t, want %t", got, tc.wantRules)
 			}
 		})
 	}

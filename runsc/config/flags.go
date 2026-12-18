@@ -164,7 +164,8 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Bool("gvisor-marker-file", false, "enable the presence of the /proc/gvisor/kernel_is_gvisor file that can be used by applications to detect that gVisor is in use")
 	flagSet.String("override-procs", "", "comma-separated list of proc files to override with stubs (e.g. kallsyms)")
 
-	flagSet.Bool("ignore-cgroups", false, "don't configure cgroups.")
+	flagSet.Var(DeviceCgroupEnforce.Ptr(), "device-cgroup", "sandbox host device restrictions: enforce (default, abort if device cgroup setup fails), best-effort (warn if installation fails), or skip (omit device rules).")
+	flagSet.Bool("ignore-cgroups", false, "skip host cgroup setup for the sandbox and its containers, including device rules, regardless of --device-cgroup.")
 	flagSet.Var(UTSNamespacePolicyEnforce.Ptr(), "uts-namespace-policy", "how to handle a non-empty UTS namespace path in root container specs: enforce (default, reject joining an existing UTS namespace) or ignore (bypass check and use the sandbox's virtualized UTS namespace).")
 	flagSet.Var(inSandboxCgroupTypePtr(InSandboxCgroupV1), flagInSandboxCgroup, "cgroup setup to use inside the sandbox: v1 (default), v2.")
 	flagSet.Int("fdlimit", -1, "Specifies a limit on the number of host file descriptors that can be open. Applies separately to the sentry and gofer. Note: each file in the sandbox holds more than one host FD open.")

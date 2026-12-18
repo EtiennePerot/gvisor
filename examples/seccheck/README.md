@@ -34,7 +34,7 @@ binary:
 ```shell
 $ bazel build //:release
 $ bazel-bin/release/runsc \
-    --rootless --network=none \
+    --rootless --ignore-cgroups --network=none \
     --pod-init-config=$PWD/examples/seccheck/pod_init.json \
     do echo 123
 ```

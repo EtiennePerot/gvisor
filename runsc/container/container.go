@@ -420,7 +420,9 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 	}
 	var subCgroup, parentCgroup, containerCgroup cgroup.Cgroup
 	var cpuLimits *sandbox.CPULimits
-	if !conf.IgnoreCgroups {
+	if conf.IgnoreCgroups {
+		log.Warningf("SECURITY: Skipping sandbox cgroup setup, including device rules (--ignore-cgroups)")
+	} else {
 		var err error
 
 		cpuLimits = newCPULimits(conf, args.Spec.Linux.Resources, willRestoreSandbox(args))
@@ -466,7 +468,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 	if err := cgroup.RunInCgroup(containerCgroup, func(cloneIntoCgroupFD *os.File) error {
 		if cgroup.IsOnlyV2() {
 			hostsettings.ReportCgroupNSDelegate(conf, cgroup.HasNSDelegate())
-			if err := allowDevices(conf, containerCgroup, args.Spec); err != nil {
+			if err := allowDevices(conf, conf.DeviceCgroup, containerCgroup, args.Spec); err != nil {
 				return err
 			}
 		}
@@ -532,11 +534,14 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 }
 
 func (c *Container) createSubcontainer(conf *config.Config, spec *specs.Spec) error {
-	subCgroup, err := c.setupCgroupForSubcontainer(conf, spec)
-	if err != nil {
-		return err
+	// Subcontainers get a host cgroup only if their sandbox has one.
+	if c.Sandbox.CgroupJSON.Cgroup != nil {
+		subCgroup, err := c.setupCgroupForSubcontainer(conf, spec)
+		if err != nil {
+			return err
+		}
+		c.CompatCgroup = cgroup.CgroupJSON{Cgroup: subCgroup}
 	}
-	c.CompatCgroup = cgroup.CgroupJSON{Cgroup: subCgroup}
 
 	// If the console control socket file is provided, then create a new
 	// pty master/slave pair and send the TTY to the sandbox process.
@@ -675,7 +680,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 			cpuLimits = root.Sandbox.CPULimits
 		}
 		err = cgroup.RunInCgroup(c.Sandbox.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
-			if err := allowDevices(conf, c.Sandbox.CgroupJSON.Cgroup, c.Spec); err != nil {
+			if err := allowDevices(conf, c.Sandbox.DeviceCgroup, c.Sandbox.CgroupJSON.Cgroup, c.Spec); err != nil {
 				return err
 			}
 
@@ -2639,16 +2644,14 @@ func (c *Container) setupCgroupForRoot(conf *config.Config, spec *specs.Spec, cp
 	if cpuLimits != nil {
 		res = cpuLimits.CreationResources(res)
 	}
-	var err error
-	parentCgroup, err = cgroupInstall(conf, parentCgroup, res)
-	if parentCgroup == nil || err != nil {
-		return nil, nil, err
+	if err := parentCgroup.Install(res); err != nil {
+		return nil, nil, cgroupInstallError("cgroup", err)
 	}
 	if !cgroup.IsOnlyV2() {
 		// A cgroup v1 devices controller cannot stop allowing all devices once
 		// it has children, so confine the sandbox cgroup before the root
 		// container's cgroup is created under it.
-		if err := allowDevices(conf, parentCgroup, spec); err != nil {
+		if err := allowDevices(conf, conf.DeviceCgroup, parentCgroup, spec); err != nil {
 			_ = parentCgroup.Uninstall()
 			return nil, nil, err
 		}
@@ -2667,6 +2670,9 @@ func (c *Container) setupCgroupForRoot(conf *config.Config, spec *specs.Spec, cp
 // host have no effect on them. However, some tools (e.g. cAdvisor) uses cgroups
 // paths to discover new containers and report stats for them.
 func (c *Container) setupCgroupForSubcontainer(conf *config.Config, spec *specs.Spec) (cgroup.Cgroup, error) {
+	if conf.IgnoreCgroups {
+		return nil, nil
+	}
 	if specutils.IsRootContainer(spec) {
 		if _, ok := spec.Annotations[cgroupParentAnnotation]; !ok {
 			return nil, nil
@@ -2688,33 +2694,18 @@ func (c *Container) setupCgroupForSubcontainer(conf *config.Config, spec *specs.
 	// does not create the directory) while keeping the existing cgroupfs
 	// behavior for v1 / non-systemd v2.
 	if err := cgroup.InstallSubcontainerCompatDir(cg, spec.Linux.Resources); err != nil {
-		return nil, handleCgroupInstallErr(conf, "subcontainer cgroup", err)
+		return nil, cgroupInstallError("subcontainer cgroup", err)
 	}
 	return cg, nil
 }
 
-// handleCgroupInstallErr maps an error from a cgroup install operation. In
-// rootless mode, permission errors and EROFS mean we lack permission to
-// configure cgroups, which is non-fatal: it logs and returns nil so the caller
-// proceeds without a cgroup. All other errors are wrapped with what.
-func handleCgroupInstallErr(conf *config.Config, what string, err error) error {
-	if (errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EROFS)) && conf.Rootless {
-		log.Warningf("Skipping %s configuration in rootless mode: %v", what, err)
-		return nil
+// cgroupInstallError wraps err from configuring the cgroup that what names. If
+// runsc lacks permission to configure it, the error names --ignore-cgroups.
+func cgroupInstallError(what string, err error) error {
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EROFS) {
+		return fmt.Errorf("configuring %s: %w (--ignore-cgroups skips cgroup setup)", what, err)
 	}
-	return fmt.Errorf("configuring %s: %v", what, err)
-}
-
-// cgroupInstall creates cgroups dir structure and sets their respective
-// resources. In case of success, returns the cgroups instance and nil error.
-// For rootless, it's possible that cgroups operations fail, in this case the
-// error is suppressed and a nil cgroups instance is returned to indicate that
-// no cgroups was configured.
-func cgroupInstall(conf *config.Config, cg cgroup.Cgroup, res *specs.LinuxResources) (cgroup.Cgroup, error) {
-	if err := cg.Install(res); err != nil {
-		return nil, handleCgroupInstallErr(conf, "cgroup", err)
-	}
-	return cg, nil
+	return fmt.Errorf("configuring %s: %w", what, err)
 }
 
 func modifySpecForDirectfs(conf *config.Config, spec *specs.Spec) error {

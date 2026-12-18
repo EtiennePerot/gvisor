@@ -25,6 +25,30 @@ import (
 	"gvisor.dev/gvisor/runsc/flag"
 )
 
+func TestDeviceCgroupPolicy(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(fs)
+	f := fs.Lookup("device-cgroup")
+	if f.DefValue != "enforce" {
+		t.Errorf("default device cgroup policy = %q, want enforce", f.DefValue)
+	}
+	for _, value := range []string{"best-effort", "skip", "enforce"} {
+		if err := fs.Set(f.Name, value); err != nil {
+			t.Fatalf("setting --device-cgroup=%s: %v", value, err)
+		}
+		c, err := NewFromFlags(fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.DeviceCgroup.String(); got != value {
+			t.Errorf("device cgroup policy = %q, want %q", got, value)
+		}
+	}
+	if err := fs.Set(f.Name, "off"); err == nil {
+		t.Error("setting --device-cgroup=off succeeded")
+	}
+}
+
 func TestDefault(t *testing.T) {
 	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
 	RegisterFlags(testFlags)

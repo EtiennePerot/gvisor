@@ -61,7 +61,7 @@ issues), then use `runsc`'s `do` helper as follows:
 $ make release-tarball DESTINATION=out/ && mkdir -p /tmp/gvisor && tar -C /tmp/gvisor -xf out/gvisor.tar.bz2
 
 # Run:
-$ /tmp/gvisor/runsc --rootless=true --network=none --debug-log=/dev/stderr --strace=true do /absolute/path/to/the/binary
+$ /tmp/gvisor/runsc --rootless=true --ignore-cgroups --network=none --debug-log=/dev/stderr --strace=true do /absolute/path/to/the/binary
 ```
 
 This will run `/absolute/path/to/the/binary` inside gVisor, with debug logs and

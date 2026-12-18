@@ -132,13 +132,14 @@ func TestPrewarmerSpeedsUpFDTableExpansion(t *testing.T) {
 // Used to parse the duration out of the logs.
 var remapLogRegexp = regexp.MustCompile(`Remapped stdio FDs to \[\d+, \d+\] in (\S+)`)
 
-// runscDo runs `runsc --rootless do /bin/true` with the given sidecar
+// runscDo runs `runsc do /bin/true` in rootless mode with the given sidecar
 // directory and returns the stdio remap duration parsed from the Sentry's
 // logs (and the whole logs too).
 func runscDo(t *testing.T, runsc, sidecarDir, rootDir string) (time.Duration, string, error) {
 	t.Helper()
 	cmd := exec.Command(runsc,
 		"--rootless",
+		"--ignore-cgroups",
 		"--network=none",
 		"--root="+rootDir,
 		"--debug-log=/dev/stderr",
@@ -164,7 +165,7 @@ func runscDo(t *testing.T, runsc, sidecarDir, rootDir string) (time.Duration, st
 // TestPrewarmerSpeedsUpRealBoot verifies that the Linux kernel implementation
 // details that the `prewarmer.c` program takes advantage of actually help
 // with gVisor's startup latency in practice.
-// It runs `runsc --rootless --network=none do /bin/true` and extracts the FD
+// It runs `runsc do /bin/true` in rootless mode and extracts the FD
 // remap timing from the logs, and verifies that this is faster with the
 // prewarmer in the startup path vs with a pass-through.
 func TestPrewarmerSpeedsUpRealBoot(t *testing.T) {

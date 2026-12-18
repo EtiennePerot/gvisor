@@ -7664,3 +7664,19 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		}
 	}
 }
+
+// TestSubcontainerCgroupIgnored checks that --ignore-cgroups skips the
+// subcontainer cgroup.
+func TestSubcontainerCgroupIgnored(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("true")
+	spec.Annotations = map[string]string{
+		specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer,
+		specutils.ContainerdSandboxIDAnnotation:     "sandbox",
+	}
+	spec.Linux = &specs.Linux{CgroupsPath: "/" + testutil.RandomID("ignored")}
+	c := &Container{ID: "sub"}
+	cg, err := c.setupCgroupForSubcontainer(&config.Config{IgnoreCgroups: true}, spec)
+	if cg != nil || err != nil {
+		t.Errorf("setupCgroupForSubcontainer with --ignore-cgroups: got (%v, %v), want (nil, nil)", cg, err)
+	}
+}

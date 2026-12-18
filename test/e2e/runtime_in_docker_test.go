@@ -236,6 +236,7 @@ func TestGVisorInDocker(t *testing.T) {
 			WorkDir: "/home/nonroot",
 			Args: []string{
 				"--rootless=true",
+				"--ignore-cgroups=true",
 			},
 		},
 		{
@@ -244,6 +245,7 @@ func TestGVisorInDocker(t *testing.T) {
 			WorkDir: "/home/nonroot",
 			Args: []string{
 				"--rootless=true",
+				"--ignore-cgroups=true",
 				"--network=none",
 			},
 		},

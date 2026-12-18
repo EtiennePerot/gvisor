@@ -204,6 +204,10 @@ type Sandbox struct {
 	// CPULimits, if set, are the CPU limits of the cgroup in CgroupJSON.
 	CPULimits *CPULimits `json:"cpuLimits,omitempty"`
 
+	// DeviceCgroup is the device cgroup policy that the sandbox was created
+	// with. It also applies when subcontainers extend the device rules.
+	DeviceCgroup config.DeviceCgroupPolicy `json:"deviceCgroup,omitempty"`
+
 	// In a sandbox with no root container and with CPULimits set,
 	// `Creating` is set to true from sandbox creation until its first
 	// subcontainer starts. During this time, the sandbox keeps its
@@ -435,6 +439,7 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 			Cgroup: args.Cgroup,
 		},
 		CPULimits:           args.CPULimits,
+		DeviceCgroup:        conf.DeviceCgroup,
 		UID:                 -1, // prevent usage before it's set.
 		GID:                 -1, // prevent usage before it's set.
 		MetricMetadata:      conf.MetricMetadata(),

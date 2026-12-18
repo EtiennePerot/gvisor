@@ -68,7 +68,7 @@ sidecar binaries, such as the Sentry, that `runsc` runs:
 
 ```
 bazel build //:release
-bazel-bin/release/runsc --rootless do bash
+bazel-bin/release/runsc --rootless --ignore-cgroups do bash
 ```
 
 Alternatively, it is possible to develop gVisor without a dev container. For the
@@ -81,7 +81,7 @@ run, and test gVisor in a container, which is handled automatically using
 ```
 mkdir -p runsc-dev
 make copy TARGETS=//:release DESTINATION=./runsc-dev
-./runsc-dev/runsc --rootless do bash
+./runsc-dev/runsc --rootless --ignore-cgroups do bash
 ```
 
 In addition, for language server support in C++ files (e.g. the syscall tests):

@@ -54,7 +54,8 @@ standard "rootful" code paths.
     `--network=host`; explicit `--network=sandbox`, sandbox-only network flags,
     and other commands fail unless you pass `--network=host` or
     `--network=none`.
-*   Configuration errors related to cgroups are ignored.
+*   To run without a writable cgroup, set `--ignore-cgroups`. For delegated
+    cgroups, see [Host device restrictions](#host-device-restrictions).
 
 ### Method 2: Caller-Configured Userns (Docker / Podman)
 
@@ -107,6 +108,19 @@ non-root user and explicitly specify the user namespace mappings within the OCI
     an active sandbox source port.
 *   passt handles network traffic from the sandbox and opens host sockets as
     your user, so keep it up to date.
+
+## Host device restrictions
+
+On cgroup v2, a rootless runtime may have permission to set memory and CPU
+limits but lack permission to install a device filter. By default, `runsc`
+refuses to start if it cannot install the filter. With
+`--device-cgroup=best-effort`, the sandbox can keep its resource limits and
+start without the filter. This weakens isolation because the sandbox and gofer
+may be able to access more host devices. Running rootful with the filter
+enforced provides stronger device isolation.
+
+For containerd, set `device-cgroup = "best-effort"` under `[runsc_config]` in
+the [runsc shim configuration](/docs/user_guide/containerd/configuration/).
 
 ## Advanced: Running in Strict, Unprivileged Environments (No `setuid`)
 
