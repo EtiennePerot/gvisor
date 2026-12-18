@@ -381,7 +381,17 @@ func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 	if err != nil {
 		return err
 	}
-	d.DecRef(ctx)
+	defer d.DecRef(ctx)
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		// Truncation fails for a file of the wrong type before it fails on
+		// the read-only filesystem.
+		if d.inode.IsDir() {
+			return linuxerr.EISDIR
+		}
+		if d.inode.fileType() != linux.S_IFREG {
+			return linuxerr.EINVAL
+		}
+	}
 	return linuxerr.EROFS
 }
 
@@ -520,7 +530,8 @@ func (*filesystem) LandlockCheckedOps() vfs.LandlockOps {
 	// erofs is read-only, so it performs none of the checked operations other
 	// than open.
 	return vfs.LandlockOpOpen | vfs.LandlockOpMkdir | vfs.LandlockOpMknod | vfs.LandlockOpSymlink |
-		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
+		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename |
+		vfs.LandlockOpTruncate
 }
 
 // WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.

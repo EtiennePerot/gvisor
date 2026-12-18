@@ -580,6 +580,48 @@ TEST(LandlockV1Test, RenameNoReplaceOntoMissingStillRefusedWithExdev) {
               ::testing::AnyOf(kExdev, kNoReplaceUnsupported));
 }
 
+// An ABI v1 domain refuses every link and rename between directories with
+// EXDEV. This check comes before the check of write permission on the parent
+// directories, so a link into or a rename out of a directory that the caller
+// cannot write also fails with EXDEV.
+TEST(LandlockV1Test, ReparentWithoutWritePermissionReportsExdevNotEacces) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+
+  const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string a = JoinPath(root.path(), "a");
+  const std::string b = JoinPath(root.path(), "b");
+  ASSERT_THAT(mkdir(a.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(b.c_str(), 0755), SyscallSucceeds());
+  const std::string file = JoinPath(a, "f");
+  ASSERT_NO_ERRNO(CreateWithContents(file, ""));
+  const std::string moved = JoinPath(b, "f");
+  struct Case {
+    const char* name;
+    std::string read_only_dir;
+    bool link;
+  };
+  const Case cases[] = {
+      {"LinkIntoReadOnlyDir", b, true},
+      {"RenameOutOfReadOnlyDir", a, false},
+      {"RenameIntoReadOnlyDir", b, false},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_THAT(chmod(c.read_only_dir.c_str(), 0555), SyscallSucceeds());
+    auto restore = Cleanup([&] { chmod(c.read_only_dir.c_str(), 0755); });
+    int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+      TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_READ_SEARCH, false));
+      ApplyFsPolicyDenyingAll(LANDLOCK_ACCESS_FS_READ_FILE);
+      const int rc = c.link ? link(file.c_str(), moved.c_str())
+                            : rename(file.c_str(), moved.c_str());
+      _exit(rc == 0 ? 0 : errno);
+    }));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXDEV)
+        << "exit status " << status;
+  }
+}
+
 TEST(LandlockV1Test, RenameOverNonEmptyDirReportsEaccesNotEnotempty) {
   SKIP_IF(LandlockAbiVersion() < 1);
 

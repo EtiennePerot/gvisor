@@ -169,6 +169,7 @@ go_library(
         "landlock_object.go",
         "landlock_open.go",
         "landlock_ruleset.go",
+        "landlock_truncate.go",
         "lock.go",
         "mount.go",
         "mount_list.go",

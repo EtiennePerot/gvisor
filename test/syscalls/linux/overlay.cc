@@ -2697,6 +2697,139 @@ TEST_F(OverlayOnTmpfsTest, SeekDataAndSeekHole) {
   // SEEK_DATA/SEEK_HOLE case once sparse copy-up is supported.
 }
 
+// An overlay without an upper layer is a read-only filesystem: operations that
+// would change it fail with EROFS before the permission checks, but after the
+// checks of the file type, of "." and "..", and of whether the new name exists.
+// Removals fail with EROFS also for a missing name.
+TEST(OverlayTest, WithoutUpperLayerIsReadOnly) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  constexpr int kOverlayUnsupported = 200;
+
+  auto const root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string merged = JoinPath(root.path(), "merged");
+  auto m = [&](const char* rel) { return JoinPath(merged, rel); };
+  auto open_errno = [](const std::string& path, int flags) {
+    const int fd = open(path.c_str(), flags | O_CLOEXEC, 0644);
+    if (fd < 0) {
+      return -1;
+    }
+    close(fd);
+    return 0;
+  };
+  struct Case {
+    const char* name;
+    std::function<int()> op;
+    int want;
+  };
+  const Case cases[] = {
+      {"Link", [&] { return link(m("a/f").c_str(), m("b/new").c_str()); },
+       EROFS},
+      {"LinkSameDir",
+       [&] { return link(m("a/f").c_str(), m("a/new").c_str()); }, EROFS},
+      {"LinkIntoReadOnlyDir",
+       [&] { return link(m("a/f").c_str(), m("ro/new").c_str()); }, EROFS},
+      {"LinkOntoExisting",
+       [&] { return link(m("a/f").c_str(), m("b/g").c_str()); }, EEXIST},
+      {"LinkTrailingSlash",
+       [&] { return link(m("a/f").c_str(), m("b/new/").c_str()); }, ENOENT},
+      {"Rename", [&] { return rename(m("a/f").c_str(), m("b/new").c_str()); },
+       EROFS},
+      {"RenameSameDir",
+       [&] { return rename(m("a/f").c_str(), m("a/new").c_str()); }, EROFS},
+      {"RenameIntoReadOnlyDir",
+       [&] { return rename(m("a/f").c_str(), m("ro/new").c_str()); }, EROFS},
+      {"Mkdir", [&] { return mkdir(m("a/x").c_str(), 0755); }, EROFS},
+      {"MkdirInReadOnlyDir", [&] { return mkdir(m("ro/x").c_str(), 0755); },
+       EROFS},
+      {"MkdirExisting", [&] { return mkdir(m("a/f").c_str(), 0755); }, EEXIST},
+      {"Mknod", [&] { return mknod(m("a/x").c_str(), S_IFIFO | 0644, 0); },
+       EROFS},
+      {"Symlink", [&] { return symlink("f", m("a/x").c_str()); }, EROFS},
+      {"Unlink", [&] { return unlink(m("a/f").c_str()); }, EROFS},
+      {"UnlinkInReadOnlyDir", [&] { return unlink(m("ro/f").c_str()); }, EROFS},
+      {"UnlinkMissing", [&] { return unlink(m("a/x").c_str()); }, EROFS},
+      {"UnlinkMissingInReadOnlyDir", [&] { return unlink(m("ro/x").c_str()); },
+       EROFS},
+      {"UnlinkDotDot", [&] { return unlink(m("ro/..").c_str()); }, EISDIR},
+      {"Rmdir", [&] { return rmdir(m("c").c_str()); }, EROFS},
+      {"RmdirInReadOnlyDir", [&] { return rmdir(m("ro/d").c_str()); }, EROFS},
+      {"RmdirMissingInReadOnlyDir", [&] { return rmdir(m("ro/x").c_str()); },
+       EROFS},
+      {"RmdirDot", [&] { return rmdir(m("ro/.").c_str()); }, EINVAL},
+      {"RmdirDotDot", [&] { return rmdir(m("ro/d/..").c_str()); }, ENOTEMPTY},
+      {"Truncate", [&] { return truncate(m("f").c_str(), 0); }, EROFS},
+      {"TruncateReadOnlyFile", [&] { return truncate(m("rofile").c_str(), 0); },
+       EROFS},
+      {"TruncateDir", [&] { return truncate(m("d").c_str(), 0); }, EISDIR},
+      {"TruncateFifo", [&] { return truncate(m("fifo").c_str(), 0); }, EINVAL},
+      {"OpenWriteOnlyTrunc",
+       [&] { return open_errno(m("f"), O_WRONLY | O_TRUNC); }, EROFS},
+      {"OpenReadOnlyTrunc",
+       [&] { return open_errno(m("f"), O_RDONLY | O_TRUNC); }, EROFS},
+      {"OpenWriteOnly", [&] { return open_errno(m("f"), O_WRONLY); }, EROFS},
+      {"OpenWriteOnlyReadOnlyFile",
+       [&] { return open_errno(m("rofile"), O_WRONLY); }, EROFS},
+      {"OpenReadOnly", [&] { return open_errno(m("f"), O_RDONLY); }, 0},
+      {"OpenCreateWriteOnly",
+       [&] { return open_errno(m("new"), O_CREAT | O_WRONLY); }, EROFS},
+      {"OpenCreateReadOnly",
+       [&] { return open_errno(m("new"), O_CREAT | O_RDONLY); }, EROFS},
+      {"Chmod", [&] { return chmod(m("f").c_str(), 0600); }, EROFS},
+      {"ChownToSameOwner", [&] { return chown(m("f").c_str(), -1, -1); },
+       EROFS},
+      {"Utimes",
+       [&] { return utimensat(AT_FDCWD, m("f").c_str(), nullptr, 0); }, EROFS},
+  };
+  for (bool drop_caps : {false, true}) {
+    for (const Case& c : cases) {
+      SCOPED_TRACE(absl::StrCat(c.name, drop_caps ? "WithoutCaps" : ""));
+      const auto rest = [&] {
+        TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+        TEST_CHECK_SUCCESS(mount("", "/", "", MS_REC | MS_PRIVATE, nullptr));
+        TEST_CHECK_SUCCESS(
+            mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr));
+        const std::string l1 = JoinPath(root.path(), "l1");
+        const std::string l2 = JoinPath(root.path(), "l2");
+        for (const std::string& dir :
+             {l1, l2, merged, JoinPath(l1, "a"), JoinPath(l1, "b"),
+              JoinPath(l1, "c"), JoinPath(l1, "d"), JoinPath(l2, "ro"),
+              JoinPath(l2, "ro/d")}) {
+          TEST_CHECK_SUCCESS(mkdir(dir.c_str(), 0755));
+        }
+        for (const std::string& file :
+             {JoinPath(l1, "a/f"), JoinPath(l1, "b/g"), JoinPath(l1, "f"),
+              JoinPath(l2, "ro/f")}) {
+          const int fd =
+              open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+          TEST_PCHECK(fd >= 0);
+          TEST_PCHECK(write(fd, "contents", 8) == 8);
+          TEST_CHECK_SUCCESS(close(fd));
+        }
+        const int fd = open(JoinPath(l2, "rofile").c_str(),
+                            O_WRONLY | O_CREAT | O_CLOEXEC, 0444);
+        TEST_PCHECK(fd >= 0);
+        TEST_CHECK_SUCCESS(close(fd));
+        TEST_CHECK_SUCCESS(mkfifo(JoinPath(l1, "fifo").c_str(), 0644));
+        TEST_CHECK_SUCCESS(chmod(JoinPath(l2, "ro").c_str(), 0555));
+        const std::string opts = absl::StrCat("lowerdir=", l1, ":", l2);
+        if (mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0) {
+          _exit(kOverlayUnsupported);
+        }
+        if (drop_caps) {
+          TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+          TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_READ_SEARCH, false));
+          TEST_CHECK_NO_ERRNO(SetCapability(CAP_FOWNER, false));
+        }
+        _exit(c.op() == 0 ? 0 : errno);
+      };
+      const int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess(rest));
+      SKIP_IF(WIFEXITED(status) && WEXITSTATUS(status) == kOverlayUnsupported);
+      EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == c.want)
+          << "exit status " << status << ", want " << c.want;
+    }
+  }
+}
+
 }  // namespace
 
 }  // namespace testing

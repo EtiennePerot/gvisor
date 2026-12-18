@@ -1347,10 +1347,15 @@ func Ftruncate(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	}
 	defer file.DecRef(t)
 
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, nil, linuxerr.EBADF
+	}
 	if !file.IsWritable() {
 		return 0, nil, linuxerr.EINVAL
 	}
 
+	// file.SetStat enforces the open-time Landlock truncate right after the
+	// EINVAL checks above and before RLIMIT_FSIZE (EFBIG).
 	err := file.SetStat(t, vfs.SetStatOptions{
 		Stat: linux.Statx{
 			Mask: linux.STATX_SIZE,

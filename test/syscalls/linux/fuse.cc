@@ -44,17 +44,22 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/syscalls/linux/landlock_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/epoll_util.h"
 #include "test/util/eventfd_util.h"
@@ -64,6 +69,7 @@
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/mount_util.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
@@ -1162,6 +1168,533 @@ TEST(FuseTest, NegativeLookup) {
   EXPECT_THAT(Open(bad_root, O_WRONLY | O_CREAT, 0644), PosixErrorIs(EIO));
   EXPECT_EQ(create_requests.load(), 10);
   ASSERT_THAT(stat(cached_path.c_str(), &st), SyscallSucceeds());
+}
+
+// FuseCreateTest serves a FUSE mount and records the FUSE_CREATE, FUSE_MKNOD,
+// FUSE_OPEN and size-changing FUSE_SETATTR requests that opens with O_CREAT
+// send. A test can make a name appear on the server just before the next
+// FUSE_CREATE or FUSE_MKNOD, as if another client of the server created it.
+class FuseCreateTest : public ::testing::Test {
+ protected:
+  struct Request {
+    uint32_t opcode;
+    uint64_t nodeid;
+    // The flags of FUSE_CREATE and FUSE_OPEN, the mode of FUSE_MKNOD, and the
+    // size of FUSE_SETATTR.
+    uint64_t arg;
+  };
+
+  // The size of a regular file that another client creates on the server.
+  static constexpr uint64_t kExistingSize = 5;
+
+  void SetUp() override {
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+    SKIP_IF(IsRunningWithSaveRestore());
+  }
+
+  void TearDown() override {
+    if (server_ == nullptr) {
+      return;
+    }
+    const uint64_t stop = 1;
+    EXPECT_THAT(RetryEINTR(write)(stop_fd_.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
+    server_.reset();
+  }
+
+  // Mounts the FUSE filesystem. If support_create is false, the server fails
+  // FUSE_CREATE with ENOSYS.
+  void StartServer(bool support_create) {
+    support_create_ = support_create;
+    FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+    mount_point_ = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    const std::string mount_opts = absl::StrFormat(
+        "fd=%d,user_id=%u,group_id=%u,rootmode=40000", fd.get(), uid_, gid_);
+    mount_ = ASSERT_NO_ERRNO_AND_VALUE(Mount("fuse", mount_point_.path(),
+                                             "fuse", MS_NODEV | MS_NOSUID,
+                                             mount_opts, /*umountflags=*/0));
+    ASSERT_NO_FATAL_FAILURE(FuseInit(fd.get()));
+    stop_fd_ = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+    server_ = std::make_unique<ScopedThread>([this, server_fd = fd.release()] {
+      RunFuseServer(server_fd, stop_fd_.get(),
+                    [this](int fd, const fuse_in_header& in) {
+                      absl::MutexLock lock(mu_);
+                      Respond(fd, in);
+                      return true;
+                    });
+    });
+    // Refresh the root directory's attributes so its owner matches uid/gid
+    // even in user namespaces where UID/GID 0 is unmapped.
+    struct stat st = {};
+    ASSERT_THAT(stat(mount_point_.path().c_str(), &st), SyscallSucceeds());
+  }
+
+  // Makes name exist on the server when the next FUSE_CREATE or FUSE_MKNOD
+  // arrives. mode is the type of the file, or 0 to fail that request with
+  // EEXIST without making the file exist. A symbolic link points to target.
+  void CreateByOtherClient(const std::string& name, mode_t mode,
+                           const std::string& target = "") {
+    absl::MutexLock lock(mu_);
+    created_by_others_[name] = {0, mode, kExistingSize, target};
+  }
+
+  // Makes a regular file named name exist on the server.
+  void AddFile(const std::string& name) {
+    absl::MutexLock lock(mu_);
+    nodes_[name] = {next_node_id_++, S_IFREG | 0666, kExistingSize, ""};
+  }
+
+  // Returns the node ID and size of name on the server.
+  std::pair<uint64_t, uint64_t> NodeOf(const std::string& name) {
+    absl::MutexLock lock(mu_);
+    const Node& node = nodes_.at(name);
+    return {node.id, node.size};
+  }
+
+  // Opens name with flags in a child process, under a Landlock domain if
+  // handled_access is not 0. The domain handles handled_access and grants
+  // allowed_access on the mount point. It returns the errno of the open, or 0
+  // if the open succeeds, and the requests that the server records during the
+  // open, in order.
+  std::pair<int, std::vector<Request>> OpenInChild(
+      const std::string& name, int flags, uint64_t handled_access,
+      uint64_t allowed_access = 0) {
+    {
+      absl::MutexLock lock(mu_);
+      requests_.clear();
+    }
+    const std::string path = JoinPath(mount_point_.path(), name);
+    const std::string mount_point = mount_point_.path();
+    const int status =
+        InForkedProcess([&] {
+          if (allowed_access != 0) {
+            ApplyFsPolicy(handled_access, mount_point, allowed_access);
+          } else if (handled_access != 0) {
+            ApplyFsPolicyDenyingAll(handled_access);
+          }
+          const int file_fd = open(path.c_str(), flags, 0644);
+          if (file_fd < 0) {
+            _exit(errno);
+          }
+          close(file_fd);
+          _exit(0);
+        }).ValueOrDie();
+    EXPECT_TRUE(WIFEXITED(status)) << "status " << status;
+    absl::MutexLock lock(mu_);
+    return {WEXITSTATUS(status), requests_};
+  }
+
+  // Returns the access mode, O_TRUNC and O_EXCL of a FUSE_CREATE request.
+  static int CreateFlags(const Request& req) {
+    return static_cast<int>(req.arg & (O_ACCMODE | O_TRUNC | O_EXCL));
+  }
+
+ private:
+  struct Node {
+    uint64_t id;
+    mode_t mode;
+    uint64_t size;
+    std::string target;
+  };
+
+  static std::string RequestName(const fuse_in_header& in, size_t prefix_len) {
+    return std::string(reinterpret_cast<const char*>(&in) +
+                       sizeof(fuse_in_header) + prefix_len);
+  }
+
+  fuse_attr AttrOf(const Node& node) const {
+    return fuse_attr{
+        .ino = node.id,
+        .size = node.size,
+        .mode = node.mode,
+        .nlink = S_ISDIR(node.mode) ? 2U : 1U,
+        .uid = uid_,
+        .gid = gid_,
+    };
+  }
+
+  Node* FindNode(uint64_t id) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    for (auto& [name, node] : nodes_) {
+      if (node.id == id) {
+        return &node;
+      }
+    }
+    return nullptr;
+  }
+
+  // Handles a FUSE_CREATE or FUSE_MKNOD of name. It returns the node of the
+  // new or existing file, or nullptr after it replies with EEXIST.
+  Node* CreateNode(int fd, const fuse_in_header& in, const std::string& name,
+                   bool exclusive) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    const auto other = created_by_others_.find(name);
+    if (other != created_by_others_.end()) {
+      const Node node = other->second;
+      created_by_others_.erase(other);
+      if (node.mode == 0) {
+        FuseRespond(fd, in.unique, nullptr, 0, -EEXIST);
+        return nullptr;
+      }
+      nodes_[name] = {next_node_id_++, node.mode, node.size, node.target};
+    }
+    auto it = nodes_.find(name);
+    if (it == nodes_.end()) {
+      return &(nodes_[name] = {next_node_id_++, S_IFREG | 0666, 0, ""});
+    }
+    if (exclusive || !S_ISREG(it->second.mode)) {
+      FuseRespond(fd, in.unique, nullptr, 0, -EEXIST);
+      return nullptr;
+    }
+    return &it->second;
+  }
+
+  void Respond(int fd, const fuse_in_header& in)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    switch (in.opcode) {
+      case FUSE_LOOKUP: {
+        const auto it = nodes_.find(RequestName(in, 0));
+        fuse_entry_out out = {};
+        if (it != nodes_.end()) {
+          out.nodeid = it->second.id;
+          out.generation = 1;
+          out.attr = AttrOf(it->second);
+        }
+        FuseRespond(fd, in.unique, &out, sizeof(out));
+        return;
+      }
+      case FUSE_CREATE: {
+        if (!support_create_) {
+          FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+          return;
+        }
+        const auto& create_in =
+            *reinterpret_cast<const fuse_create_in*>(&in + 1);
+        requests_.push_back({in.opcode, in.nodeid, create_in.flags});
+        const Node* node =
+            CreateNode(fd, in, RequestName(in, sizeof(fuse_create_in)),
+                       create_in.flags & O_EXCL);
+        if (node == nullptr) {
+          return;
+        }
+        struct {
+          fuse_entry_out entry;
+          fuse_open_out open;
+        } out = {};
+        out.entry = {.nodeid = node->id, .generation = 1};
+        out.entry.attr = AttrOf(*node);
+        out.open = {.fh = 1};
+        FuseRespond(fd, in.unique, &out, sizeof(out));
+        return;
+      }
+      case FUSE_MKNOD: {
+        const auto& mknod_in = *reinterpret_cast<const fuse_mknod_in*>(&in + 1);
+        requests_.push_back({in.opcode, in.nodeid, mknod_in.mode});
+        const Node* node =
+            CreateNode(fd, in, RequestName(in, sizeof(fuse_mknod_in)),
+                       /*exclusive=*/true);
+        if (node == nullptr) {
+          return;
+        }
+        fuse_entry_out out = {.nodeid = node->id, .generation = 1};
+        out.attr = AttrOf(*node);
+        FuseRespond(fd, in.unique, &out, sizeof(out));
+        return;
+      }
+      case FUSE_OPEN: {
+        const auto& open_in = *reinterpret_cast<const fuse_open_in*>(&in + 1);
+        requests_.push_back({in.opcode, in.nodeid, open_in.flags});
+        fuse_open_out out = {.fh = 1};
+        FuseRespond(fd, in.unique, &out, sizeof(out));
+        return;
+      }
+      case FUSE_SETATTR: {
+        const auto& setattr_in =
+            *reinterpret_cast<const fuse_setattr_in*>(&in + 1);
+        Node* node = FindNode(in.nodeid);
+        if (node == nullptr) {
+          ADD_FAILURE() << "SETATTR of unknown node " << in.nodeid;
+          FuseRespond(fd, in.unique, nullptr, 0, -ENOENT);
+          return;
+        }
+        if (setattr_in.valid & FATTR_SIZE) {
+          requests_.push_back({in.opcode, in.nodeid, setattr_in.size});
+          node->size = setattr_in.size;
+        }
+        fuse_attr_out out = {};
+        out.attr = AttrOf(*node);
+        FuseRespond(fd, in.unique, &out, sizeof(out));
+        return;
+      }
+      case FUSE_GETATTR: {
+        fuse_attr_out out = {};
+        if (in.nodeid == FUSE_ROOT_ID) {
+          out.attr = AttrOf({FUSE_ROOT_ID, S_IFDIR | 0777, 0, ""});
+        } else if (const Node* node = FindNode(in.nodeid)) {
+          out.attr = AttrOf(*node);
+        } else {
+          FuseRespond(fd, in.unique, nullptr, 0, -ENOENT);
+          return;
+        }
+        FuseRespond(fd, in.unique, &out, sizeof(out));
+        return;
+      }
+      case FUSE_READLINK: {
+        const Node* node = FindNode(in.nodeid);
+        if (node == nullptr || !S_ISLNK(node->mode)) {
+          FuseRespond(fd, in.unique, nullptr, 0, -EINVAL);
+          return;
+        }
+        FuseRespond(fd, in.unique, node->target.data(), node->target.size());
+        return;
+      }
+      case FUSE_FLUSH:
+      case FUSE_RELEASE:
+        FuseRespond(fd, in.unique);
+        return;
+      default:
+        FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+        return;
+    }
+  }
+
+  const uint32_t uid_ = getuid();
+  const uint32_t gid_ = getgid();
+  bool support_create_ = true;
+  TempPath mount_point_;
+  Cleanup mount_;
+  FileDescriptor stop_fd_;
+  std::unique_ptr<ScopedThread> server_;
+
+  absl::Mutex mu_;
+  uint64_t next_node_id_ ABSL_GUARDED_BY(mu_) = 2;
+  // Files on the server, by name.
+  std::map<std::string, Node> nodes_ ABSL_GUARDED_BY(mu_);
+  // Files that appear on the server at the next FUSE_CREATE or FUSE_MKNOD of
+  // their name.
+  std::map<std::string, Node> created_by_others_ ABSL_GUARDED_BY(mu_);
+  std::vector<Request> requests_ ABSL_GUARDED_BY(mu_);
+};
+
+constexpr int kCreateTrunc = O_WRONLY | O_CREAT | O_TRUNC;
+
+// Without a Landlock domain, FUSE_CREATE has the flags of the open, whether or
+// not the server has the file.
+TEST_F(FuseCreateTest, FlagsWithoutLandlockDomain) {
+  ASSERT_NO_FATAL_FAILURE(StartServer(/*support_create=*/true));
+
+  {
+    SCOPED_TRACE("new file");
+    auto [err, reqs] = OpenInChild("new", kCreateTrunc, 0);
+    EXPECT_EQ(err, 0);
+    ASSERT_FALSE(reqs.empty());
+    EXPECT_EQ(reqs[0].opcode, FUSE_CREATE);
+    EXPECT_EQ(CreateFlags(reqs[0]), O_WRONLY | O_TRUNC);
+  }
+  {
+    SCOPED_TRACE("existing file");
+    CreateByOtherClient("existing", S_IFREG | 0666);
+    auto [err, reqs] = OpenInChild("existing", kCreateTrunc, 0);
+    EXPECT_EQ(err, 0);
+    ASSERT_FALSE(reqs.empty());
+    EXPECT_EQ(reqs[0].opcode, FUSE_CREATE);
+    EXPECT_EQ(CreateFlags(reqs[0]), O_WRONLY | O_TRUNC);
+  }
+}
+
+// Under a Landlock domain, gVisor sends FUSE_CREATE with O_EXCL and without
+// O_TRUNC. If the server then has the file, gVisor opens it with the checks of
+// an existing file. Linux sends the flags of the open.
+TEST_F(FuseCreateTest, FlagsUnderLandlockDomain) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  ASSERT_NO_FATAL_FAILURE(StartServer(/*support_create=*/true));
+
+  // A domain that handles only LANDLOCK_ACCESS_FS_EXECUTE allows the opens.
+  constexpr uint64_t kHandled = LANDLOCK_ACCESS_FS_EXECUTE;
+  {
+    SCOPED_TRACE("new file");
+    auto [err, reqs] = OpenInChild("new", kCreateTrunc, kHandled);
+    EXPECT_EQ(err, 0);
+    ASSERT_FALSE(reqs.empty());
+    EXPECT_EQ(reqs[0].opcode, FUSE_CREATE);
+    if (IsRunningOnGvisor()) {
+      // The new file is not truncated.
+      EXPECT_EQ(reqs.size(), 1u);
+      EXPECT_EQ(CreateFlags(reqs[0]), O_WRONLY | O_EXCL);
+    } else {
+      EXPECT_EQ(CreateFlags(reqs[0]), O_WRONLY | O_TRUNC);
+    }
+  }
+  {
+    SCOPED_TRACE("existing file");
+    CreateByOtherClient("existing", S_IFREG | 0666);
+    auto [err, reqs] = OpenInChild("existing", kCreateTrunc, kHandled);
+    EXPECT_EQ(err, 0);
+    ASSERT_FALSE(reqs.empty());
+    EXPECT_EQ(reqs[0].opcode, FUSE_CREATE);
+    if (IsRunningOnGvisor()) {
+      EXPECT_EQ(CreateFlags(reqs[0]), O_WRONLY | O_EXCL);
+      const auto [id, size] = NodeOf("existing");
+      ASSERT_EQ(reqs.size(), 3u);
+      EXPECT_EQ(reqs[1].opcode, FUSE_SETATTR);
+      EXPECT_EQ(reqs[1].nodeid, id);
+      EXPECT_EQ(reqs[1].arg, 0u);
+      EXPECT_EQ(reqs[2].opcode, FUSE_OPEN);
+      EXPECT_EQ(reqs[2].nodeid, id);
+      EXPECT_EQ(size, 0u);
+    } else {
+      EXPECT_EQ(CreateFlags(reqs[0]), O_WRONLY | O_TRUNC);
+    }
+  }
+  {
+    SCOPED_TRACE("existing file, O_EXCL");
+    CreateByOtherClient("existing_excl", S_IFREG | 0666);
+    auto [err, reqs] =
+        OpenInChild("existing_excl", kCreateTrunc | O_EXCL, kHandled);
+    EXPECT_EQ(err, EEXIST);
+    ASSERT_EQ(reqs.size(), 1u);
+    EXPECT_EQ(reqs[0].opcode, FUSE_CREATE);
+  }
+
+  SKIP_IF(LandlockAbiVersion() < 3);
+
+  // An open that creates a file needs no LANDLOCK_ACCESS_FS_TRUNCATE.
+  {
+    SCOPED_TRACE("new file, TRUNCATE denied");
+    auto [err, reqs] = OpenInChild("new_truncate_denied", kCreateTrunc,
+                                   LANDLOCK_ACCESS_FS_TRUNCATE);
+    EXPECT_EQ(err, 0);
+    ASSERT_FALSE(reqs.empty());
+    EXPECT_EQ(reqs[0].opcode, FUSE_CREATE);
+  }
+}
+
+// On gVisor, under a Landlock domain, a file that the server has when
+// FUSE_CREATE arrives gets the checks of an existing file. Linux sends no
+// O_EXCL in FUSE_CREATE, so the server opens such a file.
+TEST_F(FuseCreateTest, ExistingFileUnderLandlockDomain) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(LandlockAbiVersion() < 3);
+  ASSERT_NO_FATAL_FAILURE(StartServer(/*support_create=*/true));
+
+  constexpr uint64_t kWrite =
+      LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG;
+  {
+    // The target of a symbolic link needs the rights of the open.
+    SCOPED_TRACE("symlink to a file outside the mount point");
+    const TempPath outside = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+    CreateByOtherClient("symlink_outside", S_IFLNK | 0777, outside.path());
+    auto [err, reqs] =
+        OpenInChild("symlink_outside", O_WRONLY | O_CREAT, kWrite, kWrite);
+    EXPECT_EQ(err, EACCES);
+    ASSERT_EQ(reqs.size(), 1u);
+    EXPECT_EQ(CreateFlags(reqs[0]), O_WRONLY | O_EXCL);
+  }
+  {
+    SCOPED_TRACE("symlink to a file inside the mount point");
+    AddFile("inside");
+    CreateByOtherClient("symlink_inside", S_IFLNK | 0777, "inside");
+    auto [err, reqs] =
+        OpenInChild("symlink_inside", O_WRONLY | O_CREAT, kWrite, kWrite);
+    EXPECT_EQ(err, 0);
+    ASSERT_EQ(reqs.size(), 2u);
+    EXPECT_EQ(reqs[0].opcode, FUSE_CREATE);
+    EXPECT_EQ(reqs[1].opcode, FUSE_OPEN);
+    EXPECT_EQ(reqs[1].nodeid, NodeOf("inside").first);
+  }
+  {
+    SCOPED_TRACE("symlink, O_NOFOLLOW");
+    CreateByOtherClient("symlink_nofollow", S_IFLNK | 0777, "inside");
+    auto [err, reqs] = OpenInChild(
+        "symlink_nofollow", O_WRONLY | O_CREAT | O_NOFOLLOW, kWrite, kWrite);
+    EXPECT_EQ(err, ELOOP);
+    EXPECT_EQ(reqs.size(), 1u);
+  }
+  {
+    SCOPED_TRACE("directory");
+    CreateByOtherClient("dir", S_IFDIR | 0777);
+    auto [err, reqs] = OpenInChild("dir", O_WRONLY | O_CREAT, kWrite, kWrite);
+    EXPECT_EQ(err, EISDIR);
+    EXPECT_EQ(reqs.size(), 1u);
+  }
+  {
+    // The server fails FUSE_CREATE with EEXIST, and then has no file.
+    SCOPED_TRACE("file removed after FUSE_CREATE");
+    CreateByOtherClient("removed", 0);
+    auto [err, reqs] =
+        OpenInChild("removed", O_WRONLY | O_CREAT, kWrite, kWrite);
+    EXPECT_EQ(err, ENOENT);
+    EXPECT_EQ(reqs.size(), 1u);
+  }
+  {
+    SCOPED_TRACE("O_TRUNC, TRUNCATE denied");
+    CreateByOtherClient("truncate_denied", S_IFREG | 0666);
+    auto [err, reqs] = OpenInChild("truncate_denied", kCreateTrunc,
+                                   LANDLOCK_ACCESS_FS_TRUNCATE);
+    EXPECT_EQ(err, EACCES);
+    ASSERT_EQ(reqs.size(), 1u);
+    EXPECT_EQ(CreateFlags(reqs[0]), O_WRONLY | O_EXCL);
+    EXPECT_EQ(NodeOf("truncate_denied").second, kExistingSize);
+  }
+  {
+    SCOPED_TRACE("O_TRUNC, TRUNCATE granted");
+    CreateByOtherClient("truncate_granted", S_IFREG | 0666);
+    auto [err, reqs] =
+        OpenInChild("truncate_granted", kCreateTrunc,
+                    LANDLOCK_ACCESS_FS_TRUNCATE, LANDLOCK_ACCESS_FS_TRUNCATE);
+    EXPECT_EQ(err, 0);
+    ASSERT_EQ(reqs.size(), 3u);
+    EXPECT_EQ(reqs[1].opcode, FUSE_SETATTR);
+    EXPECT_EQ(reqs[2].opcode, FUSE_OPEN);
+    EXPECT_EQ(NodeOf("truncate_granted").second, 0u);
+  }
+  {
+    SCOPED_TRACE("O_RDONLY|O_TRUNC, TRUNCATE denied");
+    CreateByOtherClient("rdonly_truncate_denied", S_IFREG | 0666);
+    auto [err, reqs] =
+        OpenInChild("rdonly_truncate_denied", O_RDONLY | O_CREAT | O_TRUNC,
+                    LANDLOCK_ACCESS_FS_TRUNCATE);
+    EXPECT_EQ(err, EACCES);
+    EXPECT_EQ(reqs.size(), 1u);
+    EXPECT_EQ(NodeOf("rdonly_truncate_denied").second, kExistingSize);
+  }
+  {
+    SCOPED_TRACE("no O_TRUNC, TRUNCATE denied");
+    CreateByOtherClient("no_truncate", S_IFREG | 0666);
+    auto [err, reqs] = OpenInChild("no_truncate", O_WRONLY | O_CREAT,
+                                   LANDLOCK_ACCESS_FS_TRUNCATE);
+    EXPECT_EQ(err, 0);
+    ASSERT_EQ(reqs.size(), 2u);
+    EXPECT_EQ(reqs[1].opcode, FUSE_OPEN);
+    EXPECT_EQ(NodeOf("no_truncate").second, kExistingSize);
+  }
+}
+
+// If the server does not support FUSE_CREATE, gVisor creates the file with
+// FUSE_MKNOD, which fails with EEXIST if the server has the file.
+TEST_F(FuseCreateTest, MknodUnderLandlockDomain) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(LandlockAbiVersion() < 3);
+  ASSERT_NO_FATAL_FAILURE(StartServer(/*support_create=*/false));
+
+  {
+    SCOPED_TRACE("new file");
+    auto [err, reqs] =
+        OpenInChild("new", kCreateTrunc, LANDLOCK_ACCESS_FS_TRUNCATE);
+    EXPECT_EQ(err, 0);
+    ASSERT_EQ(reqs.size(), 2u);
+    EXPECT_EQ(reqs[0].opcode, FUSE_MKNOD);
+    EXPECT_EQ(reqs[1].opcode, FUSE_OPEN);
+    EXPECT_EQ(reqs[1].arg & O_TRUNC, 0u);
+  }
+  {
+    SCOPED_TRACE("existing file, TRUNCATE denied");
+    CreateByOtherClient("existing", S_IFREG | 0666);
+    auto [err, reqs] =
+        OpenInChild("existing", kCreateTrunc, LANDLOCK_ACCESS_FS_TRUNCATE);
+    EXPECT_EQ(err, EACCES);
+    ASSERT_EQ(reqs.size(), 1u);
+    EXPECT_EQ(reqs[0].opcode, FUSE_MKNOD);
+    EXPECT_EQ(NodeOf("existing").second, kExistingSize);
+  }
 }
 
 // The parts of <linux/aio_abi.h> used below. The header isn't included since

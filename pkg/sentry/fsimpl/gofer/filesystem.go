@@ -431,17 +431,23 @@ func (fs *filesystem) resolveLocked(ctx context.Context, vfsRP *vfs.ResolvingPat
 
 // doCreateAt checks that creating a file at rp is permitted, then invokes
 // createInRemoteDir (if the parent directory is a real remote directory) or
-// createInSyntheticDir (if the parent directory is synthetic) to do so. The
-// checks end with checkLandlock(parent), which makes the last checks of the
-// creation, such as its Landlock check; if it fails and the name exists,
-// doCreateAt reports EEXIST rather than its error, for every caller. For
-// example, a link onto an existing name fails with EEXIST rather than with
-// the EPERM of the protected-hard-link check.
+// createInSyntheticDir (if the parent directory is synthetic) to do so.
+// check is a non-nil callback that makes operation-specific checks (including
+// the Landlock check): if checkBeforeWrite is true, doCreateAt calls check
+// before checking that the caller may write the parent directory (as link(2)
+// does for its cross-mount, protected-hard-link, and Landlock checks);
+// otherwise doCreateAt calls check after the write-permission check. If a
+// check fails and the name exists, doCreateAt reports EEXIST rather than that
+// error.
 //
 // Preconditions:
 //   - !rp.Done().
 //   - For the final path component in rp, !rp.ShouldFollowSymlink().
-func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir bool, checkLandlock func(parent *dentry) error, createInRemoteDir func(parent *dentry, name string, ds **[]*dentry) (*dentry, error), createInSyntheticDir func(parent *dentry, name string) (*dentry, error)) error {
+//   - check != nil.
+func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir bool, checkBeforeWrite bool, check func(parent *dentry) error, createInRemoteDir func(parent *dentry, name string, ds **[]*dentry) (*dentry, error), createInSyntheticDir func(parent *dentry, name string) (*dentry, error)) error {
+	if check == nil {
+		panic("gofer.filesystem.doCreateAt called with nil check")
+	}
 	var ds *[]*dentry
 	fs.renameMu.RLock()
 	defer fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
@@ -489,41 +495,37 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir
 		}
 	}
 	parent.childrenMu.Unlock()
-	checkExistence := func() error {
-		if child, err := fs.getChildLocked(ctx, parent, name, &ds); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
-			return err
+	// Existence check takes precedence over the checks below.
+	checkExistenceOr := func(err error) error {
+		if child, existenceErr := fs.getChildLocked(ctx, parent, name, &ds); existenceErr != nil && !linuxerr.Equals(linuxerr.ENOENT, existenceErr) {
+			return existenceErr
 		} else if child != nil {
 			return linuxerr.EEXIST
 		}
-		return nil
+		return err
 	}
 
+	if !dir && rp.MustBeDir() {
+		return checkExistenceOr(linuxerr.ENOENT)
+	}
 	mnt := rp.Mount()
 	if err := mnt.CheckBeginWrite(); err != nil {
-		// Existence check takes precedence.
-		if existenceErr := checkExistence(); existenceErr != nil {
-			return existenceErr
-		}
-		return err
+		return checkExistenceOr(err)
 	}
 	defer mnt.EndWrite()
 
+	if checkBeforeWrite {
+		if err := check(parent); err != nil {
+			return checkExistenceOr(err)
+		}
+	}
 	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
-		// Existence check takes precedence.
-		if existenceErr := checkExistence(); existenceErr != nil {
-			return existenceErr
-		}
-		return err
+		return checkExistenceOr(err)
 	}
-	if !dir && rp.MustBeDir() {
-		return linuxerr.ENOENT
-	}
-	if err := checkLandlock(parent); err != nil {
-		// Existence check takes precedence.
-		if existenceErr := checkExistence(); existenceErr != nil {
-			return existenceErr
+	if !checkBeforeWrite {
+		if err := check(parent); err != nil {
+			return checkExistenceOr(err)
 		}
-		return err
 	}
 	if parent.inode.isSynthetic() {
 		if createInSyntheticDir == nil {
@@ -871,22 +873,17 @@ func (fs *filesystem) GetParentDentryAt(ctx context.Context, rp *vfs.ResolvingPa
 
 // LinkAt implements vfs.FilesystemImpl.LinkAt.
 func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.VirtualDentry) error {
-	err := fs.doCreateAt(ctx, rp, false /* dir */, func(parent *dentry) error {
-		// Paths on different mounts fail with EXDEV below, without these
-		// checks.
+	err := fs.doCreateAt(ctx, rp, false /* dir */, true /* checkBeforeWrite */, func(parent *dentry) error {
 		if rp.Mount() != vd.Mount() {
-			return nil
+			return linuxerr.EXDEV
 		}
 		d := vd.Dentry().Impl().(*dentry)
 		mode := linux.FileMode(d.inode.mode.Load())
 		if err := vfs.MayLink(rp.Credentials(), mode, nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load())); err != nil {
 			return err
 		}
-		return rp.CheckLandlockLink(ctx, &parent.vfsd, d.inode.landlockFileType(), d.parent.Load() == parent)
+		return rp.CheckLandlockLink(ctx, &parent.vfsd, &d.vfsd, d.inode.landlockFileType())
 	}, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
-		if rp.Mount() != vd.Mount() {
-			return nil, linuxerr.EXDEV
-		}
 		d := vd.Dentry().Impl().(*dentry)
 		if d.isDir() {
 			return nil, linuxerr.EPERM
@@ -914,7 +911,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 // MkdirAt implements vfs.FilesystemImpl.MkdirAt.
 func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MkdirOptions) error {
 	creds := rp.Credentials()
-	return fs.doCreateAt(ctx, rp, true /* dir */, func(parent *dentry) error {
+	return fs.doCreateAt(ctx, rp, true /* dir */, false /* checkBeforeWrite */, func(parent *dentry) error {
 		return rp.CheckLandlockCreate(ctx, &parent.vfsd, linux.ModeDirectory)
 	}, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
 		// If the parent is a setgid directory, use the parent's GID
@@ -967,7 +964,7 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 
 // MknodAt implements vfs.FilesystemImpl.MknodAt.
 func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MknodOptions) error {
-	return fs.doCreateAt(ctx, rp, false /* dir */, func(parent *dentry) error {
+	return fs.doCreateAt(ctx, rp, false /* dir */, false /* checkBeforeWrite */, func(parent *dentry) error {
 		return rp.CheckLandlockMknod(ctx, &parent.vfsd, &opts)
 	}, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
 		creds := rp.Credentials()
@@ -1554,7 +1551,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		}
 	}
 	creds := rp.Credentials()
-	if err := oldParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+	// Write permission on oldParent is checked after the Landlock check, as
+	// on Linux.
+	if err := oldParent.checkPermissions(creds, vfs.MayExec); err != nil {
 		return err
 	}
 	if oldParent != newParent {
@@ -1610,7 +1609,10 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		// RENAME_EXCHANGE requires that the target file exist.
 		return linuxerr.ENOENT
 	}
-	var replacedType linux.FileMode
+	var (
+		replacedVFSD *vfs.Dentry
+		replacedType linux.FileMode
+	)
 	if replaced != nil {
 		// Exchanging a file with an ancestor directory would disconnect the
 		// latter from the tree, and replacing an ancestor directory would
@@ -1631,13 +1633,20 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 				return linuxerr.ENOTDIR
 			}
 		}
+		replacedVFSD = &replaced.vfsd
 		replacedType = replaced.inode.landlockFileType()
 	}
-	if err := rp.CheckLandlockRename(ctx, &oldParent.vfsd, &newParent.vfsd, renamed.inode.landlockFileType(), replacedType, opts.Flags); err != nil {
+	if err := rp.CheckLandlockRename(ctx, &oldParent.vfsd, &newParent.vfsd, &renamed.vfsd, replacedVFSD, renamed.inode.landlockFileType(), replacedType, opts.Flags); err != nil {
 		return err
 	}
-	if opts.Flags&linux.RENAME_WHITEOUT != 0 {
-		return linuxerr.EINVAL
+	// Renaming a file over itself or over another hard link to the same file
+	// does nothing. This succeeds without write permission on either parent
+	// directory.
+	if (oldParent == newParent && oldName == newName) || (replaced != nil && renamed.inode == replaced.inode) {
+		return nil
+	}
+	if err := oldParent.checkPermissions(creds, vfs.MayWrite); err != nil {
+		return err
 	}
 	if err := oldParent.mayDelete(creds, renamed); err != nil {
 		return err
@@ -1649,16 +1658,14 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 				return err
 			}
 		}
-		if err := newParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+		if err := newParent.checkPermissions(creds, vfs.MayWrite); err != nil {
 			return err
 		}
 	}
-	var replacedVFSD *vfs.Dentry
 	if replaced != nil {
 		if err := newParent.mayDelete(creds, replaced); err != nil {
 			return err
 		}
-		replacedVFSD = &replaced.vfsd
 		if exchange {
 			if oldParent != newParent && replaced.isDir() {
 				// Writability is needed to change replaced's "..".
@@ -1677,14 +1684,17 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		}
 	}
 
-	if oldParent == newParent && oldName == newName {
-		return nil
-	}
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
 	handle, err := vfsObj.PrepareRenameDentry(mntns, &renamed.vfsd, replacedVFSD)
 	if err != nil {
 		return err
+	}
+	// As on Linux, an unsupported flag is reported after permission, target
+	// type, same-file and mount point checks, and before ENOTEMPTY.
+	if opts.Flags&linux.RENAME_WHITEOUT != 0 {
+		vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+		return linuxerr.EINVAL
 	}
 
 	// Update the remote filesystem.
@@ -1840,7 +1850,7 @@ func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
 		return err
 	}
-	err = d.setStat(ctx, rp.Credentials(), &opts, rp.Mount())
+	err = d.setStat(ctx, rp.Credentials(), &opts, rp.Mount(), rp)
 	if err == nil {
 		if ev := vfs.InotifyEventFromStatMask(opts.Stat.Mask); ev != 0 {
 			d.InotifyWithParent(withCheckCachingList(ctx, &ds), ev, 0, vfs.InodeEvent)
@@ -1904,7 +1914,7 @@ func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linu
 
 // SymlinkAt implements vfs.FilesystemImpl.SymlinkAt.
 func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, target string) error {
-	return fs.doCreateAt(ctx, rp, false /* dir */, func(parent *dentry) error {
+	return fs.doCreateAt(ctx, rp, false /* dir */, false /* checkBeforeWrite */, func(parent *dentry) error {
 		return rp.CheckLandlockCreate(ctx, &parent.vfsd, linux.ModeSymlink)
 	}, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
 		child, err := parent.symlink(ctx, name, target, rp.Credentials())
@@ -2054,7 +2064,8 @@ func (fs *filesystem) IsDescendant(vfsroot, vd vfs.VirtualDentry) bool {
 // LandlockCheckedOps implements vfs.LandlockCheckingFilesystemImpl.LandlockCheckedOps.
 func (*filesystem) LandlockCheckedOps() vfs.LandlockOps {
 	return vfs.LandlockOpOpen | vfs.LandlockOpMkdir | vfs.LandlockOpMknod | vfs.LandlockOpSymlink |
-		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
+		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename |
+		vfs.LandlockOpTruncate
 }
 
 // LandlockDetachDeletedOnSave implements

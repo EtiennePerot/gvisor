@@ -3696,6 +3696,21 @@ TEST(ProcTaskNs, AccessOnNsNodeSucceeds) {
   EXPECT_THAT(access("/proc/self/ns/pid", F_OK), SyscallSucceeds());
 }
 
+// Namespace files are immutable: opening one for writing or with O_TRUNC,
+// truncating it, and checking it for write access fail with EPERM, also for a
+// caller that may override file permissions.
+TEST(ProcTaskNs, NsNodeIsImmutable) {
+  const char* const ns = "/proc/self/ns/net";
+  EXPECT_THAT(open(ns, O_WRONLY | O_CLOEXEC), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(open(ns, O_RDWR | O_CLOEXEC), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(open(ns, O_RDONLY | O_TRUNC | O_CLOEXEC),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(truncate(ns, 0), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(access(ns, W_OK), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(access(ns, R_OK), SyscallSucceeds());
+  EXPECT_NO_ERRNO(Open(ns, O_RDONLY));
+}
+
 TEST(ProcSysKernelHostname, Exists) {
   EXPECT_THAT(open("/proc/sys/kernel/hostname", O_RDONLY), SyscallSucceeds());
 }

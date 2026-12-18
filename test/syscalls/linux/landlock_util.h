@@ -18,11 +18,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -33,8 +36,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 
+#include "test/util/multiprocess_util.h"
+#include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 
 namespace gvisor {
@@ -124,6 +130,22 @@ constexpr uint64_t kFsAccessV1 =
     LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
     LANDLOCK_ACCESS_FS_MAKE_SYM;
 
+constexpr uint64_t kFsAccessV2 = kFsAccessV1 | LANDLOCK_ACCESS_FS_REFER;
+constexpr uint64_t kFsAccessV3 = kFsAccessV2 | LANDLOCK_ACCESS_FS_TRUNCATE;
+
+constexpr uint64_t kRefer = LANDLOCK_ACCESS_FS_REFER;
+constexpr uint64_t kTruncate = LANDLOCK_ACCESS_FS_TRUNCATE;
+constexpr uint64_t kReadFile = LANDLOCK_ACCESS_FS_READ_FILE;
+constexpr uint64_t kWriteFile = LANDLOCK_ACCESS_FS_WRITE_FILE;
+constexpr uint64_t kExecute = LANDLOCK_ACCESS_FS_EXECUTE;
+constexpr uint64_t kReadDir = LANDLOCK_ACCESS_FS_READ_DIR;
+constexpr uint64_t kMakeReg = LANDLOCK_ACCESS_FS_MAKE_REG;
+constexpr uint64_t kMakeDir = LANDLOCK_ACCESS_FS_MAKE_DIR;
+constexpr uint64_t kMakeFifo = LANDLOCK_ACCESS_FS_MAKE_FIFO;
+constexpr uint64_t kMakeSock = LANDLOCK_ACCESS_FS_MAKE_SOCK;
+constexpr uint64_t kRemoveFile = LANDLOCK_ACCESS_FS_REMOVE_FILE;
+constexpr uint64_t kRemoveDir = LANDLOCK_ACCESS_FS_REMOVE_DIR;
+
 constexpr uint16_t kAllowedPort = 13370;
 constexpr uint16_t kDeniedPort = 13371;
 
@@ -134,6 +156,117 @@ enum ChildResult {
   kOther = 102,
   kUnsupported = 105,
 };
+
+inline std::string ErrnoName(int e) {
+  if (e < 0) {
+    return "setup failure";
+  }
+  if (e == 0) {
+    return "success";
+  }
+  return strerror(e);
+}
+
+// BindRemountReadOnly makes the bind mount at path read-only. It keeps the
+// nosuid, nodev, noexec and atime flags of the mount, which a user namespace
+// cannot clear on a mount that it does not own. It returns 0 on success and
+// an errno value on failure.
+inline int BindRemountReadOnly(const std::string& path) {
+  struct statvfs st;
+  if (statvfs(path.c_str(), &st) != 0) {
+    return errno;
+  }
+  unsigned long flags = MS_BIND | MS_REMOUNT | MS_RDONLY;
+  if (st.f_flag & ST_NOSUID) {
+    flags |= MS_NOSUID;
+  }
+  if (st.f_flag & ST_NODEV) {
+    flags |= MS_NODEV;
+  }
+  if (st.f_flag & ST_NOEXEC) {
+    flags |= MS_NOEXEC;
+  }
+  if (st.f_flag & ST_NOATIME) {
+    flags |= MS_NOATIME;
+  }
+  if (st.f_flag & ST_NODIRATIME) {
+    flags |= MS_NODIRATIME;
+  }
+  if (st.f_flag & ST_RELATIME) {
+    flags |= MS_RELATIME;
+  }
+  return mount(nullptr, path.c_str(), nullptr, flags, nullptr) == 0 ? 0 : errno;
+}
+
+// WriteProcSelfFile writes data to /proc/self/name. It returns 0 on success
+// and -1 with errno set on failure.
+inline int WriteProcSelfFile(const char* name, const char* data) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/self/%s", name);
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return -1;
+  }
+  const ssize_t len = strlen(data);
+  const ssize_t n = write(fd, data, len);
+  const int err = errno;
+  close(fd);
+  if (n != len) {
+    errno = n < 0 ? err : EIO;
+    return -1;
+  }
+  return 0;
+}
+
+// UnshareMountNamespace moves the calling process to a new mount namespace,
+// in which every mount is private, and to new namespaces of the types in
+// extra_flags. If the process may not create a mount namespace, it first
+// moves to a new user namespace that maps root to its effective user and
+// group IDs, and in which it has every capability, so that it can mount
+// filesystems and override file permissions. It returns 0 on success and -1
+// with errno set on failure.
+inline int UnshareMountNamespace(int extra_flags = 0) {
+  if (unshare(CLONE_NEWNS | extra_flags) != 0) {
+    if (errno != EPERM) {
+      return -1;
+    }
+    char uid_map[32];
+    char gid_map[32];
+    snprintf(uid_map, sizeof(uid_map), "0 %u 1", geteuid());
+    snprintf(gid_map, sizeof(gid_map), "0 %u 1", getegid());
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS | extra_flags) != 0) {
+      return -1;
+    }
+    // A process without CAP_SETGID in the parent user namespace may write
+    // gid_map only after it denies setgroups(2).
+    if (WriteProcSelfFile("uid_map", uid_map) != 0 ||
+        WriteProcSelfFile("setgroups", "deny") != 0 ||
+        WriteProcSelfFile("gid_map", gid_map) != 0) {
+      return -1;
+    }
+  }
+  return mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr);
+}
+
+// CanUnshareMountNamespace returns true if a child process can call
+// UnshareMountNamespace successfully.
+inline bool CanUnshareMountNamespace() {
+  static const bool can = [] {
+    const pid_t pid = fork();
+    if (pid < 0) {
+      return false;
+    }
+    if (pid == 0) {
+      _exit(UnshareMountNamespace() == 0 ? 0 : 1);
+    }
+    int status;
+    if (waitpid(pid, &status, 0) != pid) {
+      return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  }();
+  return can;
+}
 
 inline int LandlockAbiVersion() {
   return landlock_create_ruleset(nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
@@ -195,6 +328,22 @@ inline void EnforceOrDie(int ruleset_fd) {
   }
   close(ruleset_fd);
   MaybeSave();
+}
+
+// InSaveSafeChild runs fn in a forked child process and returns its wait
+// status, like InForkedProcess, but the parent does not save while the child
+// runs. A save in the parent races with the file system calls of the child,
+// which can then fail on FUSE (mkdir(2) of a new directory fails with
+// EEXIST, for example). The child can still save between its calls, as
+// EnforceOrDie does after it enforces a domain, so the calls that follow run
+// on restored state.
+inline PosixErrorOr<int> InSaveSafeChild(const std::function<void()>& fn) {
+  DisableSave ds;
+  return InForkedProcess([&] {
+    // Saves stay disabled in the parent only.
+    ds.reset();
+    fn();
+  });
 }
 
 inline void ApplyFsPolicy(uint64_t handled_access,

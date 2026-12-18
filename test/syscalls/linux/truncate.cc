@@ -17,6 +17,8 @@
 #include <linux/capability.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/eventfd.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -31,6 +33,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "test/syscalls/linux/file_base.h"
 #include "test/util/capability_util.h"
@@ -221,8 +224,7 @@ TEST(TruncateTest, FtruncateWithOpath) {
       GetAbsoluteTestTmpdir(), absl::string_view(), 0555 /* mode */));
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(temp_file.path(), O_PATH));
-  EXPECT_THAT(ftruncate(fd.get(), 0), AnyOf(SyscallFailsWithErrno(EBADF),
-                                            SyscallFailsWithErrno(EINVAL)));
+  EXPECT_THAT(ftruncate(fd.get(), 0), SyscallFailsWithErrno(EBADF));
 }
 
 // ftruncate(2) should succeed as long as the file descriptor is writeable,
@@ -255,6 +257,120 @@ TEST(TruncateTest, FtruncateVirtualTmp) {
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(temp_file, O_RDWR | O_CREAT | O_EXCL, 0));
   EXPECT_THAT(ftruncate(fd.get(), 100), SyscallSucceeds());
+}
+
+// truncate(2) checks the file type (EISDIR, EINVAL), then write permission on
+// the file (EACCES), and only then RLIMIT_FSIZE (SIGXFSZ and EFBIG).
+TEST(TruncateTest, ChecksBeforeFileSizeLimit) {
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(dir.path(), "contents", 0444));
+  const auto rest = [&] {
+    TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+    TEST_PCHECK(signal(SIGXFSZ, SIG_DFL) != SIG_ERR);
+    struct rlimit rl = {100, 100};
+    TEST_CHECK_SUCCESS(setrlimit(RLIMIT_FSIZE, &rl));
+    TEST_CHECK_ERRNO(truncate(dir.path().c_str(), 200), EISDIR);
+    TEST_CHECK_ERRNO(truncate(file.path().c_str(), 200), EACCES);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// On a read-only mount, truncate(2) fails with EROFS after the file type
+// checks (EISDIR, EINVAL) and before RLIMIT_FSIZE.
+TEST(TruncateTest, ReadOnlyMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  for (bool on_tmpfs : {false, true}) {
+    SCOPED_TRACE(on_tmpfs ? "OnTmpfs" : "OnTestTmpdir");
+    const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    const std::string file = JoinPath(dir.path(), "f");
+    const std::string subdir = JoinPath(dir.path(), "d");
+    const std::string fifo = JoinPath(dir.path(), "fifo");
+    const auto rest = [&] {
+      TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+      TEST_CHECK_SUCCESS(mount("", "/", "", MS_REC | MS_PRIVATE, nullptr));
+      if (on_tmpfs) {
+        TEST_CHECK_SUCCESS(
+            mount("tmpfs", dir.path().c_str(), "tmpfs", 0, nullptr));
+      }
+      const int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+      TEST_PCHECK(fd >= 0);
+      TEST_PCHECK(write(fd, "contents", 8) == 8);
+      TEST_CHECK_SUCCESS(close(fd));
+      TEST_CHECK_SUCCESS(mkdir(subdir.c_str(), 0755));
+      TEST_CHECK_SUCCESS(mkfifo(fifo.c_str(), 0644));
+      TEST_CHECK_SUCCESS(mount(dir.path().c_str(), dir.path().c_str(), nullptr,
+                               MS_BIND, nullptr));
+      TEST_CHECK_SUCCESS(mount(nullptr, dir.path().c_str(), nullptr,
+                               MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr));
+      TEST_CHECK_ERRNO(truncate(file.c_str(), 0), EROFS);
+      TEST_CHECK_ERRNO(truncate(subdir.c_str(), 0), EISDIR);
+      TEST_CHECK_ERRNO(truncate(fifo.c_str(), 0), EINVAL);
+      TEST_PCHECK(signal(SIGXFSZ, SIG_DFL) != SIG_ERR);
+      struct rlimit rl = {100, 100};
+      TEST_CHECK_SUCCESS(setrlimit(RLIMIT_FSIZE, &rl));
+      TEST_CHECK_ERRNO(truncate(file.c_str(), 200), EROFS);
+    };
+    EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// On a read-only mount, truncate(2) of a file that the caller may not write
+// fails with EACCES. Linux 6.8 fails with EROFS instead.
+TEST(TruncateTest, ReadOnlyMountAfterWritePermission) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const bool gvisor = IsRunningOnGvisor();
+  for (bool on_tmpfs : {false, true}) {
+    SCOPED_TRACE(on_tmpfs ? "OnTmpfs" : "OnTestTmpdir");
+    const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    const std::string file = JoinPath(dir.path(), "f");
+    const auto rest = [&] {
+      TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+      TEST_CHECK_SUCCESS(mount("", "/", "", MS_REC | MS_PRIVATE, nullptr));
+      if (on_tmpfs) {
+        TEST_CHECK_SUCCESS(
+            mount("tmpfs", dir.path().c_str(), "tmpfs", 0, nullptr));
+      }
+      const int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0444);
+      TEST_PCHECK(fd >= 0);
+      TEST_CHECK_SUCCESS(close(fd));
+      TEST_CHECK_SUCCESS(mount(dir.path().c_str(), dir.path().c_str(), nullptr,
+                               MS_BIND, nullptr));
+      TEST_CHECK_SUCCESS(mount(nullptr, dir.path().c_str(), nullptr,
+                               MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr));
+      TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+      TEST_PCHECK(truncate(file.c_str(), 0) == -1);
+      TEST_PCHECK_MSG(errno == EACCES || (!gvisor && errno == EROFS),
+                      "truncate expected EACCES");
+    };
+    EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// An eventfd is not a regular file, so truncate(2) through /proc/self/fd
+// fails with EINVAL.
+TEST(TruncateTest, EventfdThroughProcSelfFd) {
+  const int efd = eventfd(0, EFD_CLOEXEC);
+  ASSERT_THAT(efd, SyscallSucceeds());
+  const FileDescriptor efd_closer(efd);
+  const std::string path = absl::StrCat("/proc/self/fd/", efd);
+  EXPECT_THAT(truncate(path.c_str(), 0), SyscallFailsWithErrno(EINVAL));
+}
+
+// truncate(2) of a procfs file that the caller may not write fails with
+// EACCES.
+TEST(TruncateTest, ProcfsFileWithoutWritePermission) {
+  const char* const path = "/proc/self/status";
+  struct stat st;
+  ASSERT_THAT(stat(path, &st), SyscallSucceeds());
+  ASSERT_EQ(st.st_mode & 0222, 0);
+  const auto rest = [&] {
+    TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+    TEST_CHECK_ERRNO(truncate(path, 0), EACCES);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
 // NOTE: There are additional truncate(2)/ftruncate(2) tests in mknod.cc

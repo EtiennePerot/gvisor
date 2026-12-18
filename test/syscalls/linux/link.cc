@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <sched.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -594,6 +595,164 @@ TEST(LinkTest, ExistingNewnameIsEexistBeforeProtectedHardlinkEperm) {
           (WEXITSTATUS(status) == 2 || WEXITSTATUS(status) == 3));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << "exit status " << status;
+}
+
+// The protected-hard-link check (EPERM) comes before the check of write
+// permission on the new parent directory (EACCES).
+TEST(LinkTest, ProtectedHardlinkEpermBeforeEacces) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn("/tmp"));
+  ASSERT_THAT(chmod(dir.path().c_str(), 0755), SyscallSucceeds());
+  struct statfs sfs;
+  ASSERT_THAT(statfs(dir.path().c_str(), &sfs), SyscallSucceeds());
+  constexpr int64_t kFuseSuperMagic = 0x65735546;
+  SKIP_IF(static_cast<int64_t>(sfs.f_type) == kFuseSuperMagic);
+  const TempPath src =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  ASSERT_THAT(chmod(src.path().c_str(), 0600), SyscallSucceeds());
+  const std::string writable = JoinPath(dir.path(), "writable");
+  const std::string read_only = JoinPath(dir.path(), "read_only");
+  ASSERT_THAT(mkdir(writable.c_str(), 0777), SyscallSucceeds());
+  ASSERT_THAT(chmod(writable.c_str(), 0777), SyscallSucceeds());
+  ASSERT_THAT(mkdir(read_only.c_str(), 0555), SyscallSucceeds());
+  constexpr uid_t kNobody = 65534;
+
+  const auto rest = [&] {
+    if (syscall(SYS_setresuid, kNobody, kNobody, kNobody) != 0) {
+      _exit(2);
+    }
+    // Skip if the protected-hard-link check does not apply.
+    if (link(src.path().c_str(), JoinPath(writable, "l").c_str()) == 0 ||
+        errno != EPERM) {
+      _exit(3);
+    }
+    TEST_CHECK_ERRNO(link(src.path().c_str(), JoinPath(read_only, "l").c_str()),
+                     EPERM);
+  };
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess(rest));
+  unlink(JoinPath(writable, "l").c_str());
+  SKIP_IF(WIFEXITED(status) &&
+          (WEXITSTATUS(status) == 2 || WEXITSTATUS(status) == 3));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "exit status " << status;
+}
+
+// A new name with a trailing slash fails with ENOENT, or with EEXIST if it
+// exists, before the check of write permission on its parent directory.
+TEST(LinkTest, TrailingSlashBeforeWritePermission) {
+  AutoCapability cap1(CAP_DAC_OVERRIDE, false);
+  AutoCapability cap2(CAP_DAC_READ_SEARCH, false);
+
+  const TempPath a = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(a.path()));
+  const TempPath existing =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(b.path()));
+  ASSERT_THAT(chmod(b.path().c_str(), 0555), SyscallSucceeds());
+  auto restore = Cleanup([&] { chmod(b.path().c_str(), 0755); });
+
+  EXPECT_THAT(link(file.path().c_str(), JoinPath(b.path(), "new/").c_str()),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(link(file.path().c_str(), (existing.path() + "/").c_str()),
+              SyscallFailsWithErrno(EEXIST));
+}
+
+// Across mounts, link(2) checks the new name (search permission on its parent
+// directory, EEXIST, and ENOENT for a trailing slash) and that the mount is
+// writable (EROFS) before it fails with EXDEV, and fails with EXDEV before it
+// checks write permission on the parent directory of the new name (EACCES).
+TEST(LinkTest, CrossMountOrdering) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  enum class Kind {
+    kOntoExisting,
+    kIntoUnsearchableDir,
+    kOntoReadOnlyMount,
+    kIntoReadOnlyDir,
+    kTrailingSlashNewOnReadOnlyMount,
+    kTrailingSlashExistingOnReadOnlyMount,
+  };
+  struct Case {
+    const char* name;
+    Kind kind;
+    int want;
+  };
+  const Case cases[] = {
+      {"OntoExisting", Kind::kOntoExisting, EEXIST},
+      {"IntoUnsearchableDir", Kind::kIntoUnsearchableDir, EACCES},
+      {"OntoReadOnlyMount", Kind::kOntoReadOnlyMount, EROFS},
+      {"IntoReadOnlyDir", Kind::kIntoReadOnlyDir, EXDEV},
+      {"TrailingSlashNewOnReadOnlyMount",
+       Kind::kTrailingSlashNewOnReadOnlyMount, ENOENT},
+      {"TrailingSlashExistingOnReadOnlyMount",
+       Kind::kTrailingSlashExistingOnReadOnlyMount, EEXIST},
+  };
+  for (bool on_tmpfs : {false, true}) {
+    for (const Case& c : cases) {
+      SCOPED_TRACE(absl::StrCat(c.name, on_tmpfs ? "OnTmpfs" : ""));
+      const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+      const std::string src_mnt = JoinPath(root.path(), "src_mnt");
+      const std::string dst_dir = JoinPath(root.path(), "dst");
+      const auto rest = [&] {
+        TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+        TEST_CHECK_SUCCESS(mount("", "/", "", MS_REC | MS_PRIVATE, nullptr));
+        if (on_tmpfs) {
+          TEST_CHECK_SUCCESS(
+              mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr));
+        }
+        TEST_CHECK_SUCCESS(mkdir(src_mnt.c_str(), 0755));
+        TEST_CHECK_SUCCESS(mkdir(dst_dir.c_str(), 0755));
+        TEST_CHECK_SUCCESS(
+            mount("tmpfs", src_mnt.c_str(), "tmpfs", 0, nullptr));
+        const std::string src_file = JoinPath(src_mnt, "f");
+        const std::string dst_existing = JoinPath(dst_dir, "g");
+        for (const std::string& p : {src_file, dst_existing}) {
+          const int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+          TEST_PCHECK(fd >= 0);
+          TEST_CHECK_SUCCESS(close(fd));
+        }
+        std::string from = src_file;
+        std::string to = JoinPath(dst_dir, "l");
+        switch (c.kind) {
+          case Kind::kOntoExisting:
+            to = dst_existing;
+            break;
+          case Kind::kIntoUnsearchableDir:
+            TEST_CHECK_SUCCESS(chmod(dst_dir.c_str(), 0000));
+            TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+            TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_READ_SEARCH, false));
+            break;
+          case Kind::kOntoReadOnlyMount:
+          case Kind::kTrailingSlashNewOnReadOnlyMount:
+          case Kind::kTrailingSlashExistingOnReadOnlyMount:
+            TEST_CHECK_SUCCESS(mount(dst_dir.c_str(), dst_dir.c_str(), nullptr,
+                                     MS_BIND, nullptr));
+            TEST_CHECK_SUCCESS(mount(nullptr, dst_dir.c_str(), nullptr,
+                                     MS_BIND | MS_REMOUNT | MS_RDONLY,
+                                     nullptr));
+            if (c.kind == Kind::kTrailingSlashNewOnReadOnlyMount) {
+              from = dst_existing;
+              to = JoinPath(dst_dir, "new/");
+            } else if (c.kind == Kind::kTrailingSlashExistingOnReadOnlyMount) {
+              from = dst_existing;
+              to = dst_existing + "/";
+            }
+            break;
+          case Kind::kIntoReadOnlyDir:
+            TEST_CHECK_SUCCESS(chmod(dst_dir.c_str(), 0555));
+            TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+            TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_READ_SEARCH, false));
+            break;
+        }
+        _exit(link(from.c_str(), to.c_str()) == 0 ? 0 : errno);
+      };
+      const int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess(rest));
+      chmod(dst_dir.c_str(), 0755);
+      EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == c.want)
+          << "exit status " << status << ", want " << c.want;
+    }
+  }
 }
 
 }  // namespace
