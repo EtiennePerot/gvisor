@@ -1,0 +1,11 @@
+/* The hook runs inside programs that may be built with different toolchains
+ * and dependencies. Export only ioctl so that other symbols in this shared
+ * object, including symbols linked in from dependencies, cannot preempt the
+ * program's symbols. For example, if the hook exports a C++ runtime symbol,
+ * a library in the target process could bind to that symbol and mix two C++
+ * runtimes in the same process.
+ */
+{
+    global: ioctl;
+    local: *;
+};

@@ -19,10 +19,12 @@ cc_binary(
         "sniffer_bridge.cc",
         "sniffer_bridge.h",
     ],
+    additional_linker_inputs = ["ioctl_hook.exports"],
     # Needed to support being used when LD_PRELOAD'd into binaries that are
     # built with a libc library that doesn't support RELR relocations
     # (such as nvidia-smi).
     features = ["-enable_relr"],
+    linkopts = ["-Wl,--version-script=$(execpath ioctl_hook.exports)"],
     linkshared = True,
     deps = [
         ":ioctl_cc_proto",
