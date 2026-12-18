@@ -17,6 +17,7 @@ package bwrap
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -412,6 +413,10 @@ func (c *bwrapConfig) parseUID(args []string, i int) (int, error) {
 		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagUID)
 	}
 	uid, err := strconv.ParseUint(args[i+1], 10, 32)
+	if err == nil && uid == math.MaxUint32 {
+		// Linux reserves the all-ones ID.
+		err = strconv.ErrRange
+	}
 	if err != nil {
 		return i, fmt.Errorf("bwrap: Invalid uid %v: %v", args[i+1], err)
 	}
@@ -425,6 +430,10 @@ func (c *bwrapConfig) parseGID(args []string, i int) (int, error) {
 		return i, fmt.Errorf("bwrap: --%s takes 1 argument", flagGID)
 	}
 	gid, err := strconv.ParseUint(args[i+1], 10, 32)
+	if err == nil && gid == math.MaxUint32 {
+		// Linux reserves the all-ones ID.
+		err = strconv.ErrRange
+	}
 	if err != nil {
 		return i, fmt.Errorf("bwrap: Invalid gid %v: %v", args[i+1], err)
 	}

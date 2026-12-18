@@ -15,12 +15,14 @@
 package sandbox_test
 
 import (
+	"math"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
 
@@ -209,5 +211,236 @@ func TestSpecMountMode(t *testing.T) {
 				t.Errorf("mount options = %v, want it to contain %q", opts, tc.wantOpt)
 			}
 		})
+	}
+}
+
+func TestSpecAsRoot(t *testing.T) {
+	testutil.RunTestsAsRoot(t, "TestSpec", "TestSpecRootIDMappings", "TestSpecRootIDMappingsCallerSlice", "TestSpecIDMappingErrors", "TestSpecIDMappingLimits")
+}
+
+var userNamespace = specs.LinuxNamespace{Type: specs.UserNamespace}
+
+func idMap(containerID, hostID, size uint32) specs.LinuxIDMapping {
+	return specs.LinuxIDMapping{ContainerID: containerID, HostID: hostID, Size: size}
+}
+
+func TestSpecRootIDMappings(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root; TestSpecAsRoot runs it as root")
+	}
+	hostRoot := idMap(0, 0, 1)
+	for _, tc := range []struct {
+		name     string
+		uids     []specs.LinuxIDMapping
+		gids     []specs.LinuxIDMapping
+		hostRoot bool
+		wantUIDs []specs.LinuxIDMapping
+		wantGIDs []specs.LinuxIDMapping
+		wantErr  string
+	}{
+		{
+			name:    "NoMappings",
+			wantErr: "must map container UID 0",
+		},
+		{
+			name:    "RootUnmapped",
+			uids:    []specs.LinuxIDMapping{idMap(1000, 4242, 1)},
+			gids:    []specs.LinuxIDMapping{idMap(1000, 4343, 1)},
+			wantErr: "WithHostRootIDMapping",
+		},
+		{
+			name:    "RootGIDUnmapped",
+			uids:    []specs.LinuxIDMapping{idMap(0, 4242, 1)},
+			gids:    []specs.LinuxIDMapping{idMap(1000, 4343, 1)},
+			wantErr: "must map container GID 0",
+		},
+		{
+			name:     "NoMappingsHostRoot",
+			hostRoot: true,
+			wantUIDs: []specs.LinuxIDMapping{hostRoot},
+			wantGIDs: []specs.LinuxIDMapping{hostRoot},
+		},
+		{
+			name:     "RootUnmappedHostRoot",
+			uids:     []specs.LinuxIDMapping{idMap(1000, 4242, 1)},
+			gids:     []specs.LinuxIDMapping{idMap(1000, 4343, 1)},
+			hostRoot: true,
+			wantUIDs: []specs.LinuxIDMapping{idMap(1000, 4242, 1), hostRoot},
+			wantGIDs: []specs.LinuxIDMapping{idMap(1000, 4343, 1), hostRoot},
+		},
+		{
+			name:     "RootGIDUnmappedHostRoot",
+			uids:     []specs.LinuxIDMapping{idMap(0, 4242, 1)},
+			gids:     []specs.LinuxIDMapping{idMap(1000, 4343, 1)},
+			hostRoot: true,
+			wantUIDs: []specs.LinuxIDMapping{idMap(0, 4242, 1)},
+			wantGIDs: []specs.LinuxIDMapping{idMap(1000, 4343, 1), hostRoot},
+		},
+		{
+			name:     "RootMappedByRange",
+			uids:     []specs.LinuxIDMapping{idMap(0, 100000, 65536)},
+			gids:     []specs.LinuxIDMapping{idMap(0, 100000, 65536)},
+			wantUIDs: []specs.LinuxIDMapping{idMap(0, 100000, 65536)},
+			wantGIDs: []specs.LinuxIDMapping{idMap(0, 100000, 65536)},
+		},
+		{
+			name:     "HostRootMappedBeforeRoot",
+			uids:     []specs.LinuxIDMapping{idMap(1000, 0, 1), idMap(0, 1000, 1)},
+			gids:     []specs.LinuxIDMapping{idMap(1000, 0, 1), idMap(0, 1000, 1)},
+			hostRoot: true,
+			wantUIDs: []specs.LinuxIDMapping{idMap(1000, 0, 1), idMap(0, 1000, 1)},
+			wantGIDs: []specs.LinuxIDMapping{idMap(1000, 0, 1), idMap(0, 1000, 1)},
+		},
+		{
+			name:     "HostRootUIDTaken",
+			uids:     []specs.LinuxIDMapping{idMap(1000, 0, 1)},
+			gids:     []specs.LinuxIDMapping{idMap(0, 4343, 1)},
+			hostRoot: true,
+			wantErr:  "host UID 0 is already mapped",
+		},
+		{
+			name:     "HostRootGIDTakenByRange",
+			uids:     []specs.LinuxIDMapping{idMap(0, 4242, 1)},
+			gids:     []specs.LinuxIDMapping{idMap(1000, 0, 10)},
+			hostRoot: true,
+			wantErr:  "host GID 0 is already mapped",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []sandbox.Option{
+				sandbox.WithNamespaces(userNamespace),
+				sandbox.WithIDMappings(tc.uids, tc.gids),
+			}
+			if tc.hostRoot {
+				opts = append(opts, sandbox.WithHostRootIDMapping())
+			}
+			spec, err := sandbox.DebugSpec(opts...)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("DebugSpec() = %v, want error containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DebugSpec() failed: %v", err)
+			}
+			if !slices.Equal(spec.Linux.UIDMappings, tc.wantUIDs) {
+				t.Errorf("UID mappings = %v, want %v", spec.Linux.UIDMappings, tc.wantUIDs)
+			}
+			if !slices.Equal(spec.Linux.GIDMappings, tc.wantGIDs) {
+				t.Errorf("GID mappings = %v, want %v", spec.Linux.GIDMappings, tc.wantGIDs)
+			}
+		})
+	}
+}
+
+// TestSpecRootIDMappingsCallerSlice checks that adding the host root mapping
+// leaves the caller's mappings unchanged.
+func TestSpecRootIDMappingsCallerSlice(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root; TestSpecAsRoot runs it as root")
+	}
+	uids := make([]specs.LinuxIDMapping, 1, 2)
+	uids[0] = idMap(1000, 4242, 1)
+	gids := make([]specs.LinuxIDMapping, 1, 2)
+	gids[0] = idMap(1000, 4343, 1)
+	if _, err := sandbox.DebugSpec(
+		sandbox.WithNamespaces(userNamespace),
+		sandbox.WithIDMappings(uids, gids),
+		sandbox.WithHostRootIDMapping(),
+	); err != nil {
+		t.Fatalf("DebugSpec() failed: %v", err)
+	}
+	if got := uids[:2][1]; got != (specs.LinuxIDMapping{}) {
+		t.Errorf("caller's UID mappings array was changed: got %v after them", got)
+	}
+	if got := gids[:2][1]; got != (specs.LinuxIDMapping{}) {
+		t.Errorf("caller's GID mappings array was changed: got %v after them", got)
+	}
+}
+
+func TestSpecNonRootIDMappings(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("needs a non-root user")
+	}
+	uids := []specs.LinuxIDMapping{idMap(1000, uint32(os.Geteuid()), 1)}
+	gids := []specs.LinuxIDMapping{idMap(1000, uint32(os.Getegid()), 1)}
+	spec, err := sandbox.DebugSpec(
+		sandbox.WithNamespaces(userNamespace),
+		sandbox.WithIDMappings(uids, gids),
+		sandbox.WithHostRootIDMapping(),
+	)
+	if err != nil {
+		t.Fatalf("DebugSpec() failed: %v", err)
+	}
+	if !slices.Equal(spec.Linux.UIDMappings, uids) || !slices.Equal(spec.Linux.GIDMappings, gids) {
+		t.Errorf("mappings = %v, %v, want %v, %v", spec.Linux.UIDMappings, spec.Linux.GIDMappings, uids, gids)
+	}
+}
+
+// TestSpecIDMappingErrors checks the mapping errors that do not depend on
+// whether the sandbox is created as root.
+func TestSpecIDMappingErrors(t *testing.T) {
+	joined := specs.LinuxNamespace{Type: specs.UserNamespace, Path: "/proc/self/ns/user"}
+	valid := []specs.LinuxIDMapping{idMap(0, uint32(os.Geteuid()), 1)}
+	for _, tc := range []struct {
+		name    string
+		opts    []sandbox.Option
+		wantErr string
+	}{
+		{
+			name:    "MappingsWithoutUserNamespace",
+			opts:    []sandbox.Option{sandbox.WithNamespaces(), sandbox.WithIDMappings(valid, nil)},
+			wantErr: "require a new user namespace",
+		},
+		{
+			// Only the first user namespace counts, as in runsc.
+			name:    "MappingsWithJoinedThenNewUserNamespace",
+			opts:    []sandbox.Option{sandbox.WithNamespaces(joined, userNamespace), sandbox.WithIDMappings(nil, valid)},
+			wantErr: "require a new user namespace",
+		},
+		{
+			name:    "HostRootWithoutUserNamespace",
+			opts:    []sandbox.Option{sandbox.WithNamespaces(), sandbox.WithHostRootIDMapping()},
+			wantErr: "requires a new user namespace",
+		},
+		{
+			name:    "EmptyMapping",
+			opts:    []sandbox.Option{sandbox.WithNamespaces(userNamespace), sandbox.WithIDMappings(valid, []specs.LinuxIDMapping{idMap(0, 0, 0)})},
+			wantErr: "size must be positive",
+		},
+		{
+			name:    "MappingPastLargestID",
+			opts:    []sandbox.Option{sandbox.WithNamespaces(userNamespace), sandbox.WithIDMappings([]specs.LinuxIDMapping{idMap(math.MaxUint32, 0, 1)}, valid)},
+			wantErr: "range extends past UID 4294967294",
+		},
+		{
+			name:    "MappingWrapsAround",
+			opts:    []sandbox.Option{sandbox.WithNamespaces(userNamespace), sandbox.WithIDMappings(valid, []specs.LinuxIDMapping{idMap(0, math.MaxUint32-1, 2)})},
+			wantErr: "range extends past GID 4294967294",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := sandbox.DebugSpec(tc.opts...); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("DebugSpec() = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestSpecIDMappingLimits checks that mappings up to the largest valid ID are
+// accepted.
+func TestSpecIDMappingLimits(t *testing.T) {
+	uids := []specs.LinuxIDMapping{idMap(0, uint32(os.Geteuid()), 1), idMap(math.MaxUint32-1, 100000, 1)}
+	gids := []specs.LinuxIDMapping{idMap(0, 0, math.MaxUint32)}
+	spec, err := sandbox.DebugSpec(
+		sandbox.WithNamespaces(userNamespace),
+		sandbox.WithIDMappings(uids, gids),
+	)
+	if err != nil {
+		t.Fatalf("DebugSpec() failed: %v", err)
+	}
+	if !slices.Equal(spec.Linux.UIDMappings, uids) || !slices.Equal(spec.Linux.GIDMappings, gids) {
+		t.Errorf("mappings = %v, %v, want %v, %v", spec.Linux.UIDMappings, spec.Linux.GIDMappings, uids, gids)
 	}
 }

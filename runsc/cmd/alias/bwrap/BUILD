@@ -33,6 +33,7 @@ go_test(
     srcs = ["bwrap_test.go"],
     embed = [":bwrap"],
     deps = [
+        "//pkg/test/testutil",
         "//runsc/config",
         "//sandboxexec/sandbox",
         "@com_github_google_go_cmp//cmp:go_default_library",

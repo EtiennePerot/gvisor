@@ -16,11 +16,15 @@ package sandbox_test
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
 )
@@ -386,6 +390,9 @@ func TestNoSnapshotStorageError(t *testing.T) {
 	if !strings.Contains(err.Error(), expectedErrSubstr) {
 		t.Errorf("unexpected error: %v, want it to contain %q", err, expectedErrSubstr)
 	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, "state")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("state directory after failed New: stat error = %v, want %v", err, os.ErrNotExist)
+	}
 }
 
 func TestSandboxWorkingDir(t *testing.T) {
@@ -409,6 +416,120 @@ func TestSandboxWorkingDir(t *testing.T) {
 	// Because of relative dir sanitization, it should be /tmp/custom
 	if !strings.Contains(string(data), `cwd": "/tmp/custom"`) {
 		t.Errorf("config.json does not contain custom working directory. got: %s", string(data))
+	}
+}
+
+// TestSandboxConfigFileMode checks that only the owner can read the bundle's
+// config.json, which holds the sandbox's environment.
+func TestSandboxConfigFileMode(t *testing.T) {
+	ctx := context.Background()
+	// Under a restrictive umask, any file would get mode 0600.
+	defer syscall.Umask(syscall.Umask(0))
+
+	sb, err := sandbox.New(ctx, sandbox.WithEnv("SECRET=value"))
+	if err != nil {
+		t.Fatalf("failed to start sandbox: %v", err)
+	}
+	defer sb.Close(ctx)
+
+	configPath := filepath.Join(sb.Bundle(), "config.json")
+	fi, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatalf("failed to stat config.json: %v", err)
+	}
+	if got, want := fi.Mode().Perm(), os.FileMode(0600); got != want {
+		t.Errorf("%s has mode %v, want %v", configPath, got, want)
+	}
+}
+
+// markerStorage returns filesystem snapshot metadata. Before it does, it
+// writes the file at marker.
+type markerStorage struct {
+	sandbox.SnapshotStorage
+	marker string
+}
+
+func (s markerStorage) GetReader(context.Context, sandbox.SnapshotID, sandbox.Asset) (io.ReadCloser, error) {
+	if err := os.WriteFile(s.marker, nil, 0600); err != nil {
+		return nil, err
+	}
+	return io.NopCloser(strings.NewReader(`{"type": "FilesystemSnapshot"}`)), nil
+}
+
+// TestSandboxExistingConfigFile checks that New does not reuse a config.json
+// left in the bundle directory, because a reader of the old file could then
+// read the new one. It also checks that the failed New changes nothing in the
+// bundle directory and keeps the state directory, even one that it made,
+// because other sandboxes can use it.
+func TestSandboxExistingConfigFile(t *testing.T) {
+	ctx := context.Background()
+	runtimeDir := t.TempDir()
+	const id = "existing-config"
+	configPath := filepath.Join(runtimeDir, id, "config.json")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0755); err != nil {
+		t.Fatalf("failed to create bundle directory: %v", err)
+	}
+	const old = "old config"
+	if err := os.WriteFile(configPath, []byte(old), 0644); err != nil {
+		t.Fatalf("failed to write config.json: %v", err)
+	}
+	// New makes the state directory, and then another sandbox writes its
+	// state there while New reads the snapshot.
+	marker := filepath.Join(runtimeDir, "state", "other-sandbox")
+
+	sb, err := sandbox.New(ctx,
+		sandbox.WithRuntimeDir(runtimeDir),
+		sandbox.WithID(id),
+		sandbox.WithEnv("SECRET=value"),
+		sandbox.WithSnapshot(&sandbox.Snapshot{ID: "snapshot", Storage: markerStorage{marker: marker}}),
+	)
+	if err == nil {
+		sb.Close(ctx)
+		t.Fatalf("sandbox.New succeeded with an existing config.json; want error")
+	}
+	if !strings.Contains(err.Error(), "config.json") {
+		t.Fatalf("sandbox.New failed with %v, want a config.json error", err)
+	}
+	got, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("failed to read config.json: %v", err)
+	}
+	if string(got) != old {
+		t.Errorf("config.json = %q after rejected New, want %q", got, old)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, id, "rootfs")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("rootfs directory after rejected New: stat error = %v, want %v", err, os.ErrNotExist)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("state marker missing after rejected New: %v", err)
+	}
+}
+
+// TestSandboxBadIDMappings checks that New rejects invalid ID mappings before
+// it creates any directory.
+func TestSandboxBadIDMappings(t *testing.T) {
+	ctx := context.Background()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	runtimeDir := filepath.Join(t.TempDir(), "runtime")
+
+	bad := []specs.LinuxIDMapping{{ContainerID: 0, HostID: uint32(os.Geteuid()), Size: 0}}
+	sb, err := sandbox.New(ctx,
+		sandbox.WithStateDir(stateDir),
+		sandbox.WithRuntimeDir(runtimeDir),
+		sandbox.WithNamespaces(specs.LinuxNamespace{Type: specs.UserNamespace}),
+		sandbox.WithIDMappings(bad, bad),
+	)
+	if err == nil {
+		sb.Close(ctx)
+		t.Fatalf("sandbox.New succeeded with a mapping of size 0; want error")
+	}
+	if !strings.Contains(err.Error(), "invalid UID mapping") {
+		t.Errorf("sandbox.New error = %v; want error containing %q", err, "invalid UID mapping")
+	}
+	for _, dir := range []string{stateDir, runtimeDir} {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s after rejected mappings: got %v, want %v", dir, err, os.ErrNotExist)
+		}
 	}
 }
 
