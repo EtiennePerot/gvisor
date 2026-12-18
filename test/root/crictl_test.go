@@ -133,6 +133,7 @@ func TestCrictlSanity(t *testing.T) {
 			if err := crictl.StopPodAndContainers(podID, []string{contID}); err != nil {
 				t.Fatalf("stop failed: %v", err)
 			}
+			waitForNoShim(t, podID)
 		})
 	}
 }
@@ -686,7 +687,31 @@ func countShimProcesses(t *testing.T, id string) (int, error) {
 	return len(pids), nil
 }
 
-// TestCrictlOneShim tests that only one shim is created for multiple containers in a pod.
+// waitForNoShim waits until no containerd-shim-runsc-v1 process remains for
+// the given pod ID. The test fails if a shim process remains after the
+// timeout.
+//
+// containerd 2.0 to 2.3 does not send a Shutdown request to a v3 shim after it
+// deletes a container that belongs to a sandbox. The shim must still exit once
+// the pod is removed.
+func waitForNoShim(t *testing.T, podID string) {
+	t.Helper()
+	if err := testutil.Poll(func() error {
+		pids, err := getShimPIDs(podID)
+		if err != nil {
+			return err
+		}
+		if len(pids) != 0 {
+			return fmt.Errorf("shim processes %v still running for pod %s", pids, podID)
+		}
+		return nil
+	}, 30*time.Second); err != nil {
+		t.Errorf("shim not cleaned up after pod removal: %v", err)
+	}
+}
+
+// TestCrictlOneShim tests that only one shim is created for multiple containers
+// in a pod, and that the shim exits after the pod is removed.
 func TestCrictlOneShim(t *testing.T) {
 	// Setup containerd and crictl.
 	crictl, cleanup, err := setup(t, true /* enableGrouping */)
@@ -772,11 +797,72 @@ func TestCrictlOneShim(t *testing.T) {
 
 	// Stop everything.
 	if err := crictl.StopPodAndContainers(podID, []string{contID1, contID2}); err != nil {
-		t.Errorf("failed to stop pod and containers: %v", err)
+		t.Fatalf("failed to stop pod and containers: %v", err)
 	}
+	waitForNoShim(t, podID)
 }
 
-// TestExecWithGrouping tests that exec works correctly with shim grouping.
+// TestPauseFirstShimExit tests that the shim exits after the pod is removed
+// when the pause process exits before the app container.
+func TestPauseFirstShimExit(t *testing.T) {
+	crictl, cleanup, err := setup(t, true /* enableGrouping */)
+	if err != nil {
+		t.Fatalf("failed to setup crictl: %v", err)
+	}
+	defer cleanup()
+
+	if err := crictl.Import("basic/busybox"); err != nil {
+		t.Fatalf("failed to import image: %v", err)
+	}
+
+	sbSpec := Sandbox("pause-first")
+	sbSpecFile, specCleanup, err := testutil.WriteTmpFile("sbSpec", sbSpec)
+	if err != nil {
+		t.Fatalf("failed to write sandbox spec: %v", err)
+	}
+	defer specCleanup()
+
+	podID, err := crictl.RunPod(containerdRuntime, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to run pod: %v", err)
+	}
+
+	contSpec := SimpleSpec("cont1", "basic/busybox", []string{"sleep", "1000"}, nil)
+	contSpecFile, contSpecCleanup, err := testutil.WriteTmpFile("contSpec", contSpec)
+	if err != nil {
+		t.Fatalf("failed to write container spec: %v", err)
+	}
+	defer contSpecCleanup()
+
+	contID, err := crictl.Create(podID, contSpecFile, sbSpecFile)
+	if err != nil {
+		t.Fatalf("failed to create container: %v", err)
+	}
+	if _, err := crictl.Start(contID); err != nil {
+		t.Fatalf("failed to start container: %v", err)
+	}
+
+	// containerd deletes the pause task as soon as the pause process exits.
+	if err := crictl.KillTask(podID, "SIGKILL"); err != nil {
+		t.Fatalf("failed to kill the pause process: %v", err)
+	}
+	if err := testutil.Poll(func() error {
+		if status, err := crictl.ContainerStatusCTR(podID); err == nil {
+			return fmt.Errorf("pause task still present with status %q", status)
+		}
+		return nil
+	}, 30*time.Second); err != nil {
+		t.Fatalf("pause task was not deleted: %v", err)
+	}
+
+	if err := crictl.StopPodAndContainers(podID, []string{contID}); err != nil {
+		t.Fatalf("failed to stop pod and containers: %v", err)
+	}
+	waitForNoShim(t, podID)
+}
+
+// TestExecWithGrouping tests that exec works correctly with shim grouping, and
+// that the shim exits after the pod is removed.
 func TestExecWithGrouping(t *testing.T) {
 	// Setup containerd and crictl.
 	crictl, cleanup, err := setup(t, true /* enableGrouping */)
@@ -866,8 +952,9 @@ func TestExecWithGrouping(t *testing.T) {
 
 	// Stop everything.
 	if err := crictl.StopPodAndContainers(podID, []string{contID1, contID2}); err != nil {
-		t.Errorf("failed to stop pod and containers: %v", err)
+		t.Fatalf("failed to stop pod and containers: %v", err)
 	}
+	waitForNoShim(t, podID)
 }
 
 // runPodStartup is a helper for TestShimGroupingPerformance.

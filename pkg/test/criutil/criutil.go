@@ -415,6 +415,13 @@ func (cc *Crictl) StopPodAndContainers(podID string, contIDs []string) error {
 	return nil
 }
 
+// KillTask sends a signal to the task of the given container or pod sandbox
+// using ctr.
+func (cc *Crictl) KillTask(id, signal string) error {
+	_, err := cc.runCTR("tasks", "kill", "--signal", signal, id)
+	return err
+}
+
 // PauseContainer pauses the container using ctr.
 func (cc *Crictl) PauseContainer(contID string) error {
 	_, err := cc.runCTR("tasks", "pause", contID)
