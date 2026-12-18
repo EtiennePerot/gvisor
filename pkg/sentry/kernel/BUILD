@@ -101,7 +101,7 @@ declare_mutex(
     prefix = "fdTable",
 )
 
-declare_mutex(
+declare_rwmutex(
     name = "fs_context_mutex",
     out = "fs_context_mutex.go",
     package = "kernel",
@@ -436,6 +436,7 @@ go_test(
     size = "small",
     srcs = [
         "fd_table_test.go",
+        "fs_context_test.go",
         "kcov_test.go",
         "kernel_idle_test.go",
         "kernel_restore_test.go",
