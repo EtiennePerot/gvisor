@@ -81,6 +81,57 @@ build:x86_64 --platforms=//tools/bazeldefs:linux_amd64
 build:aarch64 --cpu=aarch64
 build:aarch64 --platforms=//tools/bazeldefs:linux_arm64
 
+# Keep remote connections healthy.
+common:remote --grpc_keepalive_time=10s
+common:remote --experimental_remote_execution_keepalive
+
+# Allow an uncached LLVM source archive to finish downloading.
+common:remote --remote_timeout=120
+
+# Use BuildBuddy for all remote APIs.
+common:remote --bes_results_url=https://app.buildbuddy.io/invocation/
+common:remote --bes_backend=grpcs://remote.buildbuddy.io
+common:remote --experimental_remote_downloader=grpcs://remote.buildbuddy.io
+common:remote --remote_cache=grpcs://remote.buildbuddy.io
+common:remote --remote_executor=grpcs://remote.buildbuddy.io
+
+# Use the Linux execution platform's standard system paths.
+common:remote --action_env=PATH=/bin:/usr/bin
+
+# Minimize network traffic.
+common:remote --remote_cache_compression
+common:remote --experimental_remote_cache_chunking
+
+# Builds cannot use minimal: with it, the files that a build requests are not
+# in bazel-bin, so a person or script that builds a target cannot use its
+# outputs. Tests can: the BuildBuddy invocation page shows their logs, and
+# downloading the outputs of many test runs can fill a coordinator's disk.
+common:remote --remote_download_outputs=toplevel
+test:remote --remote_download_outputs=minimal
+
+# Record remote builds for cache and execution diagnostics.
+common:remote --remote_grpc_log=bazel-remote-grpc.log
+common:remote --execution_log_compact_file=execution_log.binpb.zst
+common:remote --noslim_profile
+common:remote --experimental_profile_include_target_label
+common:remote --experimental_profile_include_primary_output
+
+# Keep remote backends fed; throttling also waits for remote uploads.
+# https://github.com/bazelbuild/bazel/issues/28734
+common:remote --noexperimental_throttle_remote_action_building
+common:remote --jobs=400
+
+# remote selects no executors; remote_<arch> selects the executors'
+# architecture. It makes their Linux toolchains available for remote actions
+# and, since Bazel defaults the target platform to the client host, makes
+# tests target that platform too.
+common:remote_amd64 --config=remote
+common:remote_amd64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_amd64
+test:remote_amd64 --platforms=//tools/bazeldefs:rbe_linux_amd64
+common:remote_arm64 --config=remote
+common:remote_arm64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_arm64
+test:remote_arm64 --platforms=//tools/bazeldefs:rbe_linux_arm64
+
 # Use prebuilt protoc to speed up builds.
 common --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc
 common --incompatible_enable_proto_toolchain_resolution=true

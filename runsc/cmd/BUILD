@@ -128,6 +128,11 @@ go_test(
         "//runsc",  # keep
     ],
     embed = [":cmd"],
+    # TODO: Find why runsc's re-exec into a new user namespace sometimes fails
+    # with EPERM as an unprivileged user on the BuildBuddy executors, then run
+    # these tests unprivileged again. Privileged, they run as root and do not
+    # cover that path.
+    privileged = True,
     deps = [
         "//pkg/abi/linux",
         "//pkg/control/server",

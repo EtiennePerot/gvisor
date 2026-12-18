@@ -1,5 +1,5 @@
 load("//test/runner:defs.bzl", "syscall_test")
-load("//tools:defs.bzl", "more_shards", "most_shards")
+load("//tools:defs.bzl", "more_shards", "most_shards", "test_requirements")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -47,6 +47,8 @@ syscall_test(
 )
 
 syscall_test(
+    # The affinity tests require more than one visible CPU.
+    requirements = test_requirements(cpus = 2),
     test = "//test/syscalls/linux:affinity_test",
 )
 
@@ -614,10 +616,19 @@ syscall_test(
 )
 
 syscall_test(
-    size = "medium",
     add_hostinet = True,
     # Host-network sockets also need descriptors in the sentry.
     args = ["--host-nofile=131072"],
+    # ICMPPortExhaustion opens ICMP sockets until connect fails, up to 65,536.
+    # Netstack takes ICMP identifiers from its ephemeral port range, so the
+    # netstack variants hold 49,536 sockets open, and the sentry uses about
+    # 4.3 KiB for each one: about 210 MiB in all. The default memory of a
+    # medium test VM on the remote executors is about 300 MB, which must also
+    # hold the guest kernel, the test runner and the rest of the sandbox, so
+    # these variants run out of memory. A 384 MiB VM is enough; 1 GiB leaves
+    # headroom, because the executor does not give a test VM more memory after
+    # it runs out (see tools/bazeldefs/exec.bzl).
+    requirements = test_requirements(memory_mib = 1024),
     # Takes too long under gotsan to run.
     tags = ["nogotsan"],
     test = "//test/syscalls/linux:ping_socket_test",

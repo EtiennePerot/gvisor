@@ -12,6 +12,8 @@ go_test(
         "metric_server_test.go",
         "shim_test.go",
     ],
+    # runsc creates namespaces for its sandboxes.
+    privileged = True,
     deps = [
         "//pkg/shim/v1/taskserver:task_server_go_proto",
         "//shim/shimutils",

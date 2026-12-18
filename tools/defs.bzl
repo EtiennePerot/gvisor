@@ -8,9 +8,11 @@ change for Google-internal and bazel-compatible rules.
 load("//tools:arch.bzl", "arch_genrule", "arch_transition_impl")
 load("//tools/bazeldefs:cc.bzl", _cc_binary = "cc_binary", _cc_flags_supplier = "cc_flags_supplier", _cc_grpc_library = "cc_grpc_library", _cc_library = "cc_library", _cc_objcopy = "cc_objcopy", _cc_objdump = "cc_objdump", _cc_proto_library = "cc_proto_library", _cc_readelf = "cc_readelf", _cc_test = "cc_test", _cc_toolchain = "cc_toolchain", _freestanding_executable = "freestanding_executable", _gbenchmark = "gbenchmark", _gbenchmark_internal = "gbenchmark_internal", _grpcpp = "grpcpp", _gtest = "gtest", _kcfi_executable = "kcfi_executable", _linux_headers = "linux_headers", _select_gtest = "select_gtest")
 load("//tools/bazeldefs:defs.bzl", _BuildSettingInfo = "BuildSettingInfo", _COPY_FILE_TOOLCHAINS = "COPY_FILE_TOOLCHAINS", _bool_flag = "bool_flag", _bpf_program = "bpf_program", _build_test = "build_test", _bzl_library = "bzl_library", _copy_file_action = "copy_file_action", _coreutil = "coreutil", _default_net_util = "default_net_util", _expand_template = "expand_template", _more_shards = "more_shards", _most_shards = "most_shards", _proto_library = "proto_library", _select_arch = "select_arch", _select_system = "select_system", _short_path = "short_path", _string_flag = "string_flag", _target_emulator = "target_emulator", _version = "version")
+load("//tools/bazeldefs:exec.bzl", _test_requirements = "test_requirements", _with_test_requirements = "with_test_requirements")
 load("//tools/bazeldefs:go.bzl", _cov_available = "cov_available", _gazelle = "gazelle", _go_binary = "go_binary", _go_binary_nogo_dep = "go_binary_nogo_dep", _go_cov = "go_cov", _go_export = "go_export", _go_grpc_and_proto_libraries = "go_grpc_and_proto_libraries", _go_importpath = "go_importpath", _go_library = "go_library", _go_library_srcs = "go_library_srcs", _go_path = "go_path", _go_proto_library = "go_proto_library", _go_reset_target = "go_reset_target", _go_test = "go_test", _gotsan_flag_values = "gotsan_flag_values", _gotsan_values = "gotsan_values", _select_goarch = "select_goarch", _select_goos = "select_goos")
 load("//tools/bazeldefs:pkg.bzl", _pkg_deb = "pkg_deb", _pkg_tar = "pkg_tar", _tar = "tar")
 load("//tools/bazeldefs:platforms.bzl", _default_platform = "default_platform", _platform_capabilities = "platform_capabilities", _platforms = "platforms", _save_restore_platforms = "save_restore_platforms")
+load("//tools/bazeldefs:py.bzl", _py_test = "py_test")
 load("//tools/bazeldefs:tags.bzl", _go_suffixes = "go_suffixes", _local_test_tags = "local_test_tags")
 load("//tools/go_hostlayout:defs.bzl", "go_host_layout_struct_test")
 load("//tools/go_marshal:defs.bzl", "go_marshal", "marshal_deps", "marshal_test_deps")
@@ -85,6 +87,10 @@ save_restore_platforms = _save_restore_platforms
 
 # Tags.
 local_test_tags = _local_test_tags
+
+# Execution requirements.
+test_requirements = _test_requirements
+with_test_requirements = _with_test_requirements
 
 def freestanding_cc_binary(name, out, features = [], libc_headers = False, visibility = None, **kwargs):
     """Links a C binary without the caller's allocator or sanitizer runtime.
@@ -385,14 +391,18 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
                 **kwargs,
             )
 
-def go_test(name, nogo = True, **kwargs):
+def go_test(name, nogo = True, privileged = False, **kwargs):
     """Wraps the standard go_test.
 
     Args:
       name: the rule name.
       nogo: enable nogo analysis.
+      privileged: the test runs as root on its own kernel. See
+        with_test_requirements.
       **kwargs: standard go_test arguments.
     """
+    if privileged:
+        kwargs = with_test_requirements(kwargs, privileged = True)
     _go_test(
         name = name,
         **kwargs,
@@ -405,6 +415,22 @@ def go_test(name, nogo = True, **kwargs):
             deps = [":" + name],
             tags = ["nogo"],
         )
+
+def py_test(name, privileged = False, **kwargs):
+    """Wraps the standard py_test.
+
+    Args:
+      name: the rule name.
+      privileged: the test runs as root on its own kernel. See
+        with_test_requirements.
+      **kwargs: standard py_test arguments.
+    """
+    if privileged:
+        kwargs = with_test_requirements(kwargs, privileged = True)
+    _py_test(
+        name = name,
+        **kwargs,
+    )
 
 def proto_library(name, srcs, deps = None, has_services = 0, **kwargs):
     """Wraps the standard proto_library.

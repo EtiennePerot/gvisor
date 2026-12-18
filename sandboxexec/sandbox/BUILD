@@ -34,6 +34,8 @@ go_test(
         "storage_test.go",
     ],
     data = ["//:release"],
+    # runsc creates namespaces and cgroups for its sandboxes.
+    privileged = True,
     tags = ["nogotsan"],
     deps = [
         ":sandbox",

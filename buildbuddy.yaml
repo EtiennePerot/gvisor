@@ -1,0 +1,49 @@
+actions:
+  - name: Check production targets (BuildBuddy)
+    arch: amd64
+    triggers: &triggers
+      pull_request:
+        branches:
+          - master
+      push:
+        branches:
+          - master
+    steps:
+      - run: >-
+          bazel query --ignore_dev_dependency --lockfile_mode=off
+          'deps(//:release)' --output=label_kind >/dev/null
+
+  # The coordinator runs Bazel on AMD64. Each action selects its own Linux
+  # execution and target architecture.
+  # https://github.com/aya-rs/bpf-linker/pull/566
+  - &linux_tests
+    name: Linux tests (AMD64 executors)
+    arch: amd64
+    triggers: *triggers
+    # Bazel exhausted its Java heap while analyzing the full graph on 8 GiB.
+    # https://gvisor.buildbuddy.io/invocation/c54be989-1ed5-49fd-a7f1-a2fe9c6da500
+    resource_requests:
+      memory: 16GB
+    env:
+      EXECUTOR_ARCH: amd64
+    steps:
+      - run: bash .github/scripts/ci-bazel.sh test --config=remote_$EXECUTOR_ARCH
+
+  - <<: *linux_tests
+    name: Linux tests (ARM64 executors)
+    env:
+      EXECUTOR_ARCH: arm64
+
+  - name: Nondeterminism check (BuildBuddy)
+    arch: amd64
+    triggers:
+      schedule:
+        crons:
+          - "0 4 * * *"
+    platform_properties:
+      recycle-runner: false
+    steps:
+      # The nightly build uses the same target platform as the AMD64 tests.
+      - run: >-
+          bash .github/scripts/ci-bazel.sh nondeterminism --config=remote_amd64
+          --platforms=//tools/bazeldefs:rbe_linux_amd64 //...

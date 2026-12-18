@@ -1,9 +1,29 @@
 load("//tools:defs.bzl", "bzl_library")
+load(":exec.bzl", "remote_linux_platform")
 
 package(
     default_applicable_licenses = ["//:license"],
     default_visibility = ["//:sandbox"],
     licenses = ["notice"],
+)
+
+[
+    remote_linux_platform(
+        name = "rbe_linux_" + arch,
+        arch = arch,
+        parent = ":linux_" + arch,
+        visibility = ["//visibility:public"],
+    )
+    for arch in [
+        "amd64",
+        "arm64",
+    ]
+]
+
+bzl_library(
+    name = "exec_bzl",
+    srcs = ["exec.bzl"],
+    visibility = ["//visibility:private"],
 )
 
 bzl_library(

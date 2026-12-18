@@ -1,5 +1,5 @@
 load("@rules_python//python:py_library.bzl", "py_library")
-load("@rules_python//python:py_test.bzl", "py_test")
+load("//tools:defs.bzl", "py_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -26,6 +26,8 @@ py_test(
     srcs = ["tests/sandbox_test.py"],
     data = ["//:release"],
     main = "tests/sandbox_test.py",
+    # runsc creates namespaces and cgroups for its sandboxes.
+    privileged = True,
     tags = ["nogotsan"],
     deps = [
         ":sandbox_py",

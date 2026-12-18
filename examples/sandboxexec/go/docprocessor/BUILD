@@ -17,6 +17,8 @@ go_test(
     srcs = ["docprocessor_test.go"],
     data = ["//:release"],
     embed = [":docprocessor"],
+    # runsc creates namespaces and cgroups for its sandboxes.
+    privileged = True,
     tags = ["nogotsan"],
     deps = ["//pkg/test/testutil"],
 )
