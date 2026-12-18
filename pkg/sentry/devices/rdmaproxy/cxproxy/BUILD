@@ -20,6 +20,7 @@ go_library(
         "//pkg/cleanup",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
+        "//pkg/log",
         "//pkg/sentry/devices/rdmaproxy",
         "//pkg/sentry/kernel",
     ],
