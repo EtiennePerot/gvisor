@@ -744,7 +744,7 @@ func TestTPUCompleteRestoreRemappedIOMMUGroups(t *testing.T) {
 		t.Fatalf("vfio.Register failed: %v", err)
 	}
 	for _, g := range []uint32{0, 1} {
-		if _, _, err := vfio.RegisterTPUDevice(&freshVFS, g, g, true); err != nil {
+		if err := vfio.RegisterTPUDevice(&freshVFS, g, g, true); err != nil {
 			t.Fatalf("vfio.RegisterTPUDevice(%d) failed: %v", g, err)
 		}
 	}

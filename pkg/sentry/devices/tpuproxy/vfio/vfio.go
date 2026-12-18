@@ -202,10 +202,18 @@ func Register(vfsObj *vfs.VirtualFilesystem, useDevGofer bool) error {
 }
 
 // RegisterTPUDevice registers a TPU VFIO device for hostGroupNum in vfsObj, or
-// reuses an existing registered device already backed by hostGroupNum (for
-// example, when a subcontainer starts or restarts after a remapped restore).
-// It returns the guest VFIO group number and minor number to expose in devtmpfs.
-func RegisterTPUDevice(vfsObj *vfs.VirtualFilesystem, minor, hostGroupNum uint32, useDevGofer bool) (uint32, uint32, error) {
+// reuses an existing registered device already backed by hostGroupNum.
+func RegisterTPUDevice(vfsObj *vfs.VirtualFilesystem, minor, hostGroupNum uint32, useDevGofer bool) error {
+	_, _, err := RegisterTPUDeviceWithGuest(vfsObj, minor, hostGroupNum, useDevGofer)
+	return err
+}
+
+// RegisterTPUDeviceWithGuest registers a TPU VFIO device for hostGroupNum in
+// vfsObj, or reuses an existing registered device already backed by
+// hostGroupNum (for example, when a subcontainer starts or restarts after a
+// remapped restore). It returns the guest VFIO group number and minor number to
+// expose in devtmpfs.
+func RegisterTPUDeviceWithGuest(vfsObj *vfs.VirtualFilesystem, minor, hostGroupNum uint32, useDevGofer bool) (uint32, uint32, error) {
 	tpuDeviceRegisterMu.Lock()
 	defer tpuDeviceRegisterMu.Unlock()
 

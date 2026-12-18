@@ -45,7 +45,7 @@ func TestRegisterTPUDeviceReusesRemappedDeviceAfterRestore(t *testing.T) {
 	if preMajor1 != preMajor2 {
 		t.Fatalf("GetTPUDeviceMajor() before registration = %d then %d, want equal", preMajor1, preMajor2)
 	}
-	guestNum, guestMinor, err := RegisterTPUDevice(&vfsObj, 0 /* minor */, 0 /* hostGroupNum */, true)
+	guestNum, guestMinor, err := RegisterTPUDeviceWithGuest(&vfsObj, 0 /* minor */, 0 /* hostGroupNum */, true)
 	if err != nil {
 		t.Fatalf("RegisterTPUDevice(0) failed: %v", err)
 	}
@@ -83,7 +83,7 @@ func TestRegisterTPUDeviceReusesRemappedDeviceAfterRestore(t *testing.T) {
 	// Simulate post-restore StartSubcontainer passing target host's /dev/vfio/1
 	// (minor 1). It must reuse existing guest device 0 (minor 0) rather than
 	// registering a duplicate /dev/vfio/1 node.
-	gotGuest, gotMinor, err := RegisterTPUDevice(&vfsObj, 1 /* minor */, 1 /* hostGroupNum */, true)
+	gotGuest, gotMinor, err := RegisterTPUDeviceWithGuest(&vfsObj, 1 /* minor */, 1 /* hostGroupNum */, true)
 	if err != nil {
 		t.Fatalf("post-restore RegisterTPUDevice(1) failed: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestRegisterTPUDeviceReusesSwappedDevicesAfterRestore(t *testing.T) {
 		t.Fatalf("Register failed: %v", err)
 	}
 	for _, g := range []uint32{0, 1} {
-		if _, _, err := RegisterTPUDevice(&vfsObj, g, g, true); err != nil {
+		if err := RegisterTPUDevice(&vfsObj, g, g, true); err != nil {
 			t.Fatalf("RegisterTPUDevice(%d) failed: %v", g, err)
 		}
 	}
@@ -123,7 +123,7 @@ func TestRegisterTPUDeviceReusesSwappedDevicesAfterRestore(t *testing.T) {
 
 	// Restarting a container assigned host group 1 must resolve to guest 0
 	// (minor 0), not guest 1 (which is backed by host group 0).
-	gotGuest, gotMinor, err := RegisterTPUDevice(&vfsObj, 1 /* minor */, 1 /* hostGroupNum */, true)
+	gotGuest, gotMinor, err := RegisterTPUDeviceWithGuest(&vfsObj, 1 /* minor */, 1 /* hostGroupNum */, true)
 	if err != nil {
 		t.Fatalf("post-restore RegisterTPUDevice(1) failed: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestUnmappedDeviceAfterRestoreDoesNotCollideWithRemappedDevice(t *testing.T
 	// Device 0 belonged to an initContainer that exited before checkpoint;
 	// device 1 belonged to the live container.
 	for _, g := range []uint32{0, 1} {
-		if _, _, err := RegisterTPUDevice(&vfsObj, g, g, true); err != nil {
+		if err := RegisterTPUDevice(&vfsObj, g, g, true); err != nil {
 			t.Fatalf("RegisterTPUDevice(%d) failed: %v", g, err)
 		}
 	}
@@ -171,7 +171,7 @@ func TestUnmappedDeviceAfterRestoreDoesNotCollideWithRemappedDevice(t *testing.T
 	if dr == nil || len(dr.OldGroupByNewGroup) != 1 || dr.OldGroupByNewGroup[0] != 1 || dr.NewGroupByOldGroup[1] != 0 {
 		t.Fatalf("CurrentTPUDeviceRemapping() = %+v, want 1<->0 only", dr)
 	}
-	gotGuest, gotMinor, err := RegisterTPUDevice(&vfsObj, 0 /* minor */, 0 /* hostGroupNum */, true)
+	gotGuest, gotMinor, err := RegisterTPUDeviceWithGuest(&vfsObj, 0 /* minor */, 0 /* hostGroupNum */, true)
 	if err != nil {
 		t.Fatalf("post-restore RegisterTPUDevice(0) failed: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestRegisterTPUDeviceRejectsGuestGroupOverwrite(t *testing.T) {
 	if err := Register(&vfsObj, true /* useDevGofer */); err != nil {
 		t.Fatalf("Register failed: %v", err)
 	}
-	if _, _, err := RegisterTPUDevice(&vfsObj, 0 /* minor */, 0 /* hostGroupNum */, true); err != nil {
+	if err := RegisterTPUDevice(&vfsObj, 0 /* minor */, 0 /* hostGroupNum */, true); err != nil {
 		t.Fatalf("RegisterTPUDevice(0) failed: %v", err)
 	}
 	tp := tpuproxyFromVFS(&vfsObj)
@@ -200,7 +200,7 @@ func TestRegisterTPUDeviceRejectsGuestGroupOverwrite(t *testing.T) {
 
 	// A new device with hostGroupNum=0 (and a non-colliding minor 5) must fail
 	// loudly instead of overwriting tpuproxy.devices[0].
-	if _, _, err := RegisterTPUDevice(&vfsObj, 5 /* minor */, 0 /* hostGroupNum */, true); err == nil {
+	if err := RegisterTPUDevice(&vfsObj, 5 /* minor */, 0 /* hostGroupNum */, true); err == nil {
 		t.Fatal("RegisterTPUDevice(minor=5, hostGroupNum=0) succeeded, want guest group conflict error")
 	}
 	if tp.devices[0].hostNum != 1 {
@@ -217,7 +217,7 @@ func TestRegisterTPUDeviceReassignsUnmappedIdleGroup(t *testing.T) {
 		t.Fatalf("Register failed: %v", err)
 	}
 	for _, g := range []uint32{0, 1} {
-		if _, _, err := RegisterTPUDevice(&vfsObj, g, g, true); err != nil {
+		if err := RegisterTPUDevice(&vfsObj, g, g, true); err != nil {
 			t.Fatalf("RegisterTPUDevice(%d) failed: %v", g, err)
 		}
 	}
@@ -239,7 +239,7 @@ func TestRegisterTPUDeviceReassignsUnmappedIdleGroup(t *testing.T) {
 
 	// Explicitly assigning idle host group 0 to a new subcontainer must reuse
 	// and re-enable guest group 0 / minor 0.
-	gotGuest, gotMinor, err := RegisterTPUDevice(&vfsObj, 0 /* minor */, 0 /* hostGroupNum */, true)
+	gotGuest, gotMinor, err := RegisterTPUDeviceWithGuest(&vfsObj, 0 /* minor */, 0 /* hostGroupNum */, true)
 	if err != nil {
 		t.Fatalf("RegisterTPUDevice(0) after unmapped restore failed: %v", err)
 	}

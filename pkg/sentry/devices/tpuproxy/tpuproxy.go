@@ -91,7 +91,7 @@ func RegisterTPUv5Device(vfsObj *vfs.VirtualFilesystem, devPath string, minorNum
 	if err != nil {
 		return "", 0, fmt.Errorf("parsing device path number: %w", err)
 	}
-	guestGroupNum, guestMinor, err := vfio.RegisterTPUDevice(vfsObj, minorNum, uint32(hostGroupNum), true /* useDevGofer */)
+	guestGroupNum, guestMinor, err := vfio.RegisterTPUDeviceWithGuest(vfsObj, minorNum, uint32(hostGroupNum), true /* useDevGofer */)
 	if err != nil {
 		return "", 0, fmt.Errorf("registering TPU driver: %w", err)
 	}
