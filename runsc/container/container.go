@@ -2392,6 +2392,12 @@ func (c *Container) adjustGoferOOMScoreAdj() error {
 // created at the same time and end up setting the wrong oom_score_adj to the
 // sandbox. Use rpc client to synchronize.
 func adjustSandboxOOMScoreAdj(s *sandbox.Sandbox, spec *specs.Spec, rootDir string, destroy bool) error {
+	// A container without an OOM score cannot change the lowest score when it
+	// starts or stops, so avoid scanning all state files in the runsc root.
+	if spec.Process == nil || spec.Process.OOMScoreAdj == nil {
+		return nil
+	}
+
 	// Adjustment can be skipped if the root container is exiting, because it
 	// brings down the entire sandbox.
 	if specutils.IsRootContainer(spec) && destroy {
