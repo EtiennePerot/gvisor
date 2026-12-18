@@ -16,6 +16,7 @@ package fsutil
 
 import (
 	"bytes"
+	"encoding/binary"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -92,17 +93,20 @@ func RenameAt2(oldDirFD int, oldName string, newDirFD int, newName string, flags
 // getdents64(2) syscall. It calls the handleDirent callback for each dirent.
 func ParseDirents(buf []byte, handleDirent DirentHandler) {
 	for len(buf) > 0 {
-		// Interpret the buf populated by unix.Getdents as unix.Dirent.
-		dirent := *(*unix.Dirent)(unsafe.Pointer(&buf[0]))
-
-		// Extract the name from buf, since len(unix.Dirent.Name) == 256 is
-		// incorrect in general. The name is null-terminated.
-		nameBuf := buf[unsafe.Offsetof(dirent.Name):dirent.Reclen]
-		nameLen := bytes.IndexByte(nameBuf, 0)
-		name := string(nameBuf[:nameLen])
+		reclen := binary.NativeEndian.Uint16(buf[unsafe.Offsetof(unix.Dirent{}.Reclen):])
+		dirent := buf[:reclen]
 
 		// Advance buf for the next dirent.
-		buf = buf[dirent.Reclen:]
+		buf = buf[reclen:]
+
+		ino := binary.NativeEndian.Uint64(dirent[unsafe.Offsetof(unix.Dirent{}.Ino):])
+		off := int64(binary.NativeEndian.Uint64(dirent[unsafe.Offsetof(unix.Dirent{}.Off):]))
+		ftype := dirent[unsafe.Offsetof(unix.Dirent{}.Type)]
+
+		// The name is null-terminated.
+		nameBuf := dirent[unsafe.Offsetof(unix.Dirent{}.Name):]
+		nameLen := bytes.IndexByte(nameBuf, 0)
+		name := string(nameBuf[:nameLen])
 
 		// Skip `.` and `..` entries. It is anyways ignored by the client. We also
 		// don't want to leak information about `..`.
@@ -111,6 +115,6 @@ func ParseDirents(buf []byte, handleDirent DirentHandler) {
 		}
 
 		// Deliver results to caller.
-		handleDirent(dirent.Ino, dirent.Off, dirent.Type, name, dirent.Reclen)
+		handleDirent(ino, off, ftype, name, reclen)
 	}
 }
