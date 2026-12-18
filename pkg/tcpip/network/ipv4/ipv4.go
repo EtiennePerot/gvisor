@@ -1669,6 +1669,13 @@ func (e *endpoint) IsInGroup(addr netip.Addr) bool {
 	return e.igmp.isInGroup(addr)
 }
 
+// JoinedGroups implements stack.GroupAddressableEndpoint.
+func (e *endpoint) JoinedGroups() map[netip.Addr]uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.igmp.joinedGroups()
+}
+
 // Stats implements stack.NetworkEndpoint.
 func (e *endpoint) Stats() stack.NetworkEndpointStats {
 	return &e.stats.localStats

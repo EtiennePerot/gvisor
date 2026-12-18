@@ -413,6 +413,10 @@ type GroupAddressableEndpoint interface {
 
 	// IsInGroup returns true if the endpoint is a member of the specified group.
 	IsInGroup(group netip.Addr) bool
+
+	// JoinedGroups returns the groups the endpoint is a member of, each
+	// mapped to the number of times it was joined.
+	JoinedGroups() map[netip.Addr]uint64
 }
 
 // PrimaryEndpointBehavior is an enumeration of an AddressEndpoint's primary
