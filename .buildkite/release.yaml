@@ -50,7 +50,9 @@ steps:
     label: ":ship: Release"
     if: build.branch == "master" || (build.tag != null && build.tag =~ /-staging/)
     commands:
-      # Stamps the binaries below with release-<name>.
+      # In the build of a staging tag, stamps the binaries below with
+      # release-<name>.
+      # In other builds, removes the local tags of the commit.
       - ./.buildkite/scripts/release/tag.sh stage
       - make BAZEL_OPTIONS=--compilation_mode=opt artifacts-all
       - make artifacts-python RELEASE_NAME="$$(date -u +%Y.%m.%d.%H%M%S)"
@@ -58,7 +60,8 @@ steps:
       # `apt update` fails while CDN serves the old `InRelease` with the new
       # `Packages`, so make cache pretty short.
       - (cd repo && gcloud storage cp --recursive --cache-control='public, max-age=45' . gs://gvisor/releases/)
-      # Pushes release-<name> to GitHub.
+      # In the build of a staging tag, pushes release-<name> to GitHub.
+      # In the nightly build, starts the build of the daily release.
       - ./.buildkite/scripts/release/tag.sh publish
       # Pushes the wheel from Artifact Registry to PyPI. Only runs if the rest
       # of the release succeeded. This step does nothing if no wheel was built,
