@@ -849,6 +849,11 @@ func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, op
 			return nil, err
 		}
 	}
+	if opts.CheckReadable {
+		if err := d.checkPermissions(rp.Credentials(), vfs.MayRead); err != nil {
+			return nil, err
+		}
+	}
 	d.IncRef()
 	// Call d.checkCachingLocked() so it can be removed from the cache if needed.
 	ds = appendDentry(ds, d)

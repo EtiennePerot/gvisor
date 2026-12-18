@@ -127,6 +127,11 @@ func (fs *anonFilesystem) GetDentryAt(ctx context.Context, rp *ResolvingPath, op
 	if opts.CheckSearchable {
 		return nil, linuxerr.ENOTDIR
 	}
+	if opts.CheckReadable {
+		if err := GenericCheckPermissions(rp.Credentials(), MayRead, anonFileMode, nil, anonFileUID, anonFileGID); err != nil {
+			return nil, err
+		}
+	}
 	// anonDentry no-ops refcounting.
 	return rp.Start(), nil
 }

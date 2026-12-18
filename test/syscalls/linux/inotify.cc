@@ -14,15 +14,18 @@
 
 #include <fcntl.h>
 #include <libgen.h>
+#include <linux/capability.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -57,6 +60,7 @@
 #include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
@@ -367,6 +371,90 @@ PosixErrorOr<int> InotifyAddWatch(int fd, const std::string& path,
     return PosixError(errno, "inotify_add_watch() failed");
   }
   return wd;
+}
+
+// inotify_add_watch needs read access to the file that it watches, and no
+// other access. For a symlink, that is the target, unless IN_DONT_FOLLOW is
+// set. A failed lookup, such as IN_ONLYDIR on a non-directory, is reported
+// first.
+TEST(Inotify, AddWatchNeedsReadAccess) {
+  AutoCapability dac_override(CAP_DAC_OVERRIDE, false);
+  AutoCapability dac_read_search(CAP_DAC_READ_SEARCH, false);
+  const TempPath readable =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileMode(0400));
+  const TempPath file =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileMode(0200));
+  const TempPath link = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateSymlinkTo(GetAbsoluteTestTmpdir(), file.path()));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK | IN_CLOEXEC));
+
+  EXPECT_THAT(
+      inotify_add_watch(fd.get(), readable.path().c_str(), IN_ALL_EVENTS),
+      SyscallSucceeds());
+  EXPECT_THAT(inotify_add_watch(fd.get(), file.path().c_str(), IN_ALL_EVENTS),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(inotify_add_watch(fd.get(), file.path().c_str(),
+                                IN_ALL_EVENTS | IN_ONLYDIR),
+              SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(inotify_add_watch(fd.get(), link.path().c_str(), IN_ALL_EVENTS),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(inotify_add_watch(fd.get(), link.path().c_str(),
+                                IN_ALL_EVENTS | IN_DONT_FOLLOW),
+              SyscallSucceeds());
+}
+
+// A task cannot watch an anonymous file or a pipe through /proc/self/fd
+// without read access to it.
+TEST(Inotify, AddWatchNeedsReadAccessToAnonymousFile) {
+  // An eventfd is owned by root of the initial user namespace, with mode 0600.
+  FileDescriptor efd(eventfd(0, EFD_CLOEXEC));
+  ASSERT_THAT(efd.get(), SyscallSucceeds());
+  const std::string efd_path = absl::StrCat("/proc/self/fd/", efd.get());
+  // A pipe is on pipefs, which is kernfs-based. It is owned by its creator,
+  // with mode 0600.
+  int pipe_fds[2];
+  ASSERT_THAT(pipe2(pipe_fds, O_CLOEXEC), SyscallSucceeds());
+  const FileDescriptor pipe_read(pipe_fds[0]);
+  const FileDescriptor pipe_write(pipe_fds[1]);
+  const std::string pipe_path = absl::StrCat("/proc/self/fd/", pipe_read.get());
+  const FileDescriptor null_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/null", O_RDONLY | O_CLOEXEC));
+  const std::string null_path = absl::StrCat("/proc/self/fd/", null_fd.get());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK | IN_CLOEXEC));
+
+  if (inotify_add_watch(fd.get(), efd_path.c_str(), IN_ALL_EVENTS) < 0) {
+    // This task already lacks read access to the eventfd, for example as a
+    // non-root user or in a user namespace that does not map root.
+    EXPECT_EQ(errno, EACCES);
+    return;
+  }
+
+  // This task can read the eventfd, so a child drops to an unprivileged user.
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  constexpr int kUnmappedUserExit = 42;
+  const int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    if (syscall(SYS_setresuid, 65534, 65534, 65534) != 0) {
+      // EINVAL means that the user namespace does not map the user.
+      TEST_PCHECK(errno == EINVAL);
+      _exit(kUnmappedUserExit);
+    }
+    // /dev/null is readable by all, so the child can still watch through its
+    // own /proc/self/fd entries.
+    TEST_PCHECK(inotify_add_watch(fd.get(), null_path.c_str(), IN_ALL_EVENTS) >=
+                0);
+    TEST_CHECK(inotify_add_watch(fd.get(), efd_path.c_str(), IN_ALL_EVENTS) ==
+               -1);
+    TEST_PCHECK(errno == EACCES);
+    TEST_CHECK(inotify_add_watch(fd.get(), pipe_path.c_str(), IN_ALL_EVENTS) ==
+               -1);
+    TEST_PCHECK(errno == EACCES);
+  }));
+  if (WIFEXITED(status) && WEXITSTATUS(status) == kUnmappedUserExit) {
+    GTEST_SKIP() << "This user namespace does not map an unprivileged user";
+  }
+  EXPECT_EQ(status, 0);
 }
 
 TEST(Inotify, IllegalSeek) {

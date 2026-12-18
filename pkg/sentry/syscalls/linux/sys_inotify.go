@@ -113,7 +113,11 @@ func InotifyAddWatch(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) 
 		return 0, nil, err
 	}
 	defer tpop.Release(t)
-	d, err := t.Kernel().VFS().GetDentryAt(t, t.Credentials(), &tpop.pop, &vfs.GetDentryOptions{})
+	// "EACCES: Read access to the given file is not permitted."
+	//	-- inotify_add_watch(2)
+	d, err := t.Kernel().VFS().GetDentryAt(t, t.Credentials(), &tpop.pop, &vfs.GetDentryOptions{
+		CheckReadable: true,
+	})
 	if err != nil {
 		return 0, nil, err
 	}

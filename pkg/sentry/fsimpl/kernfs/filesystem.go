@@ -509,6 +509,11 @@ func (fs *Filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, op
 			return nil, err
 		}
 	}
+	if opts.CheckReadable {
+		if err := d.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayRead); err != nil {
+			return nil, err
+		}
+	}
 	vfsd := d.VFSDentry()
 	vfsd.IncRef() // Ownership transferred to caller.
 	return vfsd, nil
