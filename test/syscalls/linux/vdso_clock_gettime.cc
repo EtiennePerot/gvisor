@@ -33,7 +33,6 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/base/attributes.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -170,9 +169,8 @@ void* VDSOFunction(const char* name) {
 
 // Calls the VDSO clock_gettime entry point directly without CFI checks, since
 // the VDSO is built outside the test binary and has no CFI type hash preamble.
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI int CallVDSOClockGettime(
-    int (*fn)(clockid_t, struct timespec*), clockid_t clock,
-    struct timespec* ts) {
+NO_SANITIZE_CFI int CallVDSOClockGettime(int (*fn)(clockid_t, struct timespec*),
+                                         clockid_t clock, struct timespec* ts) {
   return fn(clock, ts);
 }
 

@@ -579,9 +579,7 @@ TEST(ArchPrctlTest, UnpatchSyscallsOnArchSetGS) {
   munmap(page, kPageSize);
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI pid_t CallStub(pid_t (*stub)()) {
-  return stub();
-}
+NO_SANITIZE_CFI pid_t CallStub(pid_t (*stub)()) { return stub(); }
 
 TEST(ArchPrctlTest, UnpatchSyscallsSkipsStaleSites) {
   SKIP_IF(GvisorPlatform() != Platform::kSystrap);

@@ -1796,6 +1796,8 @@ TEST_P(PtraceAttachTest, AttachingConvertsGroupStopToPtraceStop) {
 INSTANTIATE_TEST_SUITE_P(Seize, PtraceAttachTest, ::testing::Bool());
 
 #if defined(__x86_64__)
+NO_SANITIZE_CFI pid_t CallSyscallStub(pid_t (*stub)()) { return stub(); }
+
 using PtracePatchRollbackTest = ::testing::TestWithParam<__ptrace_request>;
 
 TEST_P(PtracePatchRollbackTest, RestoresSyscallPatchOnTracing) {
@@ -1808,7 +1810,7 @@ TEST_P(PtracePatchRollbackTest, RestoresSyscallPatchOnTracing) {
   uint8_t* code = static_cast<uint8_t*>(page) + 16;
   memcpy(code, kSyscallStub, sizeof(kSyscallStub));
   auto syscall_stub = reinterpret_cast<pid_t (*)()>(code);
-  ASSERT_EQ(syscall_stub(), getpid());
+  ASSERT_EQ(CallSyscallStub(syscall_stub), getpid());
   if (GvisorPlatform() == Platform::kSystrap && code[0] != 0xff) {
     GTEST_SKIP() << "Syscall patching is disabled";
   }
@@ -1844,7 +1846,7 @@ TEST_P(PtracePatchRollbackTest, RestoresSyscallPatchOnTracing) {
     }
 
     TEST_CHECK(memcmp(code, kSyscallStub, sizeof(kSyscallStub)) == 0);
-    TEST_CHECK(syscall_stub() == getpid());
+    TEST_CHECK(CallSyscallStub(syscall_stub) == getpid());
     TEST_CHECK(memcmp(code, kSyscallStub, sizeof(kSyscallStub)) == 0);
     if (request == PTRACE_TRACEME) {
       TEST_PCHECK(raise(SIGSTOP) == 0);

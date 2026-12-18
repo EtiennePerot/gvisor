@@ -44,12 +44,21 @@ def _cc_compile_inputs_impl(target, ctx):
         if not f.is_source and f.path.endswith(_CC_SRC_EXTENSIONS)
     ]))
 
+    # Bazel builds this output group only for top-level targets. An executable
+    # that a rule builds through a transition is not one, so merge its inputs.
+    binary = getattr(ctx.rule.attr, "binary", None)
+    for dep in binary if type(binary) == "list" else [binary]:
+        if type(dep) == "Target" and OutputGroupInfo in dep and hasattr(dep[OutputGroupInfo], "cc_compile_inputs"):
+            inputs.append(dep[OutputGroupInfo].cc_compile_inputs)
+
     return [OutputGroupInfo(cc_compile_inputs = depset(transitive = inputs))]
 
 # Propagates over deps so that a generated source belonging to a dependency is
 # built too; headers alone would already be complete at the top-level target.
+# Propagates over binary to reach executables that a rule builds through a
+# transition, which compiles their sources in another configuration.
 cc_compile_inputs = aspect(
     implementation = _cc_compile_inputs_impl,
-    attr_aspects = ["deps"],
+    attr_aspects = ["deps", "binary"],
     toolchains = use_cc_toolchain(),
 )

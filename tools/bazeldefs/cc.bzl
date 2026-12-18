@@ -44,6 +44,39 @@ cc_flags_supplier = rule(
     implementation = _cc_flags_supplier_impl,
 )
 
+_KCFI_COPT = "-fsanitize=kcfi"
+
+def _kcfi_transition_impl(settings, _attr):
+    copts = settings["//command_line_option:copt"]
+    if _KCFI_COPT in copts:
+        return {"//command_line_option:copt": copts}
+    return {"//command_line_option:copt": copts + [_KCFI_COPT]}
+
+# kcfi_transition builds a target with the KCFI sanitizer.
+kcfi_transition = transition(
+    implementation = _kcfi_transition_impl,
+    inputs = ["//command_line_option:copt"],
+    outputs = ["//command_line_option:copt"],
+)
+
+def _kcfi_executable_impl(ctx):
+    [binary] = ctx.attr.binary
+    info = binary[DefaultInfo]
+
+    # Forward the executable at its own path. Scripts find their helper files
+    # relative to their own path.
+    executable = info.files_to_run.executable
+    return [DefaultInfo(files = depset([executable]), runfiles = info.default_runfiles)]
+
+kcfi_executable = rule(
+    implementation = _kcfi_executable_impl,
+    doc = "Exposes an executable built through kcfi_transition, with its runfiles.",
+    attrs = {
+        "binary": attr.label(cfg = kcfi_transition, executable = True, mandatory = True),
+        "_allowlist_function_transition": attr.label(default = transition_allowlist),
+    },
+)
+
 def cc_grpc_library(name, **kwargs):
     _cc_grpc_library(name = name, grpc_only = True, **kwargs)
 

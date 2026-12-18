@@ -180,6 +180,7 @@
 #include <iterator>
 #include <string>
 #include <thread>  // NOLINT: using std::thread::hardware_concurrency().
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -220,6 +221,18 @@ void TestInit(int* argc, char*** argv);
   do {                               \
     if (expr) GTEST_SKIP() << #expr; \
   } while (0)
+
+// NO_SANITIZE_CFI disables the indirect call checks of the Clang CFI and KCFI
+// sanitizers in a function. Use it on functions that make indirect calls to
+// code that is not built with these sanitizers, such as libc, the VDSO, or
+// machine code written to memory.
+#if defined(__clang__) && __clang_major__ >= 16
+#define NO_SANITIZE_CFI __attribute__((no_sanitize("cfi", "kcfi")))
+#elif defined(__clang__)
+#define NO_SANITIZE_CFI __attribute__((no_sanitize("cfi")))
+#else
+#define NO_SANITIZE_CFI
+#endif
 
 // Platform contains platform names.
 namespace Platform {
@@ -543,6 +556,14 @@ SyscallFails() {
 
 namespace internal {
 
+// CallFunction calls f, which is a pointer or reference to a function. f is
+// often a libc function, which has no KCFI type hash.
+template <typename F, typename... Args>
+NO_SANITIZE_CFI auto CallFunction(F const& f, Args&&... args)
+    -> decltype(f(std::forward<Args>(args)...)) {
+  return f(std::forward<Args>(args)...);
+}
+
 template <typename F>
 struct RetryEINTRImpl {
   F const f;
@@ -554,10 +575,23 @@ struct RetryEINTRImpl {
       -> decltype(f(std::forward<Args>(args)...)) {
     while (true) {
       errno = 0;
-      auto const ret = f(std::forward<Args>(args)...);
+      auto const ret = Call(std::forward<Args>(args)...);
       if (ret != -1 || errno != EINTR) {
         return ret;
       }
+    }
+  }
+
+ private:
+  // Call disables the CFI and KCFI checks only when f is a pointer or reference
+  // to a function.
+  template <typename... Args>
+  auto Call(Args&&... args) const -> decltype(f(std::forward<Args>(args)...)) {
+    if constexpr (std::is_function_v<
+                      std::remove_pointer_t<std::remove_reference_t<F>>>) {
+      return CallFunction(f, std::forward<Args>(args)...);
+    } else {
+      return f(std::forward<Args>(args)...);
     }
   }
 };

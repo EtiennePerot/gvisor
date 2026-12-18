@@ -40,7 +40,6 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/base/attributes.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_split.h"
 #include "test/util/cleanup.h"
@@ -687,14 +686,7 @@ TEST_F(MMapTest, MprotectProtNone) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI
-#if defined(__clang__) && !defined(__apple_build_version__) && \
-    __clang_major__ >= 16
-__attribute__((no_sanitize("kcfi")))
-#endif
-uint32_t CallFunc(uint32_t (*func)(void)) {
-  return func();
-}
+NO_SANITIZE_CFI uint32_t CallFunc(uint32_t (*func)(void)) { return func(); }
 
 enum class Access { kRead, kWrite, kExecute };
 
