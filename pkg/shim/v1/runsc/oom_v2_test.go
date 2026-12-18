@@ -481,6 +481,30 @@ func TestWatcherV2NoPublishAfterExit(t *testing.T) {
 	}
 }
 
+// TestWatcherV2Remove verifies that a deleted container is untracked even
+// when its exit was never seen: the shared watch on the sandbox cgroup keeps
+// serving the rest of the pod but no longer publishes for it, and the
+// exit-time check reports nothing for it.
+func TestWatcherV2Remove(t *testing.T) {
+	wt := newWatchTest(t)
+	wt.add(t, testCgroupPath, 1, "c1", "c2")
+
+	wt.w.remove("c1")
+	wt.w.remove("never-added")
+
+	wt.w.mu.Lock()
+	_, inCgroups := wt.w.cgroups["c1"]
+	_, inLastOOM := wt.w.lastOOM["c1"]
+	wt.w.mu.Unlock()
+	if inCgroups || inLastOOM {
+		t.Errorf("remove left state behind: in cgroups = %t, in lastOOM = %t", inCgroups, inLastOOM)
+	}
+	if got := wt.w.isOOM("c1"); got != oomNotKilled {
+		t.Errorf("isOOM() after remove = %v, want %v", got, oomNotKilled)
+	}
+	wt.send(t, 0, 1, "c2")
+}
+
 // fakeWatch is a test replacement for the EventChan watch on one cgroup.
 type fakeWatch struct {
 	events chan cgroupsv2.Event

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -252,15 +253,20 @@ func TestForwardDoesNotPanicOnPublishError(t *testing.T) {
 	}
 }
 
-// fakeOOMPoller reports a fixed OOM verdict per container id.
+// fakeOOMPoller reports a fixed OOM verdict per container id, and records the
+// containers removed from it.
 type fakeOOMPoller struct {
-	status map[string]oomStatus
+	status  map[string]oomStatus
+	removed []string
 }
 
 func (f *fakeOOMPoller) add(string, any) error { return nil }
 func (f *fakeOOMPoller) run(context.Context)   {}
 func (f *fakeOOMPoller) isOOM(id string) oomStatus {
 	return f.status[id]
+}
+func (f *fakeOOMPoller) remove(id string) {
+	f.removed = append(f.removed, id)
 }
 func (f *fakeOOMPoller) Close() error { return nil }
 
@@ -588,6 +594,39 @@ func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 		t.Fatalf("releasing runsc kill of slow: %v", err)
 	}
 	waitExit("slow", "slow")
+}
+
+// TestDeleteRemovesOOMMonitoring verifies that deleting a container stops OOM
+// monitoring for it. With shim grouping the sandbox cgroup, and so the OOM
+// watch on it, outlives the containers of the pod that are deleted before it.
+func TestDeleteRemovesOOMMonitoring(t *testing.T) {
+	dir := t.TempDir()
+	command := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(command, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(runsc): %v", err)
+	}
+	newContainer := func(id string) *Container {
+		// No Rootfs: there is nothing to unmount on delete.
+		init := proc.New(id, &runsccmd.Runsc{Command: command, Root: dir}, stdio.Stdio{})
+		init.Platform = nopPlatform{}
+		return &Container{ID: id, task: init}
+	}
+	poller := &fakeOOMPoller{}
+	s := &runscService{
+		containers: map[string]*Container{
+			"deleted": newContainer("deleted"),
+			"kept":    newContainer("kept"),
+		},
+		oomPoller: poller,
+	}
+
+	if _, err := s.Delete(t.Context(), &task.DeleteRequest{ID: "deleted"}); err != nil {
+		t.Fatalf("Delete(deleted): %v", err)
+	}
+
+	if want := []string{"deleted"}; !slices.Equal(poller.removed, want) {
+		t.Errorf("removed from the OOM poller: %q, want %q", poller.removed, want)
+	}
 }
 
 // TestShimLogWriter verifies how the shim log follows the containers of a
