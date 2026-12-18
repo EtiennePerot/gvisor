@@ -24,8 +24,6 @@ def _deps_check_impl(target, ctx):
             deps.append(dep)
 
     nodes = {}
-    if len(deps) != 0:
-        nodes[target] = deps
 
     # Keep and propagate each dep's providers.
     if hasattr(ctx.rule.attr, "deps"):
@@ -33,11 +31,26 @@ def _deps_check_impl(target, ctx):
             if DepsInfo in dep:
                 nodes.update(dep[DepsInfo].nodes)
 
+    # Follow wrapper rules that delegate to an underlying binary via
+    # `actual_binary`. Attributes with outgoing Starlark transitions are
+    # exposed as a list of Targets even for `attr.label`.
+    if hasattr(ctx.rule.attr, "actual_binary"):
+        actual_binary = ctx.rule.attr.actual_binary
+        actual_binaries = actual_binary if type(actual_binary) == "list" else [actual_binary]
+        for dep in actual_binaries:
+            if type(dep) == "Target" and DepsInfo in dep:
+                original = dep[DepsInfo]
+                nodes.update(original.nodes)
+                deps.extend(original.direct)
+
+    if len(deps) != 0:
+        nodes[target] = deps
+
     return [DepsInfo(direct = deps, nodes = nodes)]
 
 _deps_check = aspect(
     implementation = _deps_check_impl,
-    attr_aspects = ["deps", "target"],
+    attr_aspects = ["deps", "target", "actual_binary"],
 )
 
 def _workspace_of(label):
