@@ -1,5 +1,5 @@
 load("//tools:defs.bzl", "bzl_library", "go_binary", "go_reset_target", "select_goarch", "select_goos")
-load("//tools/nogo:defs.bzl", "nogo_stdlib", "nogo_target")
+load("//tools/nogo:defs.bzl", "nogo_objdump", "nogo_stdlib", "nogo_target")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -31,6 +31,17 @@ go_binary(
 go_reset_target(
     name = "nogo_tool",
     dep = ":nogo",
+    visibility = ["//visibility:public"],
+)
+
+nogo_objdump(
+    name = "objdump",
+)
+
+# As above.
+go_reset_target(
+    name = "objdump_tool",
+    dep = ":objdump",
     visibility = ["//visibility:public"],
 )
 

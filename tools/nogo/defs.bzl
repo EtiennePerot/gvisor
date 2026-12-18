@@ -56,6 +56,39 @@ nogo_target = go_rule(
     },
 )
 
+def _nogo_objdump_impl(ctx):
+    # The Go SDK ships objdump as source only. Build it once here, rather than
+    # having each analysis build it on demand via "go tool objdump".
+    go_ctx = go_context(ctx)
+    out = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.run_shell(
+        inputs = go_ctx.runfiles,
+        outputs = [out],
+        command = """
+set -eu
+export GOCACHE="$PWD/$2.gocache"
+trap 'rm -rf "$GOCACHE"' EXIT
+"$1" build -trimpath -ldflags=-buildid= -o "$2" cmd/objdump
+""",
+        arguments = [go_ctx.go.path, out.path],
+        env = {
+            "CGO_ENABLED": "0",
+            "GO111MODULE": "off",
+            "GOENV": "off",
+            "GOTELEMETRY": "off",
+            "GOTOOLCHAIN": "local",
+        },
+        mnemonic = "GoObjdump",
+        progress_message = "Building objdump",
+        toolchain = None,
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+nogo_objdump = go_rule(
+    rule,
+    implementation = _nogo_objdump_impl,
+)
+
 # NogoStdlibInfo is the set of standard library facts.
 NogoStdlibInfo = provider(
     "information for nogo analysis (standard library facts)",
@@ -122,6 +155,10 @@ nogo_stdlib = go_rule(
             default = "//tools/nogo:nogo_tool",
             cfg = "exec",
         ),
+        "_objdump": attr.label(
+            default = "//tools/nogo:objdump_tool",
+            cfg = "exec",
+        ),
         "_target": attr.label(
             default = "//tools/nogo:target",
             cfg = "target",
@@ -174,13 +211,15 @@ def _nogo_config(ctx, args, deps, attr = None):
     nogo_target_info = ctx.attr._target[NogoTargetInfo]
     go_ctx = go_context(ctx, goos = nogo_target_info.goos, goarch = nogo_target_info.goarch, attr = attr)
     args.add_all(go_ctx.nogo_args)
+    objdump = ctx.files._objdump[0]
     args.add_all([
         "-go=%s" % go_ctx.go.path,
+        "-objdump=%s" % objdump.path,
         "-GOOS=%s" % go_ctx.goos,
         "-GOARCH=%s" % go_ctx.goarch,
         "-tags=%s" % (",".join(go_ctx.gotags)),
     ])
-    inputs = []
+    inputs = [objdump]
     raw_findings = []
     fact_sets = []
     for dep in deps:
@@ -393,6 +432,10 @@ nogo_aspect = go_rule(
     attrs = {
         "_nogo": attr.label(
             default = "//tools/nogo:nogo_tool",
+            cfg = "exec",
+        ),
+        "_objdump": attr.label(
+            default = "//tools/nogo:objdump_tool",
             cfg = "exec",
         ),
         "_target": attr.label(
