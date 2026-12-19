@@ -22,6 +22,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -1411,6 +1412,174 @@ TEST_P(SocketInetLoopbackTest, AcceptedInheritsTCPNoDelay) {
     EXPECT_EQ(get_len, sizeof(get));
     EXPECT_EQ(get, nodelay);
   }
+}
+
+TEST_P(SocketInetLoopbackTest, AcceptedInheritsReceiveBufferSize) {
+  SocketInetTestParam const& param = GetParam();
+  TestAddress const& listener = param.listener;
+  TestAddress const& connector = param.connector;
+
+  // Create and bind the listening socket.
+  const FileDescriptor listen_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(listener.family(), SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage listen_addr = listener.addr;
+  ASSERT_THAT(
+      bind(listen_fd.get(), AsSockAddr(&listen_addr), listener.addr_len),
+      SyscallSucceeds());
+
+  // Set SO_RCVBUF before listen().
+  constexpr int kRcvBufBeforeListen = 64 << 10;
+  ASSERT_THAT(setsockopt(listen_fd.get(), SOL_SOCKET, SO_RCVBUF,
+                         &kRcvBufBeforeListen, sizeof(kRcvBufBeforeListen)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listen_fd.get(), SOMAXCONN), SyscallSucceeds());
+
+  // Get the port bound by the listening socket.
+  socklen_t addrlen = listener.addr_len;
+  ASSERT_THAT(getsockname(listen_fd.get(), AsSockAddr(&listen_addr), &addrlen),
+              SyscallSucceeds());
+  const uint16_t port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener.family(), listen_addr));
+
+  auto check_accepted_inherits = [&](int* out_rcvbuf) {
+    int listen_rcvbuf = -1;
+    socklen_t len = sizeof(listen_rcvbuf);
+    ASSERT_THAT(getsockopt(listen_fd.get(), SOL_SOCKET, SO_RCVBUF,
+                           &listen_rcvbuf, &len),
+                SyscallSucceeds());
+    ASSERT_EQ(len, sizeof(listen_rcvbuf));
+
+    FileDescriptor conn_fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(connector.family(), SOCK_STREAM, IPPROTO_TCP));
+    sockaddr_storage conn_addr = connector.addr;
+    ASSERT_NO_ERRNO(SetAddrPort(connector.family(), &conn_addr, port));
+    ASSERT_THAT(RetryEINTR(connect)(conn_fd.get(), AsSockAddr(&conn_addr),
+                                    connector.addr_len),
+                SyscallSucceeds());
+
+    auto accepted =
+        ASSERT_NO_ERRNO_AND_VALUE(Accept(listen_fd.get(), nullptr, nullptr));
+
+    int accepted_rcvbuf = -1;
+    len = sizeof(accepted_rcvbuf);
+    ASSERT_THAT(getsockopt(accepted.get(), SOL_SOCKET, SO_RCVBUF,
+                           &accepted_rcvbuf, &len),
+                SyscallSucceeds());
+    EXPECT_EQ(len, sizeof(accepted_rcvbuf));
+    EXPECT_EQ(accepted_rcvbuf, listen_rcvbuf);
+    *out_rcvbuf = listen_rcvbuf;
+  };
+
+  int before_rcvbuf = -1;
+  {
+    SCOPED_TRACE("SO_RCVBUF set before listen()");
+    ASSERT_NO_FATAL_FAILURE(check_accepted_inherits(&before_rcvbuf));
+  }
+
+  // Update SO_RCVBUF after listen() to a smaller size derived from the
+  // effective pre-listen buffer so the test still exercises a distinct size on
+  // stacks with a lower SO_RCVBUF ceiling (both Linux and netstack double the
+  // requested value, so before_rcvbuf / 4 halves the effective buffer).
+  int rcvbuf_after_listen = before_rcvbuf / 4;
+  ASSERT_THAT(setsockopt(listen_fd.get(), SOL_SOCKET, SO_RCVBUF,
+                         &rcvbuf_after_listen, sizeof(rcvbuf_after_listen)),
+              SyscallSucceeds());
+  int after_rcvbuf = -1;
+  {
+    SCOPED_TRACE("SO_RCVBUF set after listen()");
+    ASSERT_NO_FATAL_FAILURE(check_accepted_inherits(&after_rcvbuf));
+    EXPECT_NE(after_rcvbuf, before_rcvbuf);
+  }
+}
+
+TEST_P(SocketInetLoopbackTest, AcceptedInheritsReceiveBufferNoAutoTune) {
+  SocketInetTestParam const& param = GetParam();
+  TestAddress const& listener = param.listener;
+  TestAddress const& connector = param.connector;
+
+  // Create and bind the listening socket.
+  const FileDescriptor listen_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(listener.family(), SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage listen_addr = listener.addr;
+  ASSERT_THAT(
+      bind(listen_fd.get(), AsSockAddr(&listen_addr), listener.addr_len),
+      SyscallSucceeds());
+
+  // Set an explicit SO_RCVBUF on the listener to disable receive buffer
+  // auto-tuning for accepted sockets.
+  constexpr int kRcvBuf = 64 << 10;
+  ASSERT_THAT(setsockopt(listen_fd.get(), SOL_SOCKET, SO_RCVBUF, &kRcvBuf,
+                         sizeof(kRcvBuf)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listen_fd.get(), SOMAXCONN), SyscallSucceeds());
+
+  socklen_t addrlen = listener.addr_len;
+  ASSERT_THAT(getsockname(listen_fd.get(), AsSockAddr(&listen_addr), &addrlen),
+              SyscallSucceeds());
+  const uint16_t port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener.family(), listen_addr));
+
+  int listen_rcvbuf = -1;
+  socklen_t len = sizeof(listen_rcvbuf);
+  ASSERT_THAT(
+      getsockopt(listen_fd.get(), SOL_SOCKET, SO_RCVBUF, &listen_rcvbuf, &len),
+      SyscallSucceeds());
+  ASSERT_EQ(len, sizeof(listen_rcvbuf));
+
+  FileDescriptor conn_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(connector.family(), SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage conn_addr = connector.addr;
+  ASSERT_NO_ERRNO(SetAddrPort(connector.family(), &conn_addr, port));
+  ASSERT_THAT(RetryEINTR(connect)(conn_fd.get(), AsSockAddr(&conn_addr),
+                                  connector.addr_len),
+              SyscallSucceeds());
+
+  auto accepted =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listen_fd.get(), nullptr, nullptr));
+
+  int accepted_rcvbuf = -1;
+  len = sizeof(accepted_rcvbuf);
+  ASSERT_THAT(
+      getsockopt(accepted.get(), SOL_SOCKET, SO_RCVBUF, &accepted_rcvbuf, &len),
+      SyscallSucceeds());
+  ASSERT_EQ(len, sizeof(accepted_rcvbuf));
+  ASSERT_EQ(accepted_rcvbuf, listen_rcvbuf);
+
+  // Send several MB to the accepted socket and verify SO_RCVBUF does not grow.
+  constexpr size_t kTransferBytes = 4 << 20;
+  constexpr size_t kChunkBytes = 64 << 10;
+  {
+    const DisableSave ds;
+    ScopedThread sender([&]() {
+      std::vector<char> send_buf(kChunkBytes, 'a');
+      size_t sent = 0;
+      while (sent < kTransferBytes) {
+        size_t to_send = std::min(kChunkBytes, kTransferBytes - sent);
+        ssize_t n =
+            RetryEINTR(send)(conn_fd.get(), send_buf.data(), to_send, 0);
+        ASSERT_THAT(n, SyscallSucceedsWithValue(Gt(0)));
+        sent += static_cast<size_t>(n);
+      }
+    });
+
+    std::vector<char> recv_buf(kChunkBytes);
+    size_t recvd = 0;
+    while (recvd < kTransferBytes) {
+      ssize_t n =
+          RetryEINTR(recv)(accepted.get(), recv_buf.data(), recv_buf.size(), 0);
+      ASSERT_THAT(n, SyscallSucceedsWithValue(Gt(0)));
+      recvd += static_cast<size_t>(n);
+    }
+    sender.Join();
+  }
+
+  accepted_rcvbuf = -1;
+  len = sizeof(accepted_rcvbuf);
+  ASSERT_THAT(
+      getsockopt(accepted.get(), SOL_SOCKET, SO_RCVBUF, &accepted_rcvbuf, &len),
+      SyscallSucceeds());
+  EXPECT_EQ(len, sizeof(accepted_rcvbuf));
+  EXPECT_EQ(accepted_rcvbuf, listen_rcvbuf);
 }
 
 TEST_P(SocketInetLoopbackTest, TCPAcceptAfterReset) {

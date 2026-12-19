@@ -1314,17 +1314,20 @@ func wndFromSpace(space int) int {
 // initialReceiveWindow returns the initial receive window to advertise in the
 // SYN/SYN-ACK.
 func (e *Endpoint) initialReceiveWindow() int {
-	rcvWnd := wndFromSpace(e.receiveBufferAvailable())
+	return e.initialReceiveWindowFor(e.route, e.receiveBufferAvailable(), e.rcvWndScaleForHandshake())
+}
+
+func (e *Endpoint) initialReceiveWindowFor(route *stack.Route, rcvBufAvail, rcvWndScale int) int {
+	rcvWnd := wndFromSpace(rcvBufAvail)
 	if rcvWnd > math.MaxUint16 {
 		rcvWnd = math.MaxUint16
 	}
 
 	// Use the user supplied MSS, if available.
-	routeWnd := InitialCwnd * int(calculateAdvertisedMSS(e.userMSS, e.route)) * 2
+	routeWnd := InitialCwnd * int(calculateAdvertisedMSS(e.userMSS, route)) * 2
 	if rcvWnd > routeWnd {
 		rcvWnd = routeWnd
 	}
-	rcvWndScale := e.rcvWndScaleForHandshake()
 
 	// Round-down the rcvWnd to a multiple of wndScale. This ensures that the
 	// window offered in SYN won't be reduced due to the loss of precision if
@@ -1338,6 +1341,24 @@ func (e *Endpoint) initialReceiveWindow() int {
 	}
 
 	return rcvWnd
+}
+
+// childReceiveBufferSettings returns the receive buffer size and explicit
+// SO_RCVBUF lock state to inherit on newly accepted connections.
+func (e *Endpoint) childReceiveBufferSettings() (rcvBufSize int64, rcvBufLocked bool) {
+	e.rcvQueueMu.Lock()
+	rcvBufSize = e.ops.GetReceiveBufferSize()
+	rcvBufLocked = e.RcvAutoParams.UserDisabled
+	e.rcvQueueMu.Unlock()
+	return rcvBufSize, rcvBufLocked
+}
+
+// synCookieReceiveWindow computes the initial receive window to advertise in a
+// SYN-cookie SYN-ACK. SYN cookies do not negotiate window scaling (WS=-1), so
+// the window is computed unscaled (scale 0) from the listener's current
+// receive buffer size and route MSS to match the child created on the ACK.
+func (e *Endpoint) synCookieReceiveWindow(route *stack.Route) seqnum.Size {
+	return seqnum.Size(e.initialReceiveWindowFor(route, int(e.ops.GetReceiveBufferSize()), 0 /* rcvWndScale */))
 }
 
 // ModerateRecvBuf adjusts the receive buffer and the advertised window
@@ -1913,8 +1934,9 @@ func (e *Endpoint) getSendBufferSize() int {
 //
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
-func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz, oldSz int64) (newSz int64, postSet func()) {
+func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz int64, set func(int64)) {
 	e.LockUser()
+	defer e.UnlockUser()
 
 	sendNonZeroWindowUpdate := false
 	e.rcvQueueMu.Lock()
@@ -1929,9 +1951,16 @@ func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz, oldSz int64) (newSz int64, p
 		rcvBufSz = minSz
 	}
 
+	oldSz := e.ops.GetReceiveBufferSize()
 	availBefore := wndFromSpace(e.receiveBufferAvailableLocked(int(oldSz)))
 	availAfter := wndFromSpace(e.receiveBufferAvailableLocked(int(rcvBufSz)))
 	e.RcvAutoParams.Disabled = true
+	e.RcvAutoParams.UserDisabled = true
+	// Commit the new receive buffer size once under e.mu and e.rcvQueueMu
+	// together with UserDisabled so concurrent handshake processing on a
+	// listening endpoint cannot observe a torn (size, lock) pair or have a
+	// later store revert an intervening resize.
+	set(rcvBufSz)
 
 	// Immediately send an ACK to uncork the sender silly window
 	// syndrome prevetion, when our available space grows above aMSS
@@ -1942,16 +1971,9 @@ func (e *Endpoint) OnSetReceiveBufferSize(rcvBufSz, oldSz int64) (newSz int64, p
 
 	e.rcvQueueMu.Unlock()
 
-	postSet = func() {
-		e.LockUser()
-		defer e.UnlockUser()
-		if e.EndpointState().connected() && sendNonZeroWindowUpdate {
-			e.rcv.nonZeroWindow()
-		}
-
+	if e.EndpointState().connected() && sendNonZeroWindowUpdate {
+		e.rcv.nonZeroWindow()
 	}
-	e.UnlockUser()
-	return rcvBufSz, postSet
 }
 
 // OnSetSendBufferSize implements tcpip.SocketOptionsHandler.OnSetSendBufferSize.
@@ -3325,9 +3347,8 @@ func (e *Endpoint) updateConnDirectionState(state connDirectionState) {
 // receiveBuffer otherwise we use the max permissible receive buffer size to
 // compute the scale.
 func (e *Endpoint) rcvWndScaleForHandshake() int {
-	bufSizeForScale := e.ops.GetReceiveBufferSize()
-
 	e.rcvQueueMu.Lock()
+	bufSizeForScale := e.ops.GetReceiveBufferSize()
 	autoTuningDisabled := e.RcvAutoParams.Disabled
 	e.rcvQueueMu.Unlock()
 	if autoTuningDisabled {

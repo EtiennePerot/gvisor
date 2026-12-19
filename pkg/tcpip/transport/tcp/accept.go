@@ -74,8 +74,10 @@ type listenContext struct {
 	stack    *stack.Stack
 	protocol *protocol
 
-	// rcvWnd is the receive window that is sent by this listening context
-	// in the initial SYN-ACK.
+	// rcvWnd is the receive buffer size used for new endpoints when
+	// listenEP is nil (e.g. tcp.Forwarder). When listenEP is non-nil,
+	// accepted connections and SYN-cookie SYN-ACKs read the listener's
+	// current receive buffer settings directly.
 	rcvWnd seqnum.Size
 
 	// nonce are random bytes that are initialized once when the context
@@ -191,7 +193,24 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 	n.boundNICID = s.pkt.NICID
 	n.route = route
 	n.effectiveNetProtos = []tcpip.NetworkProtocolNumber{s.pkt.NetworkProtocolNumber}
-	n.ops.SetReceiveBufferSize(int64(l.rcvWnd), false /* notify */)
+	if l.listenEP != nil {
+		// Inherit the listener's current receive buffer size so post-Listen()
+		// SO_RCVBUF updates are reflected on newly accepted connections, and
+		// disable auto-tuning only when the listener explicitly locked its
+		// buffer via SO_RCVBUF (not merely because stack-wide tuning was off
+		// when the listener was created).
+		rcvBufSize, rcvBufLocked := l.listenEP.childReceiveBufferSettings()
+
+		n.ops.SetReceiveBufferSize(rcvBufSize, false /* notify */)
+		if rcvBufLocked {
+			n.rcvQueueMu.Lock()
+			n.RcvAutoParams.Disabled = true
+			n.RcvAutoParams.UserDisabled = true
+			n.rcvQueueMu.Unlock()
+		}
+	} else {
+		n.ops.SetReceiveBufferSize(int64(l.rcvWnd), false /* notify */)
+	}
 	n.amss = calculateAdvertisedMSS(n.userMSS, n.route)
 	n.setEndpointState(StateConnecting)
 
@@ -563,7 +582,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			flags:     header.TCPFlagSyn | header.TCPFlagAck,
 			seq:       cookie,
 			ack:       s.sequenceNumber + 1,
-			rcvWnd:    ctx.rcvWnd,
+			rcvWnd:    e.synCookieReceiveWindow(route),
 			df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: e.getExperimentOptionValue(route),
 		}
@@ -697,7 +716,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			ep:                  n,
 			iss:                 iss,
 			ackNum:              irs + 1,
-			rcvWnd:              seqnum.Size(n.initialReceiveWindow()),
+			rcvWnd:              seqnum.Size(n.initialReceiveWindowFor(n.route, n.receiveBufferAvailable(), 0 /* rcvWndScale */)),
 			sndWnd:              s.window,
 			rcvWndScale:         e.rcvWndScaleForHandshake(),
 			sndWndScale:         rcvdSynOptions.WS,

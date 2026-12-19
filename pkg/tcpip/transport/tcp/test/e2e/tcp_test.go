@@ -3233,6 +3233,376 @@ func TestMinReceiveBufferKeepsScaledWindowOpen(t *testing.T) {
 	}
 }
 
+// TestAcceptedEndpointInheritsReceiveBufferAutoTuningDisabled verifies that:
+//   - setting an explicit SO_RCVBUF on a listening socket (before or after
+//     Listen()) inherits both that buffer size and disabled receive buffer
+//     auto-tuning on accepted connections,
+//   - a default (auto-tuned) listener grows accepted receive buffers under the
+//     same traffic loop, and
+//   - a default listener created while stack-wide TCPModerateReceiveBufferOption
+//     was off still honors turning the stack option on before connecting.
+func TestAcceptedEndpointInheritsReceiveBufferAutoTuningDisabled(t *testing.T) {
+	const defaultBufSize = 64 << 10 // 64 KiB -> window scale 1.
+	const raisedBufSize = 4 << 20   // 4 MiB -> window scale 7.
+	const maxBufSize = 32 << 20     // 32 MiB -> window scale 10 when auto-tuned.
+
+	type testCase struct {
+		name               string
+		initialModerate    bool
+		connectModerate    bool
+		preListenBufSize   int64
+		postListenBufSize  int64
+		wantInitialBufSize int64
+		wantWndScale       int
+		wantGrow           bool
+	}
+
+	cases := []testCase{
+		{
+			name:               "ExplicitSO_RCVBUF_PreListen",
+			initialModerate:    true,
+			connectModerate:    true,
+			preListenBufSize:   defaultBufSize,
+			wantInitialBufSize: defaultBufSize,
+			wantWndScale:       tcp.FindWndScale(defaultBufSize),
+			wantGrow:           false,
+		},
+		{
+			name:               "ExplicitSO_RCVBUF_PostListen",
+			initialModerate:    true,
+			connectModerate:    true,
+			postListenBufSize:  raisedBufSize,
+			wantInitialBufSize: raisedBufSize,
+			wantWndScale:       tcp.FindWndScale(raisedBufSize),
+			wantGrow:           false,
+		},
+		{
+			name:               "AutoTunedControl",
+			initialModerate:    true,
+			connectModerate:    true,
+			wantInitialBufSize: defaultBufSize,
+			wantWndScale:       tcp.FindWndScale(maxBufSize),
+			wantGrow:           true,
+		},
+		{
+			name:               "DefaultListenerHonorsLateModerateOption",
+			initialModerate:    false,
+			connectModerate:    true,
+			wantInitialBufSize: defaultBufSize,
+			wantWndScale:       tcp.FindWndScale(maxBufSize),
+			wantGrow:           true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    clock,
+			})
+			defer c.Cleanup()
+
+			delay := tcpip.TCPDelayedACKEnabled(false)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%T(false)): %s", tcp.ProtocolNumber, delay, err)
+			}
+			moderate := tcpip.TCPModerateReceiveBufferOption(tc.initialModerate)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, moderate, tc.initialModerate, err)
+			}
+			opt := tcpip.TCPReceiveBufferSizeRangeOption{
+				Min:     tcp.MinBufferSize,
+				Default: defaultBufSize,
+				Max:     maxBufSize,
+			}
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%#v): %s", tcp.ProtocolNumber, opt, err)
+			}
+
+			var listenerWQ waiter.Queue
+			listener, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &listenerWQ)
+			if err != nil {
+				t.Fatalf("NewEndpoint failed: %v", err)
+			}
+			defer listener.Close()
+
+			if tc.preListenBufSize > 0 {
+				listener.SocketOptions().SetReceiveBufferSize(tc.preListenBufSize, true /* notify */)
+			}
+			if err := listener.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			if err := listener.Listen(10); err != nil {
+				t.Fatalf("Listen failed: %v", err)
+			}
+			if tc.postListenBufSize > 0 {
+				listener.SocketOptions().SetReceiveBufferSize(tc.postListenBufSize, true /* notify */)
+			}
+			if tc.connectModerate != tc.initialModerate {
+				moderate = tcpip.TCPModerateReceiveBufferOption(tc.connectModerate)
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
+					t.Fatalf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, moderate, tc.connectModerate, err)
+				}
+			}
+
+			rep := c.PassiveConnectWithOptions(100, tc.wantWndScale, header.TCPSynOptions{
+				MSS: e2e.DefaultIPv4MSS,
+				TS:  true,
+				WS:  4,
+			}, 0 /* delay */)
+
+			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			listenerWQ.EventRegister(&we)
+			defer listenerWQ.EventUnregister(&we)
+
+			accepted, _, err := listener.Accept(nil)
+			if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+				<-ch
+				accepted, _, err = listener.Accept(nil)
+			}
+			if err != nil {
+				t.Fatalf("Accept failed: %v", err)
+			}
+			defer accepted.Close()
+
+			if got := accepted.SocketOptions().GetReceiveBufferSize(); got != tc.wantInitialBufSize {
+				t.Fatalf("initial accepted receive buffer size = %d, want %d", got, tc.wantInitialBufSize)
+			}
+
+			// Drive multiple full-window rounds across simulated RTTs so
+			// receiver.updateRTT establishes a non-zero RTT and ModerateRecvBuf
+			// can grow the receive buffer when auto-tuning is enabled.
+			// Use a payload that leaves room for the 12-byte TCP timestamp option
+			// inside DefaultMTU.
+			payload := make([]byte, 1024)
+			tsVal := rep.TSVal
+			for round := 0; round < 4; round++ {
+				tsVal++
+				clock.Advance(20 * time.Millisecond)
+				copied := 0
+				for seg := 0; seg < 40; seg++ {
+					rep.SendPacketWithTS(payload, tsVal)
+					ack := rep.VerifyAndReturnACKWithTS(tsVal)
+					ack.Release()
+					var buf bytes.Buffer
+					res, err := accepted.Read(&buf, tcpip.ReadOptions{})
+					if err != nil {
+						t.Fatalf("round %d seg %d: Read failed: %v", round, seg, err)
+					}
+					copied += res.Count
+				}
+				accepted.ModerateRecvBuf(copied)
+				// Drain any window-update ACK emitted when auto-tuning grows the
+				// receive buffer.
+				for v := c.GetPacketNonBlocking(); v != nil; v = c.GetPacketNonBlocking() {
+					v.Release()
+				}
+			}
+
+			got := accepted.SocketOptions().GetReceiveBufferSize()
+			if tc.wantGrow {
+				if got <= tc.wantInitialBufSize {
+					t.Errorf("auto-tuned accepted receive buffer size = %d, want > %d", got, tc.wantInitialBufSize)
+				}
+			} else {
+				if got != tc.wantInitialBufSize {
+					t.Errorf("explicit-SO_RCVBUF accepted receive buffer size grew to %d, want %d", got, tc.wantInitialBufSize)
+				}
+			}
+		})
+	}
+}
+
+// TestSynCookieReceiveWindowTracksListenerBuffer verifies that SYN-cookie
+// SYN-ACKs and their accepted children compute the initial receive window
+// unscaled (scale 0) from the listener's live buffer size, both after a
+// post-Listen() SO_RCVBUF reduction and when a small default buffer is paired
+// with a large auto-tuning ceiling.
+func TestSynCookieReceiveWindowTracksListenerBuffer(t *testing.T) {
+	const smallBufSize = tcp.MinBufferSize // 4 KiB -> 2048-byte unscaled window.
+	const wantSynAckWnd = uint16(smallBufSize / 2)
+
+	cases := []struct {
+		name              string
+		moderate          bool
+		defaultBufSize    int
+		maxBufSize        int
+		postListenBufSize int64
+	}{
+		{
+			name:              "PostListenReductionToMinBuffer",
+			moderate:          false,
+			postListenBufSize: smallBufSize,
+		},
+		{
+			name:           "SmallDefaultWithLargeAutoTuneCeiling",
+			moderate:       true,
+			defaultBufSize: smallBufSize,
+			maxBufSize:     128 << 20, // scale 12 if rounded, which would clamp 2048 to 1 byte.
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+
+			cookies := tcpip.TCPAlwaysUseSynCookies(true)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cookies); err != nil {
+				t.Fatalf("SetTransportProtocolOption(TCPAlwaysUseSynCookies): %s", err)
+			}
+			delay := tcpip.TCPDelayedACKEnabled(false)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+				t.Fatalf("SetTransportProtocolOption(TCPDelayedACKEnabled): %s", err)
+			}
+			if tc.moderate {
+				moderate := tcpip.TCPModerateReceiveBufferOption(true)
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
+					t.Fatalf("SetTransportProtocolOption(TCPModerateReceiveBufferOption): %s", err)
+				}
+			}
+			if tc.defaultBufSize > 0 {
+				opt := tcpip.TCPReceiveBufferSizeRangeOption{
+					Min:     tcp.MinBufferSize,
+					Default: tc.defaultBufSize,
+					Max:     tc.maxBufSize,
+				}
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+					t.Fatalf("SetTransportProtocolOption(TCPReceiveBufferSizeRangeOption): %s", err)
+				}
+			}
+
+			var listenerWQ waiter.Queue
+			listener, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &listenerWQ)
+			if err != nil {
+				t.Fatalf("NewEndpoint failed: %v", err)
+			}
+			defer listener.Close()
+
+			if err := listener.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			if err := listener.Listen(10); err != nil {
+				t.Fatalf("Listen failed: %v", err)
+			}
+			if tc.postListenBufSize > 0 {
+				listener.SocketOptions().SetReceiveBufferSize(tc.postListenBufSize, true /* notify */)
+			}
+
+			iss := seqnum.Value(context.TestInitialSequenceNumber)
+			c.SendPacket(nil, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: context.StackPort,
+				Flags:   header.TCPFlagSyn,
+				SeqNum:  iss,
+				RcvWnd:  30000,
+			})
+
+			synAck := c.GetPacket()
+			defer synAck.Release()
+			checker.IPv4(t, synAck,
+				checker.TCP(
+					checker.SrcPort(context.StackPort),
+					checker.DstPort(context.TestPort),
+					checker.TCPFlags(header.TCPFlagSyn|header.TCPFlagAck),
+					checker.TCPAckNum(uint32(iss+1)),
+					checker.TCPWindow(wantSynAckWnd),
+				),
+			)
+			if got := c.Stack().Stats().TCP.ListenOverflowSynCookieSent.Value(); got != 1 {
+				t.Fatalf("ListenOverflowSynCookieSent = %d, want 1", got)
+			}
+
+			synAckHdr := header.TCP(header.IPv4(synAck.AsSlice()).Payload())
+			cookieSeq := seqnum.Value(synAckHdr.SequenceNumber())
+
+			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			listenerWQ.EventRegister(&we)
+			defer listenerWQ.EventUnregister(&we)
+
+			c.SendPacket(nil, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: context.StackPort,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  iss + 1,
+				AckNum:  cookieSeq + 1,
+				RcvWnd:  30000,
+			})
+
+			accepted, _, err := listener.Accept(nil)
+			if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+				<-ch
+				accepted, _, err = listener.Accept(nil)
+			}
+			if err != nil {
+				t.Fatalf("Accept failed: %v", err)
+			}
+			defer accepted.Close()
+
+			if got := accepted.SocketOptions().GetReceiveBufferSize(); got != smallBufSize {
+				t.Fatalf("accepted receive buffer size = %d, want %d", got, smallBufSize)
+			}
+
+			// Send a reordered first flight that fits within the offered
+			// 2048-byte SYN-ACK window (a 256-byte segment at offset 1024
+			// followed by the first 1024 bytes) and confirm the child accepts
+			// and delivers all 1280 bytes.
+			first := bytes.Repeat([]byte{'a'}, 1024)
+			second := bytes.Repeat([]byte{'b'}, 256)
+			c.SendPacket(second, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: context.StackPort,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  (iss + 1).Add(seqnum.Size(len(first))),
+				AckNum:  cookieSeq + 1,
+				RcvWnd:  30000,
+			})
+			dupAck := c.GetPacket()
+			defer dupAck.Release()
+			checker.IPv4(t, dupAck,
+				checker.TCP(
+					checker.SrcPort(context.StackPort),
+					checker.DstPort(context.TestPort),
+					checker.TCPFlags(header.TCPFlagAck),
+					checker.TCPAckNum(uint32(iss+1)),
+				),
+			)
+
+			c.SendPacket(first, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: context.StackPort,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  iss + 1,
+				AckNum:  cookieSeq + 1,
+				RcvWnd:  30000,
+			})
+			cumAck := c.GetPacket()
+			defer cumAck.Release()
+			checker.IPv4(t, cumAck,
+				checker.TCP(
+					checker.SrcPort(context.StackPort),
+					checker.DstPort(context.TestPort),
+					checker.TCPFlags(header.TCPFlagAck),
+					checker.TCPAckNum(uint32((iss+1).Add(seqnum.Size(len(first)+len(second))))),
+				),
+			)
+
+			var got bytes.Buffer
+			for got.Len() < len(first)+len(second) {
+				if _, err := accepted.Read(&got, tcpip.ReadOptions{}); err != nil {
+					t.Fatalf("Read failed after %d bytes: %v", got.Len(), err)
+				}
+			}
+			want := append(append([]byte(nil), first...), second...)
+			if !bytes.Equal(got.Bytes(), want) {
+				t.Fatalf("delivered %d bytes mismatch", got.Len())
+			}
+		})
+	}
+}
+
 // TestReadReopensWindowClosedBySmallSegments tests that a read sends a window
 // update when small segments closed the window while free space stayed large.
 func TestReadReopensWindowClosedBySmallSegments(t *testing.T) {
