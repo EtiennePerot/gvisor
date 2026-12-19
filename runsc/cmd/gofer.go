@@ -204,8 +204,8 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	var umounter *os.File
 	spawnUnmounter := g.setUpRoot && willReexec && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot
 	if g.setUpRoot {
-		// The /proc unmounter binary must be opened before SetupRootFS pivots
-		// away from the host filesystem.
+		// The /proc unmounter binary must be opened before the root switch
+		// in SetupRootFS.
 		if spawnUnmounter {
 			umounter = openProcUmounter()
 		}

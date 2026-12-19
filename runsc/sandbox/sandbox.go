@@ -1178,7 +1178,7 @@ func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []str
 	} else {
 		// Setting cmd.Env = nil causes cmd to inherit the current process's env.
 		// Clear it, except for TMPDIR which must match the parent runsc process
-		// because the sandbox uses os.TempDir() to set up its chroot.
+		// because the sandbox can use os.TempDir() to set up its chroot.
 		env = []string{}
 		if tmpDir := os.Getenv("TMPDIR"); tmpDir != "" {
 			env = append(env, "TMPDIR="+tmpDir)
@@ -1498,6 +1498,8 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	s.UID = os.Getuid()
 	s.GID = os.Getgid()
 
+	var asksPrewarmerForMountNS bool
+
 	// User namespace depends on the network type or whether access to the host
 	// filesystem is required. These features require to run inside the user
 	// namespace specified in the spec or the current namespace if none is
@@ -1552,6 +1554,24 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			cmd.Args = append(cmd.Args, "--setup-root")
 			if err := donateProcUmounter(conf, &donations); err != nil {
 				return err
+			}
+			if prewarmerCanMakeMountNamespace(conf, args.Spec, rootlessEUID, sentryUsesCgo) {
+				// The sandbox process must leave this mount namespace.
+				// Another thread of `runsc` can be in the mount namespace
+				// of the gofer.
+				var mountNS unix.Stat_t
+				if err := unix.Stat("/proc/thread-self/ns/mnt", &mountNS); err != nil {
+					return fmt.Errorf("cannot stat the mount namespace: %w", err)
+				}
+				cmd.Args = append(cmd.Args, "--runsc-mount-ns-inode="+strconv.FormatUint(mountNS.Ino, 10))
+				// Without `OPEN_TREE_NAMESPACE`, the prewarmer can only
+				// copy the mount namespace, inside the sandbox cgroup.
+				// The clone of `runsc` copies it outside that cgroup.
+				if canOpenTreeNamespace() {
+					log.Infof("Sandbox mount namespace will be made by %q", gvisorbinaries.GvisorSentryPrewarmer.Name)
+					nss = slices.DeleteFunc(nss, func(ns specs.LinuxNamespace) bool { return ns.Type == specs.MountNamespace })
+					asksPrewarmerForMountNS = true
+				}
 			}
 		} else {
 			return fmt.Errorf("can't run sandbox process in minimal chroot since we don't have CAP_SYS_ADMIN")
@@ -1750,7 +1770,8 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return err
 	}
 	if productName != "" {
-		cmd.Args = append(cmd.Args, "--product-name", productName)
+		// One argument: `gvisor-sentry-prewarmer` finds its flag by prefix.
+		cmd.Args = append(cmd.Args, "--product-name="+productName)
 	}
 
 	if args.Attached {
@@ -1770,7 +1791,13 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	}
 
 	// Files passed with --pass-fd may be directories.
-	_ = donation.DonateAndTransferCustomFiles(cmd, nextFD, args.PassFiles)
+	nextFD = donation.DonateAndTransferCustomFiles(cmd, nextFD, args.PassFiles)
+	if asksPrewarmerForMountNS {
+		// The first FD number that `runsc` does not pass.
+		// LINT.IfChange
+		cmd.Args = append(cmd.Args, "--proc-self-fd-mount-fd="+strconv.Itoa(nextFD))
+		// LINT.ThenChange(../prewarmer/prewarmer.c, ../cmd/sentry/sentrycmd/boot.go)
+	}
 
 	// Add container ID as the last argument.
 	cmd.Args = append(cmd.Args, s.ID)
@@ -1815,8 +1842,41 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	return nil
 }
 
+// prewarmerCanMakeMountNamespace reports whether `gvisor-sentry-prewarmer` can
+// make the mount namespace of a sandbox process that sets up its own root.
+// The namespace holds only a mount of the FD directory of the process in
+// procfs, which the Sentry needs with directfs.
+func prewarmerCanMakeMountNamespace(conf *config.Config, spec *specs.Spec, rootlessEUID, sentryUsesCgo bool) bool {
+	// Only a Sentry with directfs uses that mount.
+	if !conf.DirectFS {
+		return false
+	}
+	// The Sentry executes itself from procfs after it sets up its root.
+	if rootlessEUID || sentryUsesCgo {
+		return false
+	}
+	// The Sentry binds host sysfs directories into its root.
+	return !specutils.TPUProxyEnabled(spec, conf) && !specutils.RDMAEnabled(spec, conf)
+}
+
+// canOpenTreeNamespace reports whether `open_tree(2)` takes
+// `OPEN_TREE_NAMESPACE` from this process: on Linux 7.0 or later, with the
+// capability for it, where a security policy permits it.
+func canOpenTreeNamespace() bool {
+	// An empty path names no mount.
+	// The call fails with `ENOENT` where it takes the flag, with `EINVAL`
+	// on a kernel without the flag, and with `EPERM` where it refuses the
+	// caller.
+	_, err := unix.OpenTree(-1, "", linux.OPEN_TREE_NAMESPACE|unix.OPEN_TREE_CLOEXEC)
+	if err != unix.ENOENT {
+		log.Infof("Sandbox mount namespace will be a copy: open_tree(2) with OPEN_TREE_NAMESPACE: %v", err)
+	}
+	return err == unix.ENOENT
+}
+
 // donateProcUmounter donates the /proc unmounter sidecar binary to a sandbox
-// process that sets up its own root, which spawns it unless it runs rootless.
+// process that sets up its own root, which spawns it unless it runs rootless or
+// is in a mount namespace without host mounts.
 func donateProcUmounter(conf *config.Config, donations *donation.Agency) error {
 	if conf.Rootless {
 		return nil

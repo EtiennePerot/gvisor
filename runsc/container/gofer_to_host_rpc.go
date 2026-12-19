@@ -24,6 +24,8 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -47,6 +49,23 @@ type goferToHostRPC struct {
 	mu                sync.Mutex
 	openMountRequests chan *openMountRequest
 	goferPID          int
+}
+
+// serve serves the RPCs of the gofer on `conn` until the gofer closes its
+// end.
+// Then tells the open mount thread to leave the root of the gofer.
+// Does not wait for that thread.
+// `rpc` cannot serve again.
+func (rpc *goferToHostRPC) serve(conn *unet.Socket) {
+	s := urpc.NewServer()
+	s.Register(rpc)
+	s.Handle(conn)
+	rpc.mu.Lock()
+	defer rpc.mu.Unlock()
+	if rpc.openMountRequests != nil {
+		// No wait for the thread, which would delay container creation.
+		close(rpc.openMountRequests)
+	}
 }
 
 // OpenMountResult is a result of the rpcp.OpenMount call.
@@ -173,20 +192,40 @@ func (rpc *goferToHostRPC) handleRequest(req *openMountRequest) {
 	req.result.Files = []*os.File{fd}
 }
 
+// openMountThread serves open mount requests on the calling thread until
+// `rpc.openMountRequests` is closed.
+// It works in the mount namespace and root of the gofer, then goes back to
+// the root that it started with: a thread in the old root of the gofer keeps
+// that mount in use after the gofer unmounts it.
+// If it cannot go back, it stays in the root of the gofer.
+//
+// Preconditions: The calling goroutine is locked to its thread.
 func (rpc *goferToHostRPC) openMountThread() error {
+	ownRootFD, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open mount thread: open root directory: %w", err)
+	}
+	defer unix.Close(ownRootFD)
 	if err := unix.Unshare(unix.CLONE_FS); err != nil {
 		return fmt.Errorf("open mount thread: unshare filesystem attributes: %w", err)
 	}
-	nsFd, err := os.Open(fmt.Sprintf("/proc/%d/ns/mnt", rpc.goferPID))
+	nsFD, err := unix.Open(fmt.Sprintf("/proc/%d/ns/mnt", rpc.goferPID), unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("open mount thread: open container mntns: %w", err)
 	}
-	defer nsFd.Close()
-	if err := unix.Setns(int(nsFd.Fd()), unix.CLONE_NEWNS); err != nil {
+	err = unix.Setns(nsFD, unix.CLONE_NEWNS)
+	_ = unix.Close(nsFD)
+	if err != nil {
 		return fmt.Errorf("open mount thread: join container mntns: %w", err)
 	}
 	for req := range rpc.openMountRequests {
 		rpc.handleRequest(req)
+	}
+	if err := unix.Fchdir(ownRootFD); err != nil {
+		return fmt.Errorf("open mount thread: leave container root: fchdir: %w", err)
+	}
+	if err := unix.Chroot("."); err != nil {
+		return fmt.Errorf("open mount thread: leave container root: chroot: %w", err)
 	}
 	return nil
 }
@@ -206,11 +245,12 @@ func (rpc *goferToHostRPC) OpenMount(reqArg *OpenMountArgs, res *OpenMountResult
 			// it does unshare CLONE_FS.
 			runtime.LockOSThread()
 			if err := rpc.openMountThread(); err != nil {
+				log.Warningf("Gofer-to-host RPC: %v", err)
 				for req := range rpc.openMountRequests {
 					req.done <- err
 				}
 			}
-			panic("unreachable")
+			select {}
 		}()
 	}
 	req := openMountRequest{

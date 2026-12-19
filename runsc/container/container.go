@@ -2002,9 +2002,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 				rpcServ.Close()
 				return
 			}
-			s := urpc.NewServer()
-			s.Register(&goferToHostRPC{goferPID: pid})
-			s.Handle(rpcServ)
+			(&goferToHostRPC{goferPID: pid}).serve(rpcServ)
 		}()
 	}
 
@@ -2138,7 +2136,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	//     spec.Root.Path.
 	//   - runsc opens overlay filestores through /proc/<gofer-pid>/root while
 	//     the mount sources are reachable and writable. It then releases the
-	//     gofer to install the OCI mounts and call pivot_root(2).
+	//     gofer to install the OCI mounts and switch root.
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -2899,7 +2897,7 @@ func nvproxyLoadKernelModules() {
 // NVIDIA devices and libraries.
 //
 // This should be called after the Gofer has started but before it has
-// pivot-root'd, as the bind mounts are created in the Gofer's mount namespace.
+// switched root, as the bind mounts are created in the Gofer's mount namespace.
 // The Gofer must have prepared the rootfs at spec.Root.Path.
 //
 // This function essentially replicates

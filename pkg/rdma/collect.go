@@ -98,9 +98,9 @@ var rdmaDriverIDFromName = map[string]uint32{
 // sysfs rooted at sysRoot (normally "/sys"; overridable for tests).
 //
 // The snapshot is collected by runsc during sandbox creation (while host
-// sysfs is still reachable, before pivot_root) and consumed by the sentry's
-// sysfs implementation to build a virtual /sys tree that is path-identical
-// to the host layout: one canonical /sys/devices/pci... subtree per device,
+// sysfs is still reachable) and consumed by the sentry's sysfs
+// implementation to build a virtual /sys tree that is path-identical to the
+// host layout: one canonical /sys/devices/pci... subtree per device,
 // with /sys/class/* and /sys/bus/pci/devices as pure symlink farms. Path
 // identity matters because consumers (libibverbs, NCCL) resolve symlinks
 // with realpath() and walk the resolved paths.

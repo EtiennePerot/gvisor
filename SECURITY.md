@@ -64,7 +64,7 @@ We distinguish the following type of issues, listed from most to least severe:
         -   gVisor's purpose is to prevent these.
         -   Note that gVisor is a **two-layer sandbox**, due to its dual-layer
             architecture: gVisor Sentry, then Linux security measures including
-            seccomp/`pivot_root`/namespaces/etc. See
+            seccomp/root directory isolation/namespaces/etc. See
             [gVisor Security Model](g3doc/architecture_guide/intro_to_gvisor.md)
             for more information. As such, escaping the sandbox usually requires
             chaining multiple exploits in order to simultaneously breach through

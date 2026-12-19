@@ -18,6 +18,8 @@ package hostmm
 
 import (
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path"
 	"regexp"
@@ -27,6 +29,23 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 )
+
+// SelfMaps is an open `/proc/self/maps`, for a process that cannot reach
+// procfs by path.
+// Nil means that `OpenSelfMaps` opens the path.
+var SelfMaps *os.File
+
+// OpenSelfMaps returns a reader of `/proc/self/maps`.
+//
+// Preconditions: With `SelfMaps`, no other reader from this function is in
+// use: the readers read through one open file, and a mapping that changes
+// between their reads tears the listing.
+func OpenSelfMaps() (io.ReadCloser, error) {
+	if SelfMaps == nil {
+		return os.Open("/proc/self/maps")
+	}
+	return io.NopCloser(io.NewSectionReader(SelfMaps, 0, math.MaxInt64)), nil
+}
 
 // ReadTransparentHugepageEnum returns the currently selected option for
 // whichever of

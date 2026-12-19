@@ -21,9 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/coretag"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fd"
+	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/metric"
@@ -59,7 +60,8 @@ import (
 )
 
 // Note that directfsSandboxCaps is the same as caps defined in gofer.go
-// except CAP_SYS_CHROOT because we don't need to chroot in directfs mode.
+// except CAP_SYS_CHROOT, because the Sentry does not call chroot(2) after it
+// applies these capabilities.
 var (
 	directfsSandboxCaps = []string{
 		"CAP_CHOWN",
@@ -213,7 +215,21 @@ type Boot struct {
 	// procUmounterFD is the /proc unmounter sidecar binary, which is spawned
 	// to unmount /proc on behalf of this process. Only set with setUpRoot
 	// and without rootless.
+	// Closed without use in a mount namespace without host mounts.
 	procUmounterFD int
+
+	// procSelfFDMountFD is the FD number at which `gvisor-sentry-prewarmer`
+	// leaves the root directory of the mount namespace that it made for this
+	// process: a mount of the FD directory of the process in procfs.
+	// It leaves the mount namespace of `runsc` at the next FD number.
+	// If it made a copy of the mount namespace of `runsc` instead, it removes
+	// the flag.
+	procSelfFDMountFD int
+
+	// runscMountNSInode is the inode number of the mount namespace of `runsc`.
+	// Set if `gvisor-sentry-prewarmer` can make the mount namespace of a
+	// process with this configuration.
+	runscMountNSInode uint64
 
 	// syncUsernsFD is the file descriptor that has to be closed when the
 	// boot process should invoke setuid/setgid for root user. This is mainly
@@ -258,6 +274,13 @@ func (*Boot) Usage() string {
 	return "boot [flags] <container id>\n"
 }
 
+// procSelfFDMountFDFlag is the name of the flag for `Boot.procSelfFDMountFD`.
+// Must match `PROC_SELF_FD_MOUNT_FD_FLAG` in `runsc/prewarmer/prewarmer.c`.
+// LINT.IfChange
+const procSelfFDMountFDFlag = "proc-self-fd-mount-fd"
+
+// LINT.ThenChange(../../../prewarmer/prewarmer.c, ../../../sandbox/sandbox.go)
+
 // SetFlags implements subcommands.Command.SetFlags.
 func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&b.bundleDir, "bundle", "", "required path to the root of the bundle directory")
@@ -276,6 +299,8 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&b.cpuDMALatencyFD, "cpu-dma-latency-fd", -1, "file descriptor holding /dev/cpu_dma_latency open")
 	f.IntVar(&b.procMountSyncFD, "proc-mount-sync-fd", -1, "file descriptor that has to be written to when /proc isn't needed anymore and can be unmounted")
 	f.IntVar(&b.procUmounterFD, "proc-umounter-fd", -1, "file descriptor of the /proc unmounter binary")
+	f.IntVar(&b.procSelfFDMountFD, procSelfFDMountFDFlag, -1, "file descriptor number at which gvisor-sentry-prewarmer leaves a mount of the FD directory of this process")
+	f.Uint64Var(&b.runscMountNSInode, "runsc-mount-ns-inode", 0, "inode number of the mount namespace of runsc, which the sandbox process must leave")
 	f.IntVar(&b.syncUsernsFD, "sync-userns-fd", -1, "file descriptor used to synchronize rootless user namespace initialization.")
 	f.Uint64Var(&b.totalMem, "total-memory", 0, "sets the initial amount of total memory to report back to the container")
 	f.BoolVar(&b.attached, "attached", false, "if attached is true, kills the sandbox process when the parent process terminates")
@@ -470,7 +495,50 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 
 	// After an exec, only the synchronization FD survives.
 	umountProc := func() { sandboxsetup.UmountProc(b.procMountSyncFD) }
-	if b.setUpRoot {
+	// The prewarmer makes the mount namespace without host mounts if an
+	// argument starts with the flag.
+	// If the flag parser does not set the flag from such an argument,
+	// `setUpChroot` would run with the host root as the root directory, and
+	// change the mounts of the mount namespace of `runsc`.
+	if slices.ContainsFunc(os.Args, func(arg string) bool { return strings.HasPrefix(arg, "--"+procSelfFDMountFDFlag+"=") }) != (b.procSelfFDMountFD >= 0) {
+		util.Fatalf("gvisor-sentry-prewarmer and the flag parser read --proc-self-fd-mount-fd differently")
+	}
+	// In a mount namespace without host mounts, the process enters its root
+	// once it has read its capabilities from procfs.
+	inProcSelfFDMountNS := b.procSelfFDMountFD >= 0
+	var procSelfFDMountStat unix.Stat_t
+	// rootTmpfsFD stays open, see `sandboxsetup.EnterEmptyRoot`.
+	rootTmpfsFD := -1
+	if inProcSelfFDMountNS {
+		var procSelfFDStat unix.Stat_t
+		if err := unix.Stat("/proc/self/fd", &procSelfFDStat); err != nil {
+			util.Fatalf("cannot stat the FD directory: %v", err)
+		}
+		if err := unix.Fstat(b.procSelfFDMountFD, &procSelfFDMountStat); err != nil || procSelfFDMountStat.Dev != procSelfFDStat.Dev || procSelfFDMountStat.Ino != procSelfFDStat.Ino {
+			util.Fatalf("--proc-self-fd-mount-fd=%d is not the FD directory of the process (fstat: %v)", b.procSelfFDMountFD, err)
+		}
+		// The prewarmer left this FD open across its exec.
+		unix.CloseOnExec(b.procSelfFDMountFD)
+		// Only a Sentry with directfs uses the mount.
+		// The process enters its root where it applies capabilities, which a
+		// process that executes itself again does not reach.
+		// `setUpChroot` binds host directories for the TPU proxy and RDMA.
+		if !conf.DirectFS || b.willReexec() || specutils.TPUProxyEnabled(spec, conf) || specutils.RDMAEnabled(spec, conf) {
+			util.Fatalf("--proc-self-fd-mount-fd is for a process with directfs that does not execute itself again, without the TPU proxy and without RDMA")
+		}
+	} else if b.setUpRoot && b.runscMountNSInode != 0 {
+		// `runsc` did not pass the flag, or the prewarmer removed it.
+		// The process must be in a copy of the mount namespace of `runsc`.
+		var mountNS unix.Stat_t
+		if err := unix.Stat("/proc/self/ns/mnt", &mountNS); err != nil {
+			util.Fatalf("cannot stat the mount namespace: %v", err)
+		}
+		if mountNS.Ino == b.runscMountNSInode {
+			util.Fatalf("the sandbox process is in the mount namespace of runsc (inode %d)", mountNS.Ino)
+		}
+		log.Warningf("PERF: gvisor-sentry-prewarmer did not make a mount namespace without host mounts for the sandbox, which needs Linux 7.0 or later and an environment that permits open_tree(2) with OPEN_TREE_NAMESPACE and setns(2). The Sentry builds its root in a copy of the mount namespace of runsc, which slows down sandbox startup.")
+	}
+	if b.setUpRoot && !inProcSelfFDMountNS {
 		if err := setUpChroot(spec, conf, timer); err != nil {
 			util.Fatalf("error setting up chroot: %v", err)
 		}
@@ -589,7 +657,48 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		}
 
 		timer.Reached("sandbox capabilities computed")
-		if err := sandboxsetup.ApplyCapsAllThreads(caps, timer); err != nil {
+		resolvedCaps, err := sandboxsetup.ResolveThreadCaps(caps, timer)
+		if err != nil {
+			util.Fatalf("cannot resolve caps: %v", err)
+		}
+		if inProcSelfFDMountNS {
+			if rootTmpfsFD, err = enterEmptyRoot(); err != nil {
+				util.Fatalf("cannot enter an empty root: %v", err)
+			}
+			// The seccomp filters permit any path from this FD with directfs,
+			// so `..` from it must not lead out of it.
+			// A lookup of `..` also stops at the root directory of the
+			// process, so the check is valid only now: the new root is not
+			// this directory and has no mount on it.
+			var parent unix.Stat_t
+			if err := unix.Fstatat(b.procSelfFDMountFD, "..", &parent, 0); err != nil {
+				util.Fatalf("cannot stat the parent of --proc-self-fd-mount-fd: %v", err)
+			}
+			if parent.Dev != procSelfFDMountStat.Dev || parent.Ino != procSelfFDMountStat.Ino {
+				util.Fatalf("a path from --proc-self-fd-mount-fd can leave the FD directory of the process")
+			}
+			// The prewarmer left the mount namespace of `runsc` open at the
+			// next FD number.
+			// The open file kept the host directories of the old root, also
+			// if `runsc` exited.
+			runscMountNSFD := b.procSelfFDMountFD + 1
+			var runscMountNS unix.Stat_t
+			if err := unix.Fstat(runscMountNSFD, &runscMountNS); err != nil || runscMountNS.Ino != b.runscMountNSInode {
+				util.Fatalf("FD %d is not the mount namespace of runsc (fstat: %v)", runscMountNSFD, err)
+			}
+			if err := unix.Close(runscMountNSFD); err != nil {
+				util.Fatalf("cannot close the mount namespace of runsc: %v", err)
+			}
+			// Nothing is mounted at `/proc`.
+			if b.procUmounterFD >= 0 {
+				if err := unix.Close(b.procUmounterFD); err != nil {
+					util.Fatalf("cannot close --proc-umounter-fd: %v", err)
+				}
+			}
+			log.Infof("Entered an empty root")
+			timer.Reached("empty root entered")
+		}
+		if err := resolvedCaps.Apply(timer); err != nil {
 			util.Fatalf("applying caps to all threads: %v", err)
 		}
 		timer.Reached("capabilities applied")
@@ -656,15 +765,16 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		// the application umask.
 		unix.Umask(0)
 
-		// Open the bind mount of procfs' self/fd directory set up by
-		// setUpChroot(). It must be opened before /proc is unmounted and
-		// remains usable afterwards.
+		// With host mounts in the mount namespace, open the bind mount
+		// of procfs' self/fd directory set up by setUpChroot(). It must be
+		// opened before /proc is unmounted and remains usable afterwards.
 		procSelfFDPath := procSelfFDBindMount
 		if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
 			procSelfFDPath = "/proc/self/fd"
 		}
-		procSelfFD, err = unix.Open(procSelfFDPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != nil {
+		if inProcSelfFDMountNS {
+			procSelfFD = b.procSelfFDMountFD
+		} else if procSelfFD, err = unix.Open(procSelfFDPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0); err != nil {
 			util.Fatalf("opening %q: %v", procSelfFDPath, err)
 		}
 		timer.Reached("procfs self/fd opened")
@@ -777,12 +887,30 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		}
 		if b.procMountSyncFD != -1 {
 			// Call validateOpenFDs() before umounting /proc.
-			validateOpenFDs(bootArgs.PassFDs, procSelfFD)
+			procFDDirFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				util.Fatalf("cannot open the FD directory: %v", err)
+			}
+			validateOpenFDs(procFDDirFD, bootArgs.PassFDs, procSelfFD)
+			if err := unix.Close(procFDDirFD); err != nil {
+				util.Fatalf("cannot close the FD directory: %v", err)
+			}
 			// This callback runs on the same goroutine as the rest of sandbox
 			// startup (for now at least...), so safe to record here.
 			timer.Reached("open FDs validated")
 			// Umount /proc right before installing seccomp filters.
 			umountProc()
+		}
+		if inProcSelfFDMountNS {
+			if rootTmpfsFD < 0 {
+				util.Fatalf("the sandbox process did not enter an empty root")
+			}
+			if err := hostmm.SelfMaps.Close(); err != nil {
+				util.Fatalf("cannot close the memory mappings file: %v", err)
+			}
+			hostmm.SelfMaps = nil
+			validateOpenFDs(b.procSelfFDMountFD, bootArgs.PassFDs, rootTmpfsFD)
+			timer.Reached("open FDs validated")
 		}
 		// Close the error log (`--log`) so that the sandbox does not hold it
 		// once untrusted code runs, as it can sometimes be connected to a TTY.
@@ -866,52 +994,48 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 }
 
 // validateOpenFDs checks that the sandbox process does not have any open
-// directory FDs other than procSelfFD.
-func validateOpenFDs(passFDs []sentryapi.FDMapping, procSelfFD int) {
+// directory FDs other than `selfFDDirFD` and `allowedDirFD`.
+// `selfFDDirFD` is the FD directory of the process in procfs.
+func validateOpenFDs(selfFDDirFD int, passFDs []sentryapi.FDMapping, allowedDirFD int) {
+	names, err := fsutil.DirentNames(selfFDDirFD)
+	if err != nil {
+		util.Fatalf("cannot list the open FDs: %v", err)
+	}
 	passHostFDs := make(map[int]struct{})
 	for _, passFD := range passFDs {
 		passHostFDs[passFD.Host] = struct{}{}
 	}
-	const selfFDDir = "/proc/self/fd"
-	if err := filepath.WalkDir(selfFDDir, func(path string, d os.DirEntry, err error) error {
+	for _, name := range names {
+		fdNo, err := strconv.Atoi(name)
 		if err != nil {
-			return err
+			util.Fatalf("strconv.Atoi(%s) failed: %v", name, err)
 		}
-		if d.Type() != os.ModeSymlink {
-			// All entries are symlinks. Ignore the callback for fd directory itself.
-			return nil
+		if fdNo == selfFDDirFD || fdNo == allowedDirFD {
+			continue
 		}
-		if fdInfo, err := os.Stat(path); err != nil {
-			if os.IsNotExist(err) {
-				// Ignore FDs that are now closed. For example, the FD to selfFDDir that
-				// was opened by filepath.WalkDir() to read dirents.
-				return nil
-			}
-			return fmt.Errorf("os.Stat(%s) failed: %v", path, err)
-		} else if !fdInfo.IsDir() {
-			return nil
+		var stat unix.Stat_t
+		if err := unix.Fstat(fdNo, &stat); err == unix.EBADF {
+			// Ignore FDs that are now closed.
+			continue
+		} else if err != nil {
+			util.Fatalf("cannot stat FD %d: %v", fdNo, err)
+		}
+		if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
+			continue
 		}
 		// Uh-oh. This is a directory FD.
-		fdNo, err := strconv.Atoi(d.Name())
+		link := make([]byte, unix.PathMax)
+		n, err := unix.Readlinkat(selfFDDirFD, name, link)
 		if err != nil {
-			return fmt.Errorf("strconv.Atoi(%s) failed: %v", d.Name(), err)
-		}
-		if fdNo == procSelfFD {
-			return nil
-		}
-		dirLink, err := os.Readlink(path)
-		if err != nil {
-			return fmt.Errorf("os.Readlink(%s) failed: %v", path, err)
+			util.Fatalf("cannot read the link of FD %d: %v", fdNo, err)
 		}
 		if _, ok := passHostFDs[fdNo]; ok {
 			// Passed FDs are allowed to be directories. The user must be knowing
 			// what they are doing. Log a warning regardless.
-			log.Warningf("Sandbox has access to FD %d, which is a directory for %s", fdNo, dirLink)
-			return nil
+			log.Warningf("Sandbox has access to FD %d, which is a directory for %s", fdNo, link[:n])
+			continue
 		}
-		return fmt.Errorf("FD %d is a directory for %s", fdNo, dirLink)
-	}); err != nil {
-		util.Fatalf("WalkDir(%s) failed: %v", selfFDDir, err)
+		util.Fatalf("FD %d is a directory for %s", fdNo, link[:n])
 	}
 }
 

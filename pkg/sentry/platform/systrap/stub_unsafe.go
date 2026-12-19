@@ -16,7 +16,7 @@ package systrap
 
 import (
 	"fmt"
-	"os"
+	"io"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/safecopy"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
+	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/stubfilter"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 )
@@ -132,7 +133,12 @@ func stubGlobal(stubSysmsg []byte, offset int) *uint64 {
 // parseMaps parses the /proc/self/maps file and returns regions where the stub
 // region can be mapped.
 func parseMaps(stubAreaStart, stubAreaEnd, minLen uintptr) ([]mapsRegion, error) {
-	data, err := os.ReadFile("/proc/self/maps")
+	maps, err := hostmm.OpenSelfMaps()
+	if err != nil {
+		return nil, err
+	}
+	defer maps.Close()
+	data, err := io.ReadAll(maps)
 	if err != nil {
 		return nil, err
 	}

@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/tpu"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/cmd/util"
@@ -146,14 +147,10 @@ func setupMinimalProcfs(chroot string, directfs bool, timer *timing.Timer) error
 	return nil
 }
 
-// setUpChroot creates an empty directory with runsc mounted at /runsc and proc
-// mounted at /proc.
+// setUpChroot builds a tmpfs with a minimal procfs at /proc, and makes it the
+// root of the process.
 func setUpChroot(spec *specs.Spec, conf *config.Config, timer *timing.Timer) error {
-	// We are a new mount namespace, so we can use /tmp as a directory to
-	// construct a new root.
-	chroot := os.TempDir()
-
-	log.Infof("Setting up sandbox chroot in %q", chroot)
+	log.Infof("Setting up sandbox chroot")
 
 	// Convert all shared mounts into slave to be sure that nothing will be
 	// propagated outside of our namespace.
@@ -161,9 +158,14 @@ func setUpChroot(spec *specs.Spec, conf *config.Config, timer *timing.Timer) err
 		return fmt.Errorf("error converting mounts: %v", err)
 	}
 
-	if err := specutils.SafeMount("runsc-root", chroot, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "", "/proc"); err != nil {
-		return fmt.Errorf("error mounting tmpfs in chroot: %v", err)
+	// We are in a new mount namespace, so the temporary directory can hold
+	// the new root if it cannot be mounted beneath the current root.
+	rootTmpfs, err := sandboxsetup.MountRootTmpfs(os.TempDir(), false /* unbindable */)
+	if err != nil {
+		return fmt.Errorf("error mounting the chroot: %w", err)
 	}
+	// The new root is the working directory.
+	const chroot = "."
 
 	if err := os.Mkdir(filepath.Join(chroot, "etc"), 0755); err != nil {
 		return fmt.Errorf("error creating /etc in chroot: %v", err)
@@ -175,10 +177,14 @@ func setUpChroot(spec *specs.Spec, conf *config.Config, timer *timing.Timer) err
 	timer.Reached("chroot base mounted")
 
 	if err := setupMinimalProcfs(chroot, conf.DirectFS, timer); err != nil {
-		return fmt.Errorf("error setting up minimal procfs in chroot %q: %v", chroot, err)
+		return fmt.Errorf("error setting up minimal procfs in chroot: %w", err)
 	}
 	timer.Reached("chroot procfs set up")
 
+	// Each bind of a host directory here needs a term in
+	// `prewarmerCanMakeMountNamespace` and in the refusal of
+	// `--proc-self-fd-mount-fd` in `Boot.Execute`.
+	// LINT.IfChange
 	if err := tpuProxyUpdateChroot("/", chroot, spec, conf); err != nil {
 		return fmt.Errorf("error configuring chroot for TPU devices: %w", err)
 	}
@@ -186,15 +192,25 @@ func setUpChroot(spec *specs.Spec, conf *config.Config, timer *timing.Timer) err
 	if err := rdmaSysfsUpdateChroot(chroot, spec, conf); err != nil {
 		return fmt.Errorf("error configuring chroot for RDMA sysfs: %w", err)
 	}
+	// LINT.ThenChange(../../../sandbox/sandbox.go, boot.go)
 
-	if err := specutils.SafeMount("", chroot, "",
-		unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC,
-		"", "/proc"); err != nil {
-		return fmt.Errorf("error remounting chroot in read-only: %v", err)
+	timer.Reached("chroot built")
+
+	return rootTmpfs.Switch()
+}
+
+// enterEmptyRoot makes a new empty tmpfs the root of a process that is in a
+// mount namespace without host mounts.
+// Sets `hostmm.SelfMaps` first: no path reaches procfs from the new root.
+// Returns the FD of the tmpfs, see `sandboxsetup.EnterEmptyRoot`.
+func enterEmptyRoot() (rootTmpfsFD int, err error) {
+	// `os.Open` adds four system calls for the poller, which refuses the file.
+	fd, err := unix.Open("/proc/self/maps", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("cannot open the memory mappings file: %w", err)
 	}
-	timer.Reached("chroot sealed read-only")
-
-	return sandboxsetup.PivotRoot(chroot)
+	hostmm.SelfMaps = os.NewFile(uintptr(fd), "/proc/self/maps")
+	return sandboxsetup.EnterEmptyRoot()
 }
 
 func tpuProxyUpdateChroot(hostRoot, chroot string, spec *specs.Spec, conf *config.Config) error {
@@ -267,7 +283,7 @@ func tpuProxyUpdateChroot(hostRoot, chroot string, spec *specs.Spec, conf *confi
 // them live.
 //
 // Preconditions:
-//   - Must run before pivot_root, while the host /sys is still reachable.
+//   - Must run before the root switch, while the host /sys is still reachable.
 //   - The RDMA netdevs must still be in the host netns, so that they and their
 //     /sys/class/net/<dev> attributes are visible in the host sysfs read here.
 //

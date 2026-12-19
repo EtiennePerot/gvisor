@@ -13,9 +13,11 @@
 // limitations under the License.
 
 // gvisor-sentry-prewarmer grows its host file descriptor table, creates the
-// Sentry's core scheduling cookie if core tagging is enabled, then execs the
-// binary it inherited at FD `SENTRY_EXE_FD`, handing it its own argv and
-// environment unchanged.
+// Sentry's core scheduling cookie if core tagging is enabled, makes the
+// Sentry's mount namespace if `runsc` asks for it, then execs the binary it
+// inherited at FD `SENTRY_EXE_FD`, handing it its own argv (without
+// `PROC_SELF_FD_MOUNT_FD_FLAG` if that mount namespace is a copy) and
+// environment.
 // It runs just before the Sentry, and is meant to be invoked as such by
 // `runsc`, with the Sentry binary at FD `SENTRY_EXE_FD` and the Sentry's argv:
 //   `runsc-sandbox <flags...> boot <flags...>`
@@ -56,6 +58,7 @@
 #include <asm/unistd.h>   // __NR_* syscall numbers for the target arch.
 #include <linux/fcntl.h>  // F_* and FD_* fcntl constants, O_* flags, AT_*.
 #include <linux/prctl.h>  // PR_SCHED_CORE*.
+#include <linux/sched.h>  // CLONE_NEWNS.
 
 // Absent from older kernel headers.
 #ifndef PR_SCHED_CORE
@@ -67,6 +70,24 @@
 #ifndef PR_SCHED_CORE_SCOPE_THREAD
 #define PR_SCHED_CORE_SCOPE_THREAD 0
 #endif
+
+#ifndef __NR_open_tree
+#define __NR_open_tree 428
+#endif
+#ifndef __NR_close_range
+#define __NR_close_range 436
+#endif
+#ifndef __NR_mount_setattr
+#define __NR_mount_setattr 442
+#endif
+
+// From `<linux/mount.h>`.
+#define OPEN_TREE_NAMESPACE 2
+#define OPEN_TREE_CLOEXEC O_CLOEXEC
+#define MS_PRIVATE (1 << 18)
+// `MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV |
+// MOUNT_ATTR_NOEXEC` from `<linux/mount.h>`.
+#define PROC_SELF_FD_MOUNT_ATTRS 0xf
 
 // The FD at which runsc hands this program the Sentry binary to exec.
 // Must match `sentryExeFD` in `runsc/sandbox/sandbox.go`.
@@ -94,6 +115,15 @@
 // The flag that enables core tagging, as serialized by `config.Config.ToFlags`
 // in `runsc/config/flags.go`.
 #define CORE_TAGS_FLAG "--enable-core-tags=true"
+
+// The boot flag that names the FD number after the FDs that `runsc` passes,
+// at which the Sentry expects a mount of the FD directory of the process in
+// procfs.
+// Must match the `proc-self-fd-mount-fd` flag in
+// `runsc/cmd/sentry/sentrycmd/boot.go`.
+// LINT.IfChange
+#define PROC_SELF_FD_MOUNT_FD_FLAG "--proc-self-fd-mount-fd="
+// LINT.ThenChange(../cmd/sentry/sentrycmd/boot.go, ../sandbox/sandbox.go)
 
 // Raw 3- and 5-argument syscall functions.
 #if defined(__x86_64__)
@@ -211,6 +241,103 @@ static void enable_core_tags(char** argv) {
   }
 }
 
+// Returns whether `arg` starts with `PROC_SELF_FD_MOUNT_FD_FLAG`.
+static int is_proc_self_fd_mount_fd_flag(const char* arg) {
+  const char* flag = PROC_SELF_FD_MOUNT_FD_FLAG;
+  while (*flag != '\0' && *arg == *flag) {
+    arg++;
+    flag++;
+  }
+  return *flag == '\0';
+}
+
+// Returns the FD number of the flag `arg`, or -1 if it is not a number.
+// The bound of 2^20 keeps `fd` from overflow.
+static long proc_self_fd_mount_fd(const char* arg) {
+  arg += sizeof(PROC_SELF_FD_MOUNT_FD_FLAG) - 1;
+  long fd = -1;
+  for (; *arg >= '0' && *arg <= '9' && fd < (1 << 20); arg++) {
+    fd = (fd < 0 ? 0 : fd * 10) + (*arg - '0');
+  }
+  return *arg == '\0' ? fd : -1;
+}
+
+// Makes the mount namespace of the Sentry if an argument starts with
+// `PROC_SELF_FD_MOUNT_FD_FLAG`: a private read-only mount of this process's
+// FD directory in procfs, and nothing else.
+// Closes the FDs at the FD number of the flag and above: `runsc` passes none
+// there, but the process can inherit FDs without `O_CLOEXEC`.
+// Leaves the root directory of the namespace at that FD number, open for
+// reading, and keeps the root directory of this process, so that the Sentry
+// still reaches host files until it changes root.
+// Leaves the mount namespace of `runsc` open at the next FD number: the host
+// directories below that root lose their mounts when the namespace has no
+// process and no open file, and `runsc` can exit first.
+//
+// The Sentry cannot do this itself: a thread of a multithreaded process
+// cannot move the other threads to a mount namespace.
+//
+// If the flag names no FD number above `SENTRY_EXE_FD`, if the kernel refuses
+// a call up to `setns(2)` (`OPEN_TREE_NAMESPACE` needs Linux 7.0), or if the
+// mount and the mount namespace of `runsc` do not get the FD number of the
+// flag and the next one, this process gets a copy of the mount namespace
+// instead, and removes the flag from `argv`.
+// A failure after `setns(2)` ends the process.
+static void make_sandbox_mount_namespace(char** argv) {
+  char** arg = argv;
+  while (*arg != 0 && !is_proc_self_fd_mount_fd_flag(*arg)) {
+    arg++;
+  }
+  if (*arg == 0) {
+    return;
+  }
+  long fd = proc_self_fd_mount_fd(*arg);
+  long ns = -1;
+  long runsc_ns = -1;
+  long host_root = -1;
+  if (fd > SENTRY_EXE_FD && sys3(__NR_close_range, fd, ~0U, 0) == 0) {
+    ns = sys3(__NR_open_tree, AT_FDCWD, (long)"/proc/self/fd",
+              OPEN_TREE_NAMESPACE | OPEN_TREE_CLOEXEC | AT_NO_AUTOMOUNT |
+                  AT_SYMLINK_NOFOLLOW);
+  }
+  if (ns >= 0) {
+    runsc_ns = sys3(__NR_openat, AT_FDCWD, (long)"/proc/self/ns/mnt", O_PATH);
+    host_root = sys3(__NR_openat, AT_FDCWD, (long)"/",
+                     O_PATH | O_DIRECTORY | O_CLOEXEC);
+  }
+  if (ns != fd || runsc_ns != ns + 1 || host_root < 0 ||
+      sys3(__NR_setns, ns, CLONE_NEWNS, 0) < 0) {
+    sys3(__NR_close, runsc_ns, 0, 0);
+    if (sys3(__NR_unshare, CLONE_NEWNS, 0, 0) < 0) {
+      write_stderr(
+          "gvisor-sentry-prewarmer: cannot create a mount namespace\n");
+      sys_exit(1);
+    }
+    char** kept = arg;
+    for (; *arg != 0; arg++) {
+      if (!is_proc_self_fd_mount_fd_flag(*arg)) {
+        *kept++ = *arg;
+      }
+    }
+    *kept = 0;
+    return;
+  }
+  // `setns(2)` made the root of the namespace the root directory.
+  // The open of it takes the FD number of `ns`, the first unused one.
+  // `struct mount_attr` from `<linux/mount.h>`.
+  unsigned long long attr[4] = {PROC_SELF_FD_MOUNT_ATTRS, 0, MS_PRIVATE, 0};
+  if (sys3(__NR_close, ns, 0, 0) < 0 ||
+      sys3(__NR_openat, AT_FDCWD, (long)"/", O_RDONLY | O_DIRECTORY) != ns ||
+      sys5(__NR_mount_setattr, ns, (long)"", AT_EMPTY_PATH, (long)attr,
+           sizeof(attr)) < 0 ||
+      sys3(__NR_fchdir, host_root, 0, 0) < 0 ||
+      sys3(__NR_chroot, (long)".", 0, 0) < 0) {
+    write_stderr(
+        "gvisor-sentry-prewarmer: cannot set up the new mount namespace\n");
+    sys_exit(1);
+  }
+}
+
 // Called by `_start` with a pointer to the initial process stack, which per
 // the Linux ABI holds: `argc`, `argv[0..argc-1]`, NULL, `envp`, NULL.
 __attribute__((noreturn, used)) void prewarmer_main(long* stack) {
@@ -226,6 +353,7 @@ __attribute__((noreturn, used)) void prewarmer_main(long* stack) {
   }
   prewarm_fdtable();
   enable_core_tags(argv);
+  make_sandbox_mount_namespace(argv);
   sys5(__NR_execveat, SENTRY_EXE_FD, (long)"", (long)argv, (long)envp,
        AT_EMPTY_PATH);
   write_stderr("gvisor-sentry-prewarmer: exec of the Sentry binary failed\n");

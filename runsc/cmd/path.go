@@ -15,16 +15,23 @@
 package cmd
 
 import (
-	"os"
+	"path/filepath"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/runsc/cmd/util"
 )
 
-// getwdOrDie returns the current working directory and dies if it cannot.
-func getwdOrDie() string {
-	wd, err := os.Getwd()
+// absBundleDirOrDie returns `bundleDir` as an absolute path.
+// An empty `bundleDir` is the current working directory.
+func absBundleDirOrDie(bundleDir string) string {
+	if filepath.IsAbs(bundleDir) {
+		return bundleDir
+	}
+	// `unix.Getwd` returns a path without symlinks, unlike `os.Getwd`.
+	// `filepath.Join` cleans `..` by text.
+	wd, err := unix.Getwd()
 	if err != nil {
 		util.Fatalf("getting current working directory: %v", err)
 	}
-	return wd
+	return filepath.Join(wd, bundleDir)
 }

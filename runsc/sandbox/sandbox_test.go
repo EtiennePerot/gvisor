@@ -840,3 +840,49 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 		})
 	}
 }
+
+func TestPrewarmerCanMakeMountNamespace(t *testing.T) {
+	uverbs := &specs.Spec{Linux: &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/infiniband/uverbs0"}}}}
+	for _, tc := range []struct {
+		name          string
+		conf          config.Config
+		spec          *specs.Spec
+		rootlessEUID  bool
+		sentryUsesCgo bool
+		want          bool
+	}{
+		{name: "directfs", conf: config.Config{DirectFS: true}, spec: &specs.Spec{}, want: true},
+		{name: "no directfs", spec: &specs.Spec{}},
+		{name: "rootless EUID", conf: config.Config{DirectFS: true}, spec: &specs.Spec{}, rootlessEUID: true},
+		{name: "cgo", conf: config.Config{DirectFS: true}, spec: &specs.Spec{}, sentryUsesCgo: true},
+		{name: "TPU proxy", conf: config.Config{DirectFS: true, TPUProxy: true}, spec: &specs.Spec{}},
+		{name: "RDMA proxy", conf: config.Config{DirectFS: true, RDMAProxy: true}, spec: uverbs},
+		{name: "RDMA device without the proxy", conf: config.Config{DirectFS: true}, spec: uverbs, want: true},
+	} {
+		if got := prewarmerCanMakeMountNamespace(&tc.conf, tc.spec, tc.rootlessEUID, tc.sentryUsesCgo); got != tc.want {
+			t.Errorf("%s: prewarmerCanMakeMountNamespace() = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestCanOpenTreeNamespaceRefused checks that the probe says no where the
+// kernel refuses the caller.
+func TestCanOpenTreeNamespaceRefused(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		t.Fatalf("capget: %v", err)
+	}
+	saved := data
+	data[0].Effective &^= 1 << unix.CAP_SYS_ADMIN
+	if err := unix.Capset(&hdr, &data[0]); err != nil {
+		t.Fatalf("capset: %v", err)
+	}
+	defer unix.Capset(&hdr, &saved[0])
+	// `EPERM` on a kernel with the flag, `EINVAL` on a kernel without it.
+	if canOpenTreeNamespace() {
+		t.Errorf("canOpenTreeNamespace() = true without CAP_SYS_ADMIN")
+	}
+}

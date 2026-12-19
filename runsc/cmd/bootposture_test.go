@@ -20,11 +20,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
@@ -58,6 +60,15 @@ type postureCase struct {
 
 	// coreTags is passed as --enable-core-tags.
 	coreTags bool
+
+	// productName, when not empty, is the product name annotation.
+	productName string
+
+	// enableRaw is passed as --net-raw.
+	enableRaw bool
+
+	// passFile passes a file to the container.
+	passFile bool
 }
 
 // TestBootPosture checks the Sentry process (`boot`)'s security posture.
@@ -71,12 +82,19 @@ func TestBootPosture(t *testing.T) {
 	for _, tc := range []postureCase{
 		{name: "default", directfs: true, network: config.NetworkSandbox},
 		{name: "hostinet", directfs: true, network: config.NetworkHost},
+		{name: "hostinet_raw", directfs: true, network: config.NetworkHost, enableRaw: true},
 		{name: "directfs_suppressed", directfs: true, suppressDirectFS: true, network: config.NetworkSandbox},
 		{name: "no_directfs", directfs: false, network: config.NetworkSandbox},
 		{name: "no_directfs_hostinet", directfs: false, network: config.NetworkHost},
 		{name: "kvm", directfs: true, network: config.NetworkSandbox, platform: "kvm", extraFDClasses: sandboxposture.KVMFDClasses()},
 		{name: "fdlimit", directfs: true, network: config.NetworkSandbox, fdLimit: postureFDLimit},
 		{name: "coretags", directfs: true, network: config.NetworkSandbox, coreTags: true},
+		// `gvisor-sentry-prewarmer` must not take the annotation as its flag.
+		{name: "flag_like_product_name", directfs: true, network: config.NetworkSandbox, productName: "--proc-self-fd-mount-fd=0"},
+		{name: "flag_like_product_name_no_directfs", directfs: false, network: config.NetworkSandbox, productName: "--proc-self-fd-mount-fd=0"},
+		// `gvisor-sentry-prewarmer` must not put its mount at the FD number
+		// of a passed file.
+		{name: "passed_file", directfs: true, network: config.NetworkSandbox, passFile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testBootPosture(t, tc)
@@ -118,6 +136,7 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		conf.FDLimit = tc.fdLimit
 	}
 	conf.EnableCoreTags = tc.coreTags
+	conf.EnableRaw = tc.enableRaw
 	// The Sentry must not hold the error log after it starts the container.
 	conf.LogFilename = filepath.Join(t.TempDir(), "error.log")
 	// testutil.TestConfig sets this so that tests can run without privileges.
@@ -159,6 +178,9 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	defer stop()
 
 	spec := testutil.NewSpecWithArgs("/bin/sleep", "10000")
+	if tc.productName != "" {
+		spec.Annotations[specutils.AnnotationProductName] = tc.productName
+	}
 	if tc.suppressDirectFS {
 		spec.Annotations[sentryapi.RootfsPrefix+"source"] = spec.Root.Path
 		spec.Annotations[sentryapi.RootfsPrefix+"type"] = "bind"
@@ -185,11 +207,24 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	}
 	defer cleanup()
 
-	c, err := container.New(conf, container.Args{
+	args := container.Args{
 		ID:        testutil.RandomContainerID(),
 		Spec:      spec,
 		BundleDir: bundleDir,
-	})
+	}
+	var passedPath string
+	if tc.passFile {
+		passed, err := os.CreateTemp(t.TempDir(), "passed")
+		if err != nil {
+			t.Fatalf("Error creating the file to pass: %v", err)
+		}
+		defer passed.Close()
+		if passedPath, err = filepath.EvalSymlinks(passed.Name()); err != nil {
+			t.Fatalf("Error resolving %q: %v", passed.Name(), err)
+		}
+		args.PassFiles = map[int]*os.File{100: passed}
+	}
+	c, err := container.New(conf, args)
 	if err != nil {
 		t.Fatalf("Error creating container: %v", err)
 	}
@@ -240,6 +275,79 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		t.Fatalf("Error starting container: %v", err)
 	}
 	goferPid := c.GoferPid.Load()
+	t.Run("root-layout", func(t *testing.T) {
+		// The gofer mounts its new root beneath the old root on a kernel that can
+		// do it.
+		// The Sentry does the same, unless it is in a mount namespace without
+		// host mounts.
+		// For each thing the kernel cannot do, they warn about performance.
+		const (
+			beneathMessage   = "Mounted the new root beneath the old root"
+			beneathWarning   = "PERF: Cannot mount the new root beneath the old root"
+			namespaceWarning = "PERF: gvisor-sentry-prewarmer did not make a mount namespace without host mounts"
+		)
+		kernelVersion, err := hostos.KernelVersion()
+		if err != nil {
+			t.Fatalf("Error getting the kernel version: %v", err)
+		}
+		canMountBeneath := kernelVersion.AtLeast(7, 1)
+		emptyRoot := opts.EmptyRoot()
+		for command, want := range map[string]map[string]bool{
+			"boot": {
+				beneathMessage: canMountBeneath && !emptyRoot,
+				beneathWarning: !canMountBeneath && !emptyRoot,
+				// With directfs and without cgo, the Sentry warns where it
+				// does not enter an empty root.
+				namespaceWarning: tc.directfs && !config.CgoEnabled && !emptyRoot,
+			},
+			"gofer": {
+				beneathMessage:   canMountBeneath,
+				beneathWarning:   !canMountBeneath,
+				namespaceWarning: false,
+			},
+		} {
+			// A run of this test outside Bazel leaves its logs in the temporary
+			// directory.
+			// The names sort by time.
+			logs, err := filepath.Glob(strings.NewReplacer("%TIMESTAMP%", "*", "%COMMAND%", command).Replace(conf.DebugLog))
+			if err != nil || len(logs) == 0 {
+				t.Fatalf("Debug logs of %s: %q (err: %v), want a file", command, logs, err)
+			}
+			data, err := os.ReadFile(logs[len(logs)-1])
+			if err != nil {
+				t.Fatalf("Error reading the debug log of %s: %v", command, err)
+			}
+			for message, wantLogged := range want {
+				// The rest of the line gives the reason of a warning.
+				_, rest, logged := strings.Cut(string(data), message)
+				rest, _, _ = strings.Cut(rest, "\n")
+				if logged != wantLogged {
+					t.Errorf("%s: log has %q: %t (%q), want %t", command, message, logged, rest, wantLogged)
+				}
+			}
+		}
+		// chroot(2) changes the root of the threads that share the filesystem
+		// attributes of the caller, and of no other thread.
+		// Every thread of the Sentry and of the gofer has the root of its
+		// process.
+		for command, pid := range map[string]int{"boot": pid, "gofer": goferPid} {
+			var want unix.Statx_t
+			if err := unix.Statx(unix.AT_FDCWD, fmt.Sprintf("/proc/%d/root", pid), 0, unix.STATX_MNT_ID, &want); err != nil || want.Mask&unix.STATX_MNT_ID == 0 {
+				t.Fatalf("statx of the root of %s: %v, mask %#x; want a mount ID", command, err, want.Mask)
+			}
+			tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+			if err != nil {
+				t.Fatalf("Error listing the threads of %s: %v", command, err)
+			}
+			for _, task := range tasks {
+				// A thread that exited has no link.
+				var root unix.Statx_t
+				if err := unix.Statx(unix.AT_FDCWD, fmt.Sprintf("/proc/%d/task/%s/root", pid, task.Name()), 0, unix.STATX_MNT_ID, &root); err == nil && root.Mnt_id != want.Mnt_id {
+					t.Errorf("%s: the root of thread %s is in the mount %d, want the mount %d of the root of the process", command, task.Name(), root.Mnt_id, want.Mnt_id)
+				}
+			}
+		}
+	})
 	t.Run("sentry", func(t *testing.T) {
 		if got := c.Sandbox.Getpid(); got != pid {
 			t.Errorf("Sandbox PID changed from %d to %d across start", pid, got)
@@ -250,6 +358,19 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		}
 		if d := sandboxposture.Diff(sandboxposture.Expected(opts), got); d != "" {
 			t.Errorf("Sandbox %d: %s", pid, d)
+		}
+		if tc.passFile && !slices.Contains(got.FDs.Links, passedPath) {
+			t.Errorf("Sandbox %d does not hold the passed file %q; links: %q", pid, passedPath, got.FDs.Links)
+		}
+		// The close of the root FD waits like an unmount, so it stays open.
+		if n := got.FDs.Counts[sandboxposture.FDOwnRoot]; opts.EmptyRoot() && n != 1 {
+			t.Errorf("Sandbox %d holds %d FDs to its root directory, want 1", pid, n)
+		}
+		for _, link := range got.FDs.Links {
+			// A mount namespace FD is `mnt:[<inode>]`.
+			if strings.Contains(link, gvisorbinaries.ProcUmounter.Name) || strings.HasPrefix(link, "mnt:[") {
+				t.Errorf("Sandbox %d holds %q", pid, link)
+			}
 		}
 	})
 	t.Run("gofer", func(t *testing.T) {

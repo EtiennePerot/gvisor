@@ -123,7 +123,7 @@ calls made by the sandboxed processes.
 
 The gVisor Sentry runs in a very restricted environment, leveraging all of the
 Linux kernel security primitives available (system call filtering, namespacing,
-cgroups, `pivot_root(2)`, etc.). Its system call filter prohibits system calls
+cgroups, an isolated root, etc.). Its system call filter prohibits system calls
 like `exec(2)`, `connect(2)`, and their respective variants (with caveats
 depending on sandbox configurations). It has an isolated view of the host
 filesystem using mount namespaces, and runs as in an isolated user namespace
@@ -269,7 +269,7 @@ filesystem by default, as `runsc do` is just a convenience feature to test out
 gVisor quickly. In real-world usage, when runsc is used as an OCI container
 runtime, host filesystem mappings are strictly defined by the OCI runtime
 configuration and gVisor will only expose the paths that the OCI configuration
-dictates should be exposed (and will `pivot_root(2)` away from being able to
+dictates should be exposed (and will change its root directory so that it cannot
 access any other host directory, for defense in depth). For this reason, when
 testing gVisor from a security standpoint, it's better to
 [install it as a Docker runtime](https://gvisor.dev/docs/user_guide/quick_start/docker/),

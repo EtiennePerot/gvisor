@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostos"
 )
 
 // Reference describes the posture of process the sandbox was launched from.
@@ -235,6 +236,7 @@ type ExpectedOpts struct {
 
 	// ExtraRootEntries, ExtraFDClasses and ExtraMounts widen the corresponding
 	// expectations.
+	// ExtraRootEntries and ExtraMounts have no effect with `EmptyRoot`.
 	ExtraRootEntries []string
 	ExtraFDClasses   []string
 	ExtraMounts      []string
@@ -243,6 +245,23 @@ type ExpectedOpts struct {
 // HostNetwork returns true if the sandbox is using hostinet.
 func (e *ExpectedOpts) HostNetwork() bool {
 	return e.NetworkMode == "host"
+}
+
+// EmptyRoot returns true if the root of the sandbox is an empty tmpfs that is
+// in no mount namespace.
+// See `prewarmerCanMakeMountNamespace` and `canOpenTreeNamespace` in
+// `runsc/sandbox/sandbox.go`.
+// Does not model a rootless EUID, the TPU proxy or RDMA.
+func (e *ExpectedOpts) EmptyRoot() bool {
+	if !e.DirectFS || e.CgoEnabled || e.NetworkMode == "plugin" {
+		return false
+	}
+	// `open_tree(2)` can make a mount namespace as of Linux 7.0.
+	version, err := hostos.KernelVersion()
+	if err != nil {
+		panic(fmt.Sprintf("cannot get the kernel version: %v", err))
+	}
+	return version.AtLeast(7, 0)
 }
 
 // Expected returns the posture a sandbox started with the given configuration
@@ -357,6 +376,11 @@ func expectedFilesystem(opts ExpectedOpts) Filesystem {
 
 	mounts := []string{"/ tmpfs ro,nosuid,nodev,noexec"}
 	mounts = append(mounts, opts.ExtraMounts...)
+	if opts.EmptyRoot() {
+		// The mount table of a process lists only what the process can reach
+		// from its root.
+		entries, mounts = nil, nil
+	}
 
 	sort.Strings(entries)
 	sort.Strings(mounts)
@@ -384,6 +408,10 @@ func expectedFDs(opts ExpectedOpts) FDTable {
 		// without gofer roundtrip.
 		classes = append(classes, FDDirectory, FDSymlink)
 		hasDirs = true
+	}
+	if opts.EmptyRoot() {
+		// The Sentry keeps the FD of its root tmpfs open.
+		classes = append(classes, FDOwnRoot)
 	}
 	classes = append(classes, opts.ExtraFDClasses...)
 	return FDTable{

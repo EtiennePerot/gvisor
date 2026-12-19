@@ -133,10 +133,7 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 		return util.Errorf("Rootless mode not supported with %q", r.Name())
 	}
 
-	bundleDir := r.bundleDir
-	if bundleDir == "" {
-		bundleDir = getwdOrDie()
-	}
+	bundleDir := absBundleDirOrDie(r.bundleDir)
 	if r.imagePath == "" {
 		return util.Errorf("image-path flag must be provided")
 	}

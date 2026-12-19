@@ -81,15 +81,14 @@ func TestChroot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error listing %q: %v", chroot, err)
 	}
-	if want, got := 2, len(fi); want != got {
-		t.Fatalf("chroot dir got %d entries, want %d", got, want)
+	// The root that the sandbox prepares holds only /etc and /proc.
+	// In a mount namespace without host mounts, it is empty.
+	var names []string
+	for _, f := range fi {
+		names = append(names, f.Name())
 	}
-
-	// chroot dir is prepared by runsc and should contains only /etc and /proc.
-	for i, want := range []string{"etc", "proc"} {
-		if got := fi[i].Name(); got != want {
-			t.Errorf("chroot got child %v, want %v", got, want)
-		}
+	if got := strings.Join(names, " "); got != "" && got != "etc proc" {
+		t.Errorf("chroot holds %q, want nothing, or etc and proc", got)
 	}
 
 	d.CleanUp(ctx)

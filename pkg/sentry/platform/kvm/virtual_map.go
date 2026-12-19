@@ -18,12 +18,12 @@ import (
 	"bufio"
 	"fmt"
 	"io"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 )
 
 type virtualRegion struct {
@@ -64,8 +64,7 @@ func mmioVirtualRegion(r virtualRegion) bool {
 //
 // Unlike mappedRegions, these are not consistent over time.
 func applyVirtualRegions(fn func(vr virtualRegion) bool) error {
-	// Open /proc/self/maps.
-	f, err := os.Open("/proc/self/maps")
+	f, err := hostmm.OpenSelfMaps()
 	if err != nil {
 		return err
 	}

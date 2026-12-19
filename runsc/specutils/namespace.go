@@ -217,17 +217,17 @@ func SetUIDGIDMappings(cmd *exec.Cmd, s *specs.Spec) {
 	}
 }
 
-// HasCapabilities returns true if the user has all capabilities in 'cs'.
+// HasCapabilities returns true if the calling thread has all capabilities in
+// `cs` in its effective set.
+// Does not read procfs.
 func HasCapabilities(cs ...capability.Cap) bool {
-	caps, err := capability.NewPid2(0)
-	if err != nil {
-		return false
-	}
-	if err := caps.Load(); err != nil {
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
 		return false
 	}
 	for _, c := range cs {
-		if !caps.Get(capability.EFFECTIVE, c) {
+		if data[c/32].Effective&(1<<(c%32)) == 0 {
 			return false
 		}
 	}

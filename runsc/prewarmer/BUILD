@@ -53,5 +53,9 @@ go_test(
         ":prewarmer_binary",
         "//:release",
     ],
-    deps = ["//pkg/test/testutil"],
+    deps = [
+        "//pkg/hostos",
+        "//pkg/test/testutil",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )

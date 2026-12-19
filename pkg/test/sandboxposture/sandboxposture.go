@@ -189,6 +189,12 @@ const (
 	// FDErrorLog is an FD to the error log (`--log`) of the process.
 	FDErrorLog = "error-log"
 
+	// FDOwnRoot is an FD to the root directory of the process itself.
+	FDOwnRoot = "own-root"
+
+	// FDProcfsFile is an FD to a regular file of procfs.
+	FDProcfsFile = "procfs-file"
+
 	// FDAnonPrefix prefixes anonymous inode FDs, e.g. "anon:eventfd".
 	FDAnonPrefix = "anon:"
 
@@ -340,7 +346,8 @@ type FDTable struct {
 	// than expected is not a regression.
 	Classes []string `posture:"subset"`
 
-	// HasDirectories reports whether the process holds any directory FD.
+	// HasDirectories reports whether the process holds any directory FD
+	// other than `FDOwnRoot`.
 	//
 	// This is critical because a directory FD grants the ability to reach
 	// anything under it, and survives `chroot` and `pivot_root`.
@@ -1105,6 +1112,11 @@ func collectFDs(p, ref *proc) (FDTable, error) {
 		return t, fmt.Errorf("reading %s: %w", fdDir, err)
 	}
 
+	var root unix.Stat_t
+	if err := unix.Stat(p.path("root"), &root); err != nil {
+		return t, fmt.Errorf("stat of the root directory: %w", err)
+	}
+
 	classes := make(map[string]int)
 	links := make(map[string]bool)
 	for _, ent := range ents {
@@ -1126,6 +1138,15 @@ func collectFDs(p, ref *proc) (FDTable, error) {
 		class := classifyFD(link, mode)
 		if isErrorLog {
 			class = FDErrorLog
+		}
+		if class == FDDirectory && st.Dev == root.Dev && st.Ino == root.Ino {
+			class = FDOwnRoot
+		}
+		if class == FDRegular {
+			var statfs unix.Statfs_t
+			if err := unix.Statfs(full, &statfs); err == nil && statfs.Type == unix.PROC_SUPER_MAGIC {
+				class = FDProcfsFile
+			}
 		}
 		classes[class]++
 		links[inodeRE.ReplaceAllString(link, "[N]")] = true

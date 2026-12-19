@@ -91,40 +91,52 @@ func WriteMounts(mountsFD int, mounts []specutils.ResolvedMount) error {
 // There are some gVisor-specific quirks:
 //   - The gofer runs with minimal capabilities (see runsc/cmd/gofer.go).
 //     However, gofer startup requires more capabilities (for example,
-//     pivot_root(2) requires CAP_SYS_ADMIN).
-//   - As a result, the gofer sets up the container rootfs, does pivot_root(2),
+//     mount(2) requires CAP_SYS_ADMIN).
+//   - As a result, the gofer sets up the container rootfs, switches its root,
 //     and then re-executes itself while dropping extra capabilities.
 //   - To re-execute itself, it requires access to `/proc/self/exe` after
-//     pivot_root(2).
+//     the root switch.
 //
-// For this reason, we can't just pivot_root(2) into the container rootfs path
+// For this reason, we can't just switch the root to the container rootfs path
 // (i.e. spec.Root.Path), as it would mean bind-mounting host /proc inside
 // spec.Root.Path, which might be a read-only filesystem.
 //
 // Furthermore, createContainer hooks from the OCI spec need to run before the
-// pivot_root(2) and expect the container rootfs to be prepared at
+// root switch and expect the container rootfs to be prepared at
 // spec.Root.Path with all the bind-mounts in place.
 //
 // To satisfy all of these requirements, this is the approach we take:
-//  1. Create a staging tmpfs at /proc/fs and bind-mount host /proc at
-//     /proc/fs/proc.
-//  2. Bind the lisafs root at /proc/fs/root, or at spec.Root.Path if the
-//     NVIDIA toolkit or createContainer hooks need it there. Wait for runsc
-//     to configure the toolkit if requested and finish opening filestores.
+//  1. We mount a tmpfs for the new root (see `MountRootTmpfs`), which is then
+//     the working directory, and bind-mount host /proc at ./proc.
+//  2. Bind the lisafs root at ./root, or at spec.Root.Path if the NVIDIA
+//     toolkit or createContainer hooks need it there. Wait for runsc to
+//     configure the toolkit if requested and finish opening filestores.
 //  3. With createContainer hooks, install the OCI mounts at spec.Root.Path,
-//     run the hooks, then copy the tree to /proc/fs/root. Otherwise, copy any
-//     GPU-prepared root to /proc/fs/root before installing the OCI mounts there.
-//  4. We remount the tmpfs at /proc/fs as read-only, then pivot_root(2) into
-//     it. Now host procfs is accessible via /proc/ and container rootfs is
-//     accessible via /root.
+//     run the hooks, then copy the tree to ./root. Otherwise, copy any
+//     GPU-prepared root to ./root before installing the OCI mounts there.
+//  4. We remount the tmpfs as read-only and make it the root (see
+//     `RootTmpfs.Switch`). Now host procfs is accessible via /proc/ and
+//     container rootfs is accessible via /root.
 //  5. We re-exec the gofer binary and drop extra capabilities.
 //  6. We unmount the /proc bind mount.
 //  7. We chroot(2) into /root (note that the gofer runs with CAP_SYS_CHROOT).
 //
 // This function does steps 1-4.
+// `mountOpener` and `syncChroot` run with the new root as the working
+// directory.
 //
 // mountConfs is in the order that [specutils.MountConfs] takes it.
+//
+// Preconditions: Host paths of `spec` are absolute.
 func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.GoferMountConf, devIoFD int, mountOpener MountOpener, syncChroot func(gpuHook bool) error, containerID string, bundleDir string) error {
+	if !filepath.IsAbs(spec.Root.Path) {
+		return fmt.Errorf("host path %q of the spec is not absolute", spec.Root.Path)
+	}
+	for _, m := range spec.Mounts {
+		if specutils.IsGoferMount(m) && !filepath.IsAbs(m.Source) {
+			return fmt.Errorf("host path %q of the spec is not absolute", m.Source)
+		}
+	}
 	rootfsConf := mountConfs[0]
 	hasCreateContainerHooks := spec.Hooks != nil && len(spec.Hooks.CreateContainer) > 0
 	runCreateHooks := rootfsConf.ShouldUseLisafs() && hasCreateContainerHooks
@@ -144,53 +156,73 @@ func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.G
 
 	// Convert all shared mounts into slaves to be sure that nothing will be
 	// propagated outside of our namespace.
-	procPath := "/proc"
+	const procPath = "/proc"
 	if err := specutils.SafeMount("", "/", "", unix.MS_SLAVE|unix.MS_REC, "", procPath); err != nil {
 		util.Fatalf("error converting mounts: %v", err)
 	}
 
 	goferRootFs := spec.Root.Path
 
+	// rootTmpfsDir holds the new root when it cannot go beneath the current
+	// root.
+	const rootTmpfsDir = "/proc/fs"
+	var rootTmpfs *RootTmpfs
+	// startDirFD is the directory that hooks run in.
+	// The directory that the gofer started in, or `/` if that cannot be
+	// opened.
+	startDirFD := -1
 	if !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
-		// runsc can't be re-executed without /proc, so we create a tmpfs mount,
-		// mount ./proc and ./root there, then move this mount to the root and after
-		// setCapsAndCallSelf, runsc will chroot into /root.
+		var err error
+		// `MountRootTmpfs` changes the working directory.
+		if runCreateHooks {
+			startDirFD, err = unix.Open(".", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				// For example, an inherited working directory without
+				// search permission.
+				log.Warningf("Cannot open the working directory: %v. Hooks will run in the root directory.", err)
+				startDirFD, err = unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			}
+			if err != nil {
+				util.Fatalf("error opening the root directory: %v", err)
+			}
+			defer unix.Close(startDirFD)
+		}
+		// runsc can't be re-executed without /proc, so the new root holds
+		// ./proc and ./root, and after SetCapsAndCallSelf, runsc will chroot
+		// into /root.
 		//
-		// We need a directory to construct a new root and we know that
-		// runsc can't start without /proc, so we can use it for this.
-		flags := uintptr(unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC)
-		if err := specutils.SafeMount("runsc-root", "/proc/fs", "tmpfs", flags, "", procPath); err != nil {
-			util.Fatalf("error mounting tmpfs: %v", err)
+		// If the new root cannot be mounted beneath the current root, it
+		// needs a directory. We know that runsc can't start without /proc,
+		// so we can use it for this.
+		// Unbindable in both layouts.
+		// At `rootTmpfsDir`, so that the recursive bind of /proc below does
+		// not copy it.
+		// Beneath the root, so that a bind of the working directory fails.
+		if rootTmpfs, err = MountRootTmpfs(rootTmpfsDir, true /* unbindable */); err != nil {
+			util.Fatalf("error mounting the new root: %v", err)
 		}
-		if err := unix.Mount("", "/proc/fs", "", unix.MS_UNBINDABLE, ""); err != nil {
-			util.Fatalf("error setting MS_UNBINDABLE")
+		// Prepare the tree structure of the new root.
+		for _, d := range []string{"proc", "root", "etc"} {
+			if err := os.Mkdir(d, 0755); err != nil {
+				util.Fatalf("error creating %s in the new root: %v", d, err)
+			}
 		}
-		// Prepare tree structure for pivot_root(2).
-		if err := os.Mkdir("/proc/fs/proc", 0755); err != nil {
-			util.Fatalf("error creating /proc/fs/proc: %v", err)
-		}
-		if err := os.Mkdir("/proc/fs/root", 0755); err != nil {
-			util.Fatalf("error creating /proc/fs/root: %v", err)
-		}
-		if err := os.Mkdir("/proc/fs/etc", 0755); err != nil {
-			util.Fatalf("error creating /proc/fs/etc: %v", err)
-		}
-		// This cannot use SafeMount because there's no available procfs. But we
-		// know that /proc/fs is an empty tmpfs mount, so this is safe.
-		if err := unix.Mount("/proc", "/proc/fs/proc", "", flags|unix.MS_RDONLY|unix.MS_BIND|unix.MS_REC, ""); err != nil {
-			util.Fatalf("error mounting /proc/fs/proc: %v", err)
+		// The new root is an empty tmpfs mount, so this is safe without
+		// SafeMount.
+		if err := unix.Mount("/proc", "proc", "", rootTmpfsFlags|unix.MS_RDONLY|unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			util.Fatalf("error mounting proc in the new root: %v", err)
 		}
 		// self/fd is bind-mounted, so that the FD returned by
 		// OpenProcSelfFD() does not allow escapes with walking ".." .
-		if err := unix.Mount("/proc/fs/proc/self/fd", "/proc/fs/"+ProcFDBindMount,
-			"", unix.MS_RDONLY|unix.MS_BIND|flags, ""); err != nil {
+		// `ProcFDBindMount` is a path in the new root.
+		if err := unix.Mount("proc/self/fd", filepath.Join(".", ProcFDBindMount),
+			"", unix.MS_RDONLY|unix.MS_BIND|rootTmpfsFlags, ""); err != nil {
 			util.Fatalf("error mounting proc/self/fd: %v", err)
 		}
-		if err := CopyFile("/proc/fs/etc/localtime", "/etc/localtime"); err != nil {
+		if err := CopyFile("etc/localtime", "/etc/localtime"); err != nil {
 			log.Warningf("Failed to copy /etc/localtime: %v. UTC timezone will be used.", err)
 		}
-		goferRootFs = "/proc/fs/root"
-		procPath = "/proc/fs/proc"
+		goferRootFs = "root"
 	} else if rootfsConf.ShouldUseLisafs() && !gpuHook && syncChroot != nil {
 		// Without staging, the root is bound over itself. Let runsc open
 		// writable filestores on the original mount so the new bind can
@@ -201,9 +233,9 @@ func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.G
 		syncChroot = nil
 	}
 
-	// Prefer the named staging path. If spec.Root.Path is "/", a self-bind
-	// would cover the process root. Absolute lookups would still start at
-	// the original root mount beneath it.
+	// Prefer the staging directory in the new root. If spec.Root.Path is "/",
+	// a self-bind would cover the process root. Absolute lookups would still
+	// start at the original root mount beneath it.
 	root := goferRootFs
 	if needsSpecRoot {
 		root = spec.Root.Path
@@ -256,11 +288,33 @@ func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.G
 			Bundle:      bundleDir,
 			Annotations: spec.Annotations,
 		}
+		if rootTmpfs != nil {
+			if err := unix.Fchdir(startDirFD); err != nil {
+				return fmt.Errorf("changing the working directory for hooks: %w", err)
+			}
+		}
 		if err := specutils.ExecuteHooks(spec.Hooks.CreateContainer, state); err != nil {
 			return fmt.Errorf("executing createContainer hooks: %w", err)
 		}
+		if rootTmpfs != nil {
+			if err := unix.Fchdir(rootTmpfs.dirFD); err != nil {
+				return fmt.Errorf("changing the working directory to the new root after hooks: %w", err)
+			}
+		}
 	}
 	if needsSpecRoot {
+		if rootTmpfs != nil && rootTmpfs.oldRootID != 0 {
+			// The NVIDIA toolkit and the hooks can make mounts shared.
+			// With the tmpfs at `rootTmpfsDir`, `pivot_root(2)` fails if the
+			// mount that holds that directory is shared.
+			// We make the same refusal here.
+			// A shared prepared root is not refused.
+			// The unmount of the old root then also unmounts the mounts on
+			// its peer, the bind below, as with `pivot_root(2)`.
+			if err := checkMountNotShared(rootTmpfsDir); err != nil {
+				return fmt.Errorf("cannot switch root after the hooks and the NVIDIA toolkit: %w", err)
+			}
+		}
 		if err := specutils.SafeMount(root, goferRootFs, "", unix.MS_BIND|unix.MS_REC, "", procPath); err != nil {
 			return fmt.Errorf("binding prepared rootfs to gofer root: %w", err)
 		}
@@ -293,14 +347,8 @@ func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.G
 	}
 
 	if !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
-		if err := unix.Mount("", "/proc/fs", "", unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
-			util.Fatalf("cannot remount /proc/fs as read-only: %v", err)
-		}
-		if err := PivotRoot("/proc/fs"); err != nil {
+		if err := rootTmpfs.Switch(); err != nil {
 			util.Fatalf("failed to change the root file system: %v", err)
-		}
-		if err := os.Chdir("/"); err != nil {
-			util.Fatalf("failed to change working directory")
 		}
 	}
 	return nil

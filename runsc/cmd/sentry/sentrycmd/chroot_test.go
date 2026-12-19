@@ -15,20 +15,51 @@
 package sentrycmd
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostos"
+	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/hostmm"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
+// Environment variables for a re-executed test binary.
+// The child changes the mounts of its mount namespace, so it must not run in
+// the one of the test.
+const (
+	// setUpChrootEnv makes the child run `setUpChrootChild` in the mode that is
+	// its value.
+	setUpChrootEnv = "SENTRYCMD_TEST_SET_UP_CHROOT"
+	// parentMountNSEnv holds the mount namespace of the test.
+	parentMountNSEnv = "SENTRYCMD_TEST_PARENT_MNTNS"
+)
+
 func TestMain(m *testing.M) {
+	if mode := os.Getenv(setUpChrootEnv); mode != "" {
+		// The child changes the personality of this thread.
+		runtime.LockOSThread()
+		if err := setUpChrootChild(mode); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	flag.Parse()
 	if err := specutils.MaybeRunAsRoot(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error running as root: %v", err)
@@ -53,7 +84,9 @@ func setup(t *testing.T) (string, string) {
 			t.Fatalf("failed to unmount gvisor chroot: %v", err)
 		}
 	})
-	return testDir, gvisorChroot
+	// The chroot is the working directory, as in `setUpChroot`.
+	t.Chdir(gvisorChroot)
+	return testDir, "."
 }
 
 func TestTPUProxyV5(t *testing.T) {
@@ -220,4 +253,225 @@ func writeFile(t *testing.T, fpath string, contents string) {
 	}
 	f.WriteString(contents)
 	f.Close()
+}
+
+// setUpChrootChild runs `setUpChroot`.
+// Prints `"ok"` if the peers of the mounts below the old root stay mounted.
+// `mode` is `"default"` or `"old-kernel"`.
+// With `"old-kernel"`, uname(2) reports a kernel release before 7.1, so that
+// the chroot is mounted at the temporary directory.
+// A mode that starts with `"empty-root"` runs `enterEmptyRootChild` instead.
+func setUpChrootChild(mode string) error {
+	mountNS, err := os.Readlink("/proc/self/ns/mnt")
+	if err != nil {
+		return err
+	}
+	if parent := os.Getenv(parentMountNSEnv); parent == "" || mountNS == parent {
+		return fmt.Errorf("refusing to change the mounts of %s: it is not known to be a new mount namespace", mountNS)
+	}
+	if strings.HasPrefix(mode, "empty-root") {
+		return enterEmptyRootChild(mode)
+	}
+	if mode == "old-kernel" {
+		// uname(2) reports a 2.6 release.
+		const uname26 = 0x0020000 // `UNAME26` from `<linux/personality.h>`
+		if _, _, errno := unix.Syscall(unix.SYS_PERSONALITY, uname26, 0, 0); errno != 0 {
+			return fmt.Errorf("personality: %w", errno)
+		}
+	}
+	// The mounts of a host are shared mounts, and the new mount namespace of a
+	// Sentry holds peers of them.
+	// We make the mounts of this mount namespace shared mounts with peers in a
+	// copy that is not mounted, with a mount on a mount below the root.
+	// The mounts of a build container are private.
+	// The first change makes sure that nothing propagates to the mount
+	// namespace of the test, whatever `setUpChroot` does.
+	if err := unix.Mount("", "/", "", unix.MS_SLAVE|unix.MS_REC, ""); err != nil {
+		return fmt.Errorf("making mounts slave: %w", err)
+	}
+	peerDir := filepath.Join(os.TempDir(), "peer")
+	nested := filepath.Join(peerDir, "nested")
+	for _, d := range []string{peerDir, nested} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			return err
+		}
+		if err := unix.Mount("test", d, "tmpfs", 0, ""); err != nil {
+			return fmt.Errorf("mounting tmpfs at %q: %w", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(nested, "marker"), nil, 0644); err != nil {
+		return err
+	}
+	if err := unix.Mount("", "/", "", unix.MS_SHARED|unix.MS_REC, ""); err != nil {
+		return fmt.Errorf("making mounts shared: %w", err)
+	}
+	peerTreeFD, err := unix.OpenTree(unix.AT_FDCWD, "/", unix.OPEN_TREE_CLONE|unix.AT_RECURSIVE|unix.OPEN_TREE_CLOEXEC)
+	if err != nil {
+		return fmt.Errorf("copying the mounts: %w", err)
+	}
+	defer unix.Close(peerTreeFD)
+	// The test reads where the chroot is mounted from the log.
+	log.SetLevel(log.Debug)
+	if err := setUpChroot(&specs.Spec{}, &config.Config{DirectFS: true}, nil /* timer */); err != nil {
+		return err
+	}
+	// The unmount of the old root did not propagate to the peers.
+	var marker unix.Stat_t
+	if err := unix.Fstatat(peerTreeFD, strings.TrimPrefix(filepath.Join(nested, "marker"), "/"), &marker, 0); err != nil {
+		return fmt.Errorf("the peer of a mount below the old root is not mounted any more: %w", err)
+	}
+	fmt.Println("ok")
+	return nil
+}
+
+// enterEmptyRootChild runs `enterEmptyRoot`, then reads the memory mappings,
+// validates the open FDs and checks `specutils.HasCapabilities`.
+// Prints `"ok"` on success.
+// The mode `"empty-root,stray-directory"` opens a directory, which
+// `validateOpenFDs` must refuse.
+// The mode `"empty-root,passed-directory"` opens a directory that is a passed
+// FD, which `validateOpenFDs` must accept with a warning.
+// The mode `"empty-root,unlistable"` gives `validateOpenFDs` no FD directory,
+// which it must refuse.
+func enterEmptyRootChild(mode string) error {
+	procSelfFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	rootTmpfsFD, err := enterEmptyRoot()
+	if err != nil {
+		return err
+	}
+	// Each reader starts at the first mapping.
+	for i := 0; i < 2; i++ {
+		maps, err := hostmm.OpenSelfMaps()
+		if err != nil {
+			return err
+		}
+		data, err := io.ReadAll(maps)
+		if err != nil || !bytes.Contains(data, []byte("[vdso]")) || maps.Close() != nil {
+			return fmt.Errorf("read %d of the memory mappings: %q (err: %v), want the vDSO", i, data, err)
+		}
+	}
+	if err := hostmm.SelfMaps.Close(); err != nil {
+		return err
+	}
+	if mode == "empty-root,unlistable" {
+		validateOpenFDs(-1, nil, rootTmpfsFD)
+		fmt.Println("ok")
+		return nil
+	}
+	var passFDs []sentryapi.FDMapping
+	if mode != "empty-root" {
+		// The list of the open FDs is longer than one read of directory
+		// entries by `fsutil.ForEachDirent` (8192 bytes, 341 entries), and the
+		// directory is its last entry.
+		for i := 0; i < 400; i++ {
+			if _, err := unix.Dup(1); err != nil {
+				return err
+			}
+		}
+		dirFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		if err != nil {
+			return err
+		}
+		if mode == "empty-root,passed-directory" {
+			passFDs = []sentryapi.FDMapping{{Host: dirFD}}
+		}
+		// `validateOpenFDs` lists from the first entry, also when the offset
+		// of the directory FD is after the last entry.
+		if _, err := unix.Seek(procSelfFD, 1<<20, io.SeekStart); err != nil {
+			return err
+		}
+	}
+	validateOpenFDs(procSelfFD, passFDs, rootTmpfsFD)
+	// A capability that is only in the permitted set is not held.
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		return err
+	}
+	data[0].Effective &^= 1 << uint(capability.CAP_SYS_CHROOT)
+	if err := unix.Capset(&hdr, &data[0]); err != nil {
+		return err
+	}
+	if specutils.HasCapabilities(capability.CAP_SYS_CHROOT) || specutils.HasCapabilities(capability.CAP_SYS_ADMIN, capability.CAP_SYS_CHROOT) || !specutils.HasCapabilities(capability.CAP_SYS_ADMIN) {
+		return fmt.Errorf("HasCapabilities with CAP_SYS_CHROOT only in the permitted set: want false with it and true for CAP_SYS_ADMIN")
+	}
+	fmt.Println("ok")
+	return nil
+}
+
+// TestEnterEmptyRoot checks that a process in an empty root can read its
+// memory mappings and its capabilities, and that `validateOpenFDs` sees its
+// FDs there.
+func TestEnterEmptyRoot(t *testing.T) {
+	mountNS, err := os.Readlink("/proc/self/ns/mnt")
+	if err != nil {
+		t.Fatalf("reading the mount namespace: %v", err)
+	}
+	for mode, want := range map[string]struct {
+		ok  bool
+		log string
+	}{
+		"empty-root":                  {ok: true},
+		"empty-root,stray-directory":  {log: "is a directory for /"},
+		"empty-root,passed-directory": {ok: true, log: "which is a directory for /"},
+		"empty-root,unlistable":       {log: "cannot list the open FDs"},
+	} {
+		cmd := exec.Command("/proc/self/exe")
+		cmd.Env = append(os.Environ(), setUpChrootEnv+"="+mode, parentMountNSEnv+"="+mountNS)
+		cmd.SysProcAttr = &unix.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if got := strings.TrimSpace(string(out)); (got == "ok") != want.ok || (err == nil) != want.ok || !strings.Contains(stderr.String(), want.log) {
+			t.Errorf("%s: child printed %q (err: %v), log:\n%s\nwant success: %t, and %q in the log", mode, got, err, stderr.String(), want.ok, want.log)
+		}
+	}
+}
+
+// TestSetUpChroot runs `setUpChroot` with the chroot beneath the old root where
+// the kernel can do it, and at the temporary directory.
+// Checks where the log says the chroot is mounted, and that the peers of the
+// mounts below the old root stay mounted.
+func TestSetUpChroot(t *testing.T) {
+	kernelVersion, err := hostos.KernelVersion()
+	if err != nil {
+		t.Fatalf("hostos.KernelVersion() failed: %v", err)
+	}
+	mountNS, err := os.Readlink("/proc/self/ns/mnt")
+	if err != nil {
+		t.Fatalf("reading the mount namespace: %v", err)
+	}
+	for _, mode := range []string{"default", "old-kernel"} {
+		t.Run(mode, func(t *testing.T) {
+			// The chroot can be mounted at the temporary directory, which
+			// must not have a symlink in its path.
+			tmpDir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("filepath.EvalSymlinks(t.TempDir()) failed: %v", err)
+			}
+			cmd := exec.Command("/proc/self/exe")
+			cmd.Env = append(os.Environ(), setUpChrootEnv+"="+mode, parentMountNSEnv+"="+mountNS, "TMPDIR="+tmpDir)
+			cmd.SysProcAttr = &unix.SysProcAttr{Cloneflags: unix.CLONE_NEWNS}
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if got := strings.TrimSpace(string(out)); err != nil || got != "ok" {
+				t.Fatalf("child: %q, %v; want %q\n%s", got, err, "ok", stderr.String())
+			}
+			// The chroot is beneath the old root where the kernel can do it.
+			// If not, it is at the temporary directory, and the child warns
+			// about performance.
+			atTmpDir := !kernelVersion.AtLeast(7, 1) || mode == "old-kernel"
+			wantLog := "Mounted the new root beneath the old root"
+			if atTmpDir {
+				wantLog = fmt.Sprintf("Mounted the new root at %q", tmpDir)
+			}
+			if !strings.Contains(stderr.String(), wantLog) {
+				t.Errorf("the log does not have %q; log:\n%s", wantLog, stderr.String())
+			}
+		})
+	}
 }
