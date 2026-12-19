@@ -1022,6 +1022,62 @@ func TestIPv6ExtHdrIter(t *testing.T) {
 	}
 }
 
+func TestIPv6ExtHdrIterHeaderOffset(t *testing.T) {
+	tests := []struct {
+		name      string
+		extHdrID  IPv6ExtensionHeaderIdentifier
+		hdrExtLen uint8
+		wantOff   uint32
+	}{
+		{
+			name:      "destination options 256 bytes",
+			extHdrID:  IPv6DestinationOptionsExtHdrIdentifier,
+			hdrExtLen: 31, // (31+1)*8 = 256
+			wantOff:   IPv6FixedHeaderSize + 256,
+		},
+		{
+			name:      "hop-by-hop 264 bytes",
+			extHdrID:  IPv6HopByHopOptionsExtHdrIdentifier,
+			hdrExtLen: 32, // (32+1)*8 = 264
+			wantOff:   IPv6FixedHeaderSize + 264,
+		},
+		{
+			name:      "routing 2048 bytes",
+			extHdrID:  IPv6RoutingExtHdrIdentifier,
+			hdrExtLen: 255, // (255+1)*8 = 2048
+			wantOff:   IPv6FixedHeaderSize + 2048,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			extLen := (int(tc.hdrExtLen) + 1) * ipv6ExtHdrLenBytesPerUnit
+			payload := make([]byte, extLen+TCPMinimumSize)
+			payload[0] = uint8(TCPProtocolNumber)
+			payload[1] = tc.hdrExtLen
+
+			it := MakeIPv6PayloadIterator(tc.extHdrID, buffer.MakeWithData(payload))
+			defer it.Release()
+
+			extHdr, done, err := it.Next()
+			if err != nil || done {
+				t.Fatalf("first it.Next() = (%T, %t, %v), want header", extHdr, done, err)
+			}
+			extHdr.Release()
+
+			rawHdr, done, err := it.Next()
+			if err != nil || done {
+				t.Fatalf("second it.Next() = (%T, %t, %v), want raw payload", rawHdr, done, err)
+			}
+			defer rawHdr.Release()
+
+			if got := it.HeaderOffset(); got != tc.wantOff {
+				t.Errorf("it.HeaderOffset() = %d, want %d", got, tc.wantOff)
+			}
+		})
+	}
+}
+
 var _ IPv6SerializableHopByHopOption = (*dummyHbHOptionSerializer)(nil)
 
 // dummyHbHOptionSerializer provides a generic implementation of

@@ -450,6 +450,7 @@ func (gd *GRO) dispatch6(pkt *stack.PacketBuffer) {
 		transProto = tcpip.TransportProtocolNumber(it.NextHeaderIdentifier())
 		extHdr, done, err := it.Next()
 		if err != nil {
+			it.Release()
 			gd.handlePacket(pkt)
 			return
 		}
@@ -472,6 +473,7 @@ func (gd *GRO) dispatch6(pkt *stack.PacketBuffer) {
 			break
 		}
 	}
+	it.Release()
 
 	hdrBytes, ok = pkt.Data().PullUp(ipHdrSize + header.TCPMinimumSize)
 	if !ok {

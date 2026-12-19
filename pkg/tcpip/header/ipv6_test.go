@@ -601,6 +601,88 @@ func TestTryParseTransportProtocol(t *testing.T) {
 			wantProto:   header.TCPProtocolNumber,
 			wantSuccess: false,
 		},
+		{
+			name: "DstHdrMaxLenTruncated",
+			buf: func() []byte {
+				b := make([]byte, header.IPv6MinimumSize+2)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6DestinationOptionsExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.IPv6DestinationOptionsExtHdrIdentifier)
+				b[header.IPv6MinimumSize+1] = 255 // (255+1)*8 = 2048 bytes.
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6DestinationOptionsExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "DstHdrMaxLenOneShort",
+			buf: func() []byte {
+				const extLen = (255 + 1) * 8
+				b := make([]byte, header.IPv6MinimumSize+extLen-1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6DestinationOptionsExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6DestinationOptionsExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "DstHdrMaxLenTCP",
+			buf: func() []byte {
+				const extLen = (255 + 1) * 8
+				b := make([]byte, header.IPv6MinimumSize+extLen+1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6DestinationOptionsExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   header.TCPProtocolNumber,
+			wantSuccess: true,
+		},
+		{
+			name: "AuthHdrLen254Truncated",
+			buf: func() []byte {
+				b := make([]byte, header.IPv6MinimumSize+2)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6AuthenticationExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.IPv6AuthenticationExtHdrIdentifier)
+				b[header.IPv6MinimumSize+1] = 254 // (254+2)*4 = 1024 bytes.
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6AuthenticationExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "AuthHdrLen255Truncated",
+			buf: func() []byte {
+				const extLen = (255 + 2) * 4
+				b := make([]byte, header.IPv6MinimumSize+extLen-1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6AuthenticationExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6AuthenticationExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "AuthHdrLen255TCP",
+			buf: func() []byte {
+				const extLen = (255 + 2) * 4
+				b := make([]byte, header.IPv6MinimumSize+extLen+1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6AuthenticationExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   header.TCPProtocolNumber,
+			wantSuccess: true,
+		},
 	}
 
 	for _, test := range tests {
