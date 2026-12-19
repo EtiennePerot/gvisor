@@ -1997,8 +1997,8 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		return nil, nil, nil, nil, fmt.Errorf("cannot determine whether the gofer needs gofer-to-host RPCs: %w", err)
 	}
 
-	rpcPidCh := make(chan int, 1)
-	defer close(rpcPidCh)
+	rpcGoferCh := make(chan *os.Process, 1)
+	defer close(rpcGoferCh)
 	if willNeedHostRPC {
 		rpcServ, rpcClnt, err := unet.SocketPair(false)
 		if err != nil {
@@ -2010,14 +2010,12 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		c.goferRPCDone = goferRPCDone
 		go func() {
 			defer close(goferRPCDone)
-			pid := <-rpcPidCh
-			if pid == 0 {
+			gofer := <-rpcGoferCh
+			if gofer == nil {
 				rpcServ.Close()
 				return
 			}
-			s := urpc.NewServer()
-			s.Register(&goferToHostRPC{goferPID: pid})
-			s.Handle(rpcServ)
+			(&goferToHostRPC{gofer: gofer}).serve(rpcServ)
 		}()
 	}
 
@@ -2181,7 +2179,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	if c.GoferPidIdentity, err = specutils.ProcessIdentity(cmd.Process.Pid); err != nil {
 		return nil, nil, nil, nil, err
 	}
-	rpcPidCh <- cmd.Process.Pid
+	rpcGoferCh <- cmd.Process
 
 	if pinGoferNetNS {
 		// The gofer was started in a new empty network namespace.
