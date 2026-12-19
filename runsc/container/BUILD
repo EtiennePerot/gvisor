@@ -204,6 +204,21 @@ go_test(
 )
 
 go_test(
+    name = "gofer_to_host_rpc_test",
+    size = "small",
+    srcs = ["gofer_to_host_rpc_test.go"],
+    embed = [":container"],
+    deps = [
+        "//pkg/seccomp",
+        "//pkg/test/testutil",
+        "//pkg/unet",
+        "//runsc/specutils",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
     name = "modify_test",
     srcs = ["modify_test.go"],
     embed = [":container"],
