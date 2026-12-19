@@ -2964,6 +2964,28 @@ func TestIDMappedMount(t *testing.T) {
 			default:
 				t.Errorf("New returned before the gofer was done with gofer-to-host RPCs")
 			}
+			// The thread that opened the mount source for the gofer goes
+			// back to the root of this process.
+			// `New` does not wait for it.
+			var ownRoot unix.Statx_t
+			if err := unix.Statx(unix.AT_FDCWD, "/", 0, unix.STATX_MNT_ID, &ownRoot); err != nil || ownRoot.Mask&unix.STATX_MNT_ID == 0 {
+				t.Fatalf("statx of /: %v, mask %#x; want a mount ID", err, ownRoot.Mask)
+			}
+			if err := testutil.Poll(func() error {
+				tasks, err := os.ReadDir("/proc/self/task")
+				if err != nil {
+					return fmt.Errorf("listing threads: %w", err)
+				}
+				for _, task := range tasks {
+					var root unix.Statx_t
+					if err := unix.Statx(unix.AT_FDCWD, filepath.Join("/proc/self/task", task.Name(), "root"), 0, unix.STATX_MNT_ID, &root); err == nil && root.Mnt_id != ownRoot.Mnt_id {
+						return fmt.Errorf("the root of thread %s is in the mount %d, want the mount %d of the root of this process", task.Name(), root.Mnt_id, ownRoot.Mnt_id)
+					}
+				}
+				return nil
+			}, 10*time.Second); err != nil {
+				t.Errorf("after New: %v", err)
+			}
 			if err := c.Start(conf); err != nil {
 				t.Fatalf("error starting container: %v", err)
 			}
