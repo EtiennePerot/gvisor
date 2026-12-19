@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -110,30 +111,36 @@ func setNS(fd, nsType uintptr) error {
 //
 // Preconditions: Must be called with os thread locked.
 func ApplyNS(ns specs.LinuxNamespace) (func() error, error) {
-	log.Infof("Applying namespace %v at path %q", ns.Type, ns.Path)
-	newNS, err := os.Open(ns.Path)
+	newNS, err := unix.Open(ns.Path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOCTTY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("error opening %q: %v", ns.Path, err)
 	}
-	defer newNS.Close()
+	defer unix.Close(newNS)
+	return applyNSFD(ns, newNS)
+}
 
+// applyNSFD is `ApplyNS` with the namespace at `ns.Path` open as `newNS`.
+//
+// Preconditions: Must be called with os thread locked.
+func applyNSFD(ns specs.LinuxNamespace, newNS int) (func() error, error) {
+	log.Infof("Applying namespace %v at path %q", ns.Type, ns.Path)
 	// Store current namespace to restore back.
 	curPath := nsPath(ns.Type)
-	oldNS, err := os.Open(curPath)
+	oldNS, err := unix.Open(curPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("error opening %q: %v", curPath, err)
 	}
 
 	// Set namespace to the one requested and setup function to restore it back.
 	flag := nsCloneFlag(ns.Type)
-	if err := setNS(newNS.Fd(), flag); err != nil {
-		oldNS.Close()
+	if err := setNS(uintptr(newNS), flag); err != nil {
+		_ = unix.Close(oldNS)
 		return nil, fmt.Errorf("error setting namespace of type %v and path %q: %v", ns.Type, ns.Path, err)
 	}
 	return func() error {
 		log.Infof("Restoring namespace %v", ns.Type)
-		defer oldNS.Close()
-		if err := setNS(oldNS.Fd(), flag); err != nil {
+		defer unix.Close(oldNS)
+		if err := setNS(uintptr(oldNS), flag); err != nil {
 			return fmt.Errorf("error restoring namespace: of type %v: %v", ns.Type, err)
 		}
 		return nil
@@ -142,13 +149,15 @@ func ApplyNS(ns specs.LinuxNamespace) (func() error, error) {
 
 // StartInNS joins or creates the given namespaces and calls cmd.Start before
 // restoring the namespaces to the original values.
-func StartInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace) error {
+// It also joins the network namespace `netNS` if not nil.
+// `nss` must then have no network namespace.
+func StartInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace, netNS *os.File) error {
 	errChan := make(chan error)
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
-		rstFuncs, err := startInNS(cmd, nss)
+		rstFuncs, err := startInNS(cmd, nss, netNS)
 		errChan <- err
 		for _, rstFunc := range rstFuncs {
 			err := rstFunc()
@@ -167,12 +176,23 @@ func StartInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace) error {
 	return <-errChan
 }
 
-func startInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace) ([]func() error, error) {
+func startInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace, netNS *os.File) ([]func() error, error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &unix.SysProcAttr{}
 	}
 
 	var deferFuncs []func() error
+	if netNS != nil {
+		if slices.ContainsFunc(nss, func(ns specs.LinuxNamespace) bool { return ns.Type == specs.NetworkNamespace }) {
+			return nil, fmt.Errorf("cannot join network namespace %q: `nss` has a network namespace", netNS.Name())
+		}
+		restoreNS, err := applyNSFD(specs.LinuxNamespace{Type: specs.NetworkNamespace, Path: netNS.Name()}, int(netNS.Fd()))
+		runtime.KeepAlive(netNS)
+		if err != nil {
+			return deferFuncs, err
+		}
+		deferFuncs = append(deferFuncs, restoreNS)
+	}
 	for _, ns := range nss {
 		if ns.Path == "" {
 			// No path.  Just set a flag to create a new namespace.
@@ -318,12 +338,12 @@ func MaybeRunAsRoot() error {
 	panic("unreachable")
 }
 
-// NullNetNSFilename is the name of the file (relative to `--shared-root`,
-// which defaults to `--root`) that the shared empty ("null") gofer network
-// namespace is bind-mounted to.
-const NullNetNSFilename = "null-netns"
+// nullNetNSFilename is the name of the file (relative to `--shared-root`,
+// which defaults to `--root`) that the shared empty ("null") network namespace
+// is bind-mounted to.
+const nullNetNSFilename = "null-netns"
 
-// UnmountNullNetNS unmounts null gofer network namespace bind mounts under
+// UnmountNullNetNS unmounts null network namespace bind mounts under
 // `sharedRootDir`, if any.
 // Must be called before removing a shared root (or runtime root) directory,
 // which would otherwise fail with `EBUSY`.
@@ -331,8 +351,8 @@ func UnmountNullNetNS(sharedRootDir string) {
 	// Namespace creation isn't serialized across invocations, so concurrent
 	// creations may stack bind mounts on the same path.
 	// So loop until none are left.
-	path := filepath.Join(sharedRootDir, NullNetNSFilename)
-	for unix.Unmount(path, unix.MNT_DETACH) == nil {
+	path := filepath.Join(sharedRootDir, nullNetNSFilename)
+	for unix.Unmount(path, unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW) == nil {
 	}
 }
 

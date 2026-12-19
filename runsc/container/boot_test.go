@@ -110,14 +110,14 @@ func TestMinimalBoot(t *testing.T) {
 				}
 			}
 
-			// Verify SharedRootDir retains the pinned null gofer netns after
+			// Verify SharedRootDir retains the pinned null netns after
 			// bootMinimal's per-boot RootDir cleanup and releases it on shared
 			// root cleanup.
 			if conf.GoferNetworkNamespace == config.GoferNetworkNamespaceNull {
-				nsPath := nullNetNSPath(&conf)
-				nsFile, err := openNullNetNS(nsPath)
+				nsPath := specutils.NullNetNSPath(&conf)
+				nsFile, err := specutils.OpenNullNetNS(&conf)
 				if err != nil {
-					t.Errorf("openNullNetNS(%q) after bootMinimal: %v", nsPath, err)
+					t.Errorf("OpenNullNetNS() after bootMinimal: %v", err)
 				} else {
 					_ = nsFile.Close()
 				}

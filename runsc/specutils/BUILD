@@ -13,6 +13,7 @@ go_library(
         "gofer_conf.go",
         "hooks.go",
         "namespace.go",
+        "null_netns.go",
         "nvidia.go",
         "rdma.go",
         "regular_file.go",
@@ -46,6 +47,7 @@ go_test(
     size = "small",
     srcs = [
         "gofer_conf_test.go",
+        "null_netns_test.go",
         "regular_file_test.go",
         "specutils_test.go",
     ],

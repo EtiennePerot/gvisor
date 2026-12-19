@@ -35,6 +35,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -3769,6 +3770,168 @@ func TestGoferExits(t *testing.T) {
 	err = blockUntilWaitable(c.GoferPid.Load())
 	if err != nil && err != unix.ECHILD {
 		t.Errorf("error waiting for gofer to exit: %v", err)
+	}
+}
+
+// TestSandboxNetworkNamespace verifies which sandboxes join the null network
+// namespace that a gofer pinned.
+func TestSandboxNetworkNamespace(t *testing.T) {
+	const envNetNSOwner = "RUNSC_TEST_NETNS_OWNER"
+	if os.Getenv(envNetNSOwner) == "" {
+		name := t.Name()
+		for owner, attr := range map[string]*unix.SysProcAttr{
+			// The user namespace of runsc owns its network namespace.
+			// runsc can go back to it.
+			"self": {Cloneflags: unix.CLONE_NEWNET},
+			// Another user namespace owns it.
+			// runsc cannot go back to it: the thread that starts a process in
+			// the null network namespace stays there.
+			"other": {
+				Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNS,
+				UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+				GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+			},
+		} {
+			t.Run(owner, func(t *testing.T) {
+				cmd := exec.Command("/proc/self/exe", "-test.run=^"+name+"$", "-test.v")
+				for _, env := range os.Environ() {
+					// The subprocess must not write the test output files
+					// of this process or apply test sharding.
+					envName, _, _ := strings.Cut(env, "=")
+					switch envName {
+					case "TEST_PREMATURE_EXIT_FILE", "XML_OUTPUT_FILE", "GUNIT_OUTPUT", "TEST_TOTAL_SHARDS", "TEST_SHARD_INDEX", "TEST_SHARD_STATUS_FILE":
+						continue
+					}
+					cmd.Env = append(cmd.Env, env)
+				}
+				cmd.Env = append(cmd.Env, envNetNSOwner+"="+owner)
+				cmd.SysProcAttr = attr
+				out, err := cmd.CombinedOutput()
+				t.Logf("test output:\n%s", out)
+				if err != nil {
+					t.Fatalf("subprocess failed: %v", err)
+				}
+				if !strings.Contains(string(out), "--- PASS: "+name) {
+					t.Fatalf("subprocess did not run the test")
+				}
+			})
+		}
+		return
+	}
+
+	netNSInode := func(t *testing.T, path string) uint64 {
+		t.Helper()
+		var st unix.Stat_t
+		if err := unix.Stat(path, &st); err != nil {
+			t.Fatalf("stat(%q): %v", path, err)
+		}
+		return st.Ino
+	}
+	runscInode := netNSInode(t, "/proc/self/ns/net")
+	sharedRoot, sharedRootCleanup, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("SetupRootDir: %v", err)
+	}
+	defer sharedRootCleanup()
+	netNSWithPath := &specs.LinuxNamespace{Type: specs.NetworkNamespace, Path: "/proc/self/ns/net"}
+	// The first sandbox's gofer pins the null network namespace.
+	// It stays pinned for the next ones.
+	var pinnedInode uint64
+	for _, tc := range []struct {
+		name          string
+		network       config.NetworkType
+		specNetNS     *specs.LinuxNamespace
+		goferNetNS    config.GoferNetworkNamespace
+		wantNullNetNS bool
+	}{
+		{name: "spec network namespace with path", network: config.NetworkNone, specNetNS: netNSWithPath, goferNetNS: config.GoferNetworkNamespaceNull, wantNullNetNS: true},
+		{name: "no spec network namespace", network: config.NetworkNone, goferNetNS: config.GoferNetworkNamespaceNull, wantNullNetNS: true},
+		{name: "spec network namespace without path", network: config.NetworkNone, specNetNS: &specs.LinuxNamespace{Type: specs.NetworkNamespace}, goferNetNS: config.GoferNetworkNamespaceNull},
+		{name: "new gofer network namespace", network: config.NetworkNone, specNetNS: netNSWithPath, goferNetNS: config.GoferNetworkNamespaceNew},
+		{name: "sandbox network", network: config.NetworkSandbox, goferNetNS: config.GoferNetworkNamespaceNull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, conf := sleepSpecConf(t)
+			if tc.specNetNS != nil {
+				spec.Linux = &specs.Linux{Namespaces: []specs.LinuxNamespace{*tc.specNetNS}}
+			}
+			conf.Network = tc.network
+			conf.SharedRootDir = sharedRoot
+			conf.GoferNetworkNamespace = tc.goferNetNS
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatalf("error setting up container: %v", err)
+			}
+			defer cleanup()
+
+			args := Args{
+				ID:        testutil.RandomContainerID(),
+				Spec:      spec,
+				BundleDir: bundleDir,
+			}
+			c, err := New(conf, args)
+			if err != nil {
+				t.Fatalf("error creating container: %v", err)
+			}
+			defer c.Destroy()
+
+			sandboxInode := netNSInode(t, fmt.Sprintf("/proc/%d/ns/net", c.Sandbox.Getpid()))
+			nullInode := netNSInode(t, specutils.NullNetNSPath(conf))
+			if pinnedInode == 0 {
+				pinnedInode = nullInode
+			} else if nullInode != pinnedInode {
+				t.Errorf("inode of the null network namespace: got %d, expected %d", nullInode, pinnedInode)
+			}
+			if sandboxInode == runscInode {
+				t.Errorf("sandbox is in the network namespace of runsc (inode %d)", runscInode)
+			}
+			if tc.goferNetNS == config.GoferNetworkNamespaceNull {
+				if goferInode := netNSInode(t, fmt.Sprintf("/proc/%d/ns/net", c.GoferPid.Load())); goferInode != nullInode {
+					t.Errorf("gofer is not in the null network namespace (gofer inode %d, null inode %d)", goferInode, nullInode)
+				}
+			}
+			// runsc opens namespace files to start the processes.
+			// The processes must not inherit them.
+			for name, pid := range map[string]int{"sandbox": c.Sandbox.Getpid(), "gofer": int(c.GoferPid.Load())} {
+				fdDir := fmt.Sprintf("/proc/%d/fd", pid)
+				fds, err := os.ReadDir(fdDir)
+				if err != nil {
+					t.Fatalf("ReadDir(%q): %v", fdDir, err)
+				}
+				for _, fd := range fds {
+					var st unix.Statfs_t
+					if err := unix.Statfs(filepath.Join(fdDir, fd.Name()), &st); err == nil && st.Type == unix.NSFS_MAGIC {
+						t.Errorf("%s holds namespace file %s", name, fd.Name())
+					}
+				}
+			}
+			if got := sandboxInode == nullInode; got != tc.wantNullNetNS {
+				t.Errorf("sandbox in the null network namespace: got %t, expected %t (sandbox inode %d, null inode %d)", got, tc.wantNullNetNS, sandboxInode, nullInode)
+			}
+			if os.Getenv(envNetNSOwner) != "self" {
+				return
+			}
+			// The threads that started the processes go back to the network
+			// namespace of runsc, possibly after `New` returns.
+			if err := testutil.Poll(func() error {
+				tasks, err := os.ReadDir("/proc/self/task")
+				if err != nil {
+					return err
+				}
+				for _, task := range tasks {
+					var st unix.Stat_t
+					if err := unix.Stat(filepath.Join("/proc/self/task", task.Name(), "ns/net"), &st); err != nil {
+						continue // The thread exited.
+					}
+					if st.Ino != runscInode {
+						return fmt.Errorf("thread %s is in network namespace %d, expected %d", task.Name(), st.Ino, runscInode)
+					}
+				}
+				return nil
+			}, 5*time.Second); err != nil {
+				t.Errorf("threads of runsc: %v", err)
+			}
+		})
 	}
 }
 

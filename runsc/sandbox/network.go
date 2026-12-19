@@ -819,7 +819,7 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 			cmd.SysProcAttr.UseCgroupFD = true
 			cmd.SysProcAttr.CgroupFD = int(cloneIntoCgroupFD.Fd())
 		}
-		if err := specutils.StartInNS(cmd, nss); err != nil {
+		if err := specutils.StartInNS(cmd, nss, nil); err != nil {
 			return fmt.Errorf("failed to start UDS proxy %q: %w", binPath, err)
 		}
 		return nil

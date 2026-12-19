@@ -2078,7 +2078,6 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	}
 	goferNetNS, goferNetNSFile, pinGoferNetNS := goferNetworkNamespace(conf)
 	if goferNetNSFile != nil {
-		// goferNetNS.Path must remain open until the gofer has started.
 		defer goferNetNSFile.Close()
 	}
 	if goferNetNS != nil {
@@ -2157,7 +2156,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	donation.LogDonations(cmd)
 
 	log.Debugf("Starting gofer: %s %v", cmd.Path, cmd.Args)
-	if err := specutils.StartInNS(cmd, nss); err != nil {
+	if err := specutils.StartInNS(cmd, nss, goferNetNSFile); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("gofer: %v", err)
 	}
 	log.Infof("Gofer started, PID: %d", cmd.Process.Pid)
@@ -2172,11 +2171,12 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 
 	if pinGoferNetNS {
 		// The gofer was started in a new empty network namespace.
-		// Pin it, future gofers will join it instead of creating a new one.
-		if err := pinNullNetNS(conf, cmd.Process.Pid); err != nil {
-			log.Warningf("PERF: Unable to pin the gofer's network namespace at %q (%v); future gofers will create new network namespaces. This slows down gVisor startup.", nullNetNSPath(conf), err)
+		// Pin it, future gofers and `--network=none` sandboxes will join it
+		// instead of creating a new one.
+		if err := specutils.PinNullNetNS(conf, cmd.Process.Pid); err != nil {
+			log.Warningf("PERF: Unable to pin the gofer's network namespace at %q (%v); future gofers and --network=none sandboxes will create new network namespaces. This slows down gVisor startup.", specutils.NullNetNSPath(conf), err)
 		} else {
-			log.Infof("Pinned null network namespace at %q", nullNetNSPath(conf))
+			log.Infof("Pinned null network namespace at %q", specutils.NullNetNSPath(conf))
 		}
 	}
 
@@ -2212,12 +2212,12 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 
 // goferNetworkNamespace returns the network namespace that the gofer process
 // should be started in.
-// A nil namespace means to stay in the current network namespace.
-// The returned `os.File` keeps the namespace referred to by the returned
-// namespace's Path alive, so it must be kept open until gofer start.
+// A non-nil `nsFile` is the network namespace that the gofer joins.
+// The caller closes it.
+// Otherwise, a nil `ns` means to stay in the current network namespace.
 // If `pinNetNS` is true, the gofer should be started in a new network
 // namespace, which should then be pinned as the shared "null" network
-// namespace (see `pinNullNetNS`) once the gofer starts.
+// namespace (see `specutils.PinNullNetNS`) once the gofer starts.
 func goferNetworkNamespace(conf *config.Config) (ns *specs.LinuxNamespace, nsFile *os.File, pinNetNS bool) {
 	switch conf.GoferNetworkNamespace {
 	case config.GoferNetworkNamespaceNew:
@@ -2225,29 +2225,24 @@ func goferNetworkNamespace(conf *config.Config) (ns *specs.LinuxNamespace, nsFil
 	case config.GoferNetworkNamespaceHost:
 		return nil, nil, false
 	case config.GoferNetworkNamespaceNull:
-		nsFile, err := openNullNetNS(nullNetNSPath(conf))
+		nsFile, err := specutils.OpenNullNetNS(conf)
 		if err != nil {
 			switch {
 			case !os.IsNotExist(err):
 				// Unexpected error.
-				log.Warningf("PERF: No usable null network namespace at %q (%v); creating a new one. This issue is slowing down your sandboxes' startup.", nullNetNSPath(conf), err)
+				log.Warningf("PERF: No usable null network namespace at %q (%v); creating a new one. This issue is slowing down your sandboxes' startup.", specutils.NullNetNSPath(conf), err)
 			case conf.SharedRootDir == "" && conf.RootDir != config.DefaultRootDir():
 				// User has customized `--root` but not `--shared-root`, so they are likely missing out on
 				// the performance benefits of a shared root directory.
-				log.Warningf("PERF: gVisor startup is slower if `--root` (or `--shared-root`) is not reused across multiple sandboxes. You can speed up sandbox startup by setting `--shared-root` to a shared system-wide directory so that the null gofer network namespace is reused across sandboxes.")
+				log.Warningf("PERF: gVisor startup is slower if `--root` (or `--shared-root`) is not reused across multiple sandboxes. You can speed up sandbox startup by setting `--shared-root` to a shared system-wide directory so that the null network namespace is reused across sandboxes.")
 			case conf.SharedRootDir == "":
-				log.Warningf("PERF: No usable null network namespace at %q (%v); creating a new one at `--root=%q`. This is expected if this sandbox is the first sandbox to start on this host. If this is not the first sandbox, please set `--shared-root` to a persistent directory; until then, this is slowing down your sandboxes' startup.", nullNetNSPath(conf), err, conf.RootDir)
+				log.Warningf("PERF: No usable null network namespace at %q (%v); creating a new one at `--root=%q`. This is expected if this sandbox is the first sandbox to start on this host. If this is not the first sandbox, please set `--shared-root` to a persistent directory; until then, this is slowing down your sandboxes' startup.", specutils.NullNetNSPath(conf), err, conf.RootDir)
 			default:
-				log.Infof("Creating a new null network namespace at %q. This is expected if this sandbox is the first sandbox to start with this `--shared-root` directory (%v). If this is not the first sandbox on this host, ensure `--shared-root` is set to a persistent directory on this host, otherwise this is slowing down your sandboxes' startup.", nullNetNSPath(conf), conf.SharedRootDir)
+				log.Infof("Creating a new null network namespace at %q. This is expected if this sandbox is the first sandbox to start with this `--shared-root` directory (%v). If this is not the first sandbox on this host, ensure `--shared-root` is set to a persistent directory on this host, otherwise this is slowing down your sandboxes' startup.", specutils.NullNetNSPath(conf), conf.SharedRootDir)
 			}
 			return &specs.LinuxNamespace{Type: specs.NetworkNamespace}, nil, true
 		}
-		return &specs.LinuxNamespace{
-			Type: specs.NetworkNamespace,
-			// Refer to the namespace through our own open FD so that
-			// it stays valid even if racing with an unmount.
-			Path: fmt.Sprintf("/proc/self/fd/%d", nsFile.Fd()),
-		}, nsFile, false
+		return nil, nsFile, false
 	default:
 		return &specs.LinuxNamespace{
 			Type: specs.NetworkNamespace,

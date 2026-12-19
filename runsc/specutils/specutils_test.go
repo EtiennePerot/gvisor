@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -1519,6 +1520,28 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 		t.Fatalf("thread netns %q equals leader netns %q after unshare", threadNS, leaderNS)
 	}
 
+	// nsFiles returns the open namespace files of the process.
+	nsFiles := func() []int {
+		t.Helper()
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatalf("ReadDir(/proc/self/fd): %v", err)
+		}
+		var fds []int
+		for _, entry := range entries {
+			fd, err := strconv.Atoi(entry.Name())
+			if err != nil {
+				t.Fatalf("Atoi(%q): %v", entry.Name(), err)
+			}
+			var st unix.Statfs_t
+			if err := unix.Fstatfs(fd, &st); err == nil && st.Type == unix.NSFS_MAGIC {
+				fds = append(fds, fd)
+			}
+		}
+		return fds
+	}
+	nsFilesBefore := len(nsFiles())
+
 	// Join the leader's network namespace via ApplyNS, then restore.
 	restore, err := ApplyNS(specs.LinuxNamespace{
 		Type: specs.NetworkNamespace,
@@ -1534,6 +1557,17 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 	if joinedNS != leaderNS {
 		t.Errorf("after ApplyNS, thread netns = %q, want %q", joinedNS, leaderNS)
 	}
+	// `ApplyNS` keeps only the saved namespace file open.
+	// A process started now must not inherit it.
+	joinedNSFiles := nsFiles()
+	if got, want := len(joinedNSFiles), nsFilesBefore+1; got != want {
+		t.Errorf("after ApplyNS, %d namespace files are open, want %d", got, want)
+	}
+	for _, fd := range joinedNSFiles {
+		if flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+			t.Errorf("namespace file %d: flags = %#x, %v, want FD_CLOEXEC", fd, flags, err)
+		}
+	}
 
 	if err := restore(); err != nil {
 		restoreFailed = true
@@ -1545,6 +1579,18 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 	}
 	if restoredNS != threadNS {
 		t.Errorf("after restore, thread netns = %q, want %q (leader netns is %q)", restoredNS, threadNS, leaderNS)
+	}
+	if got := len(nsFiles()); got != nsFilesBefore {
+		t.Errorf("after restore, %d namespace files are open, want %d", got, nsFilesBefore)
+	}
+
+	// `setns` refuses a UTS namespace as a network namespace.
+	if restore, err := ApplyNS(specs.LinuxNamespace{Type: specs.NetworkNamespace, Path: "/proc/self/ns/uts"}); err == nil {
+		restoreFailed = restore() != nil
+		t.Fatalf("ApplyNS joined a UTS namespace as a network namespace")
+	}
+	if got := len(nsFiles()); got != nsFilesBefore {
+		t.Errorf("after failed ApplyNS, %d namespace files are open, want %d", got, nsFilesBefore)
 	}
 }
 

@@ -18,10 +18,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -762,6 +764,11 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 			Namespaces: []specs.LinuxNamespace{{Type: specs.NetworkNamespace, Path: "/var/run/netns/cni0"}},
 		},
 	}
+	// A file that is not a namespace is at the null network namespace path.
+	unusableNullNetNS := config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, RootDir: t.TempDir()}
+	if err := os.WriteFile(specutils.NullNetNSPath(&unusableNullNetNS), nil, 0444); err != nil {
+		t.Fatalf("cannot create file: %v", err)
+	}
 	for _, tc := range []struct {
 		name     string
 		conf     config.Config
@@ -803,8 +810,15 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 			wantOK:   true,
 		},
 		{
-			name:   "network none creates empty network namespace",
-			conf:   config.Config{Network: config.NetworkNone},
+			name:   "network none without null network namespace creates empty network namespace",
+			conf:   config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, RootDir: t.TempDir()},
+			spec:   specWithPath,
+			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK: true,
+		},
+		{
+			name:   "network none with unusable null network namespace creates empty network namespace",
+			conf:   unusableNullNetNS,
 			spec:   specWithPath,
 			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
 			wantOK: true,
@@ -824,7 +838,7 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gotNS, gotOK, err := sandboxNetworkNamespace(&tc.conf, tc.spec, tc.usePasst)
+			got, err := sandboxNetworkNamespace(&tc.conf, tc.spec, tc.usePasst)
 			if tc.wantErr {
 				if err == nil || !strings.Contains(err.Error(), "/var/run/netns/cni0") {
 					t.Errorf("sandboxNetworkNamespace() error = %v, want an error that names the spec path", err)
@@ -834,8 +848,90 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 			if err != nil {
 				t.Fatalf("sandboxNetworkNamespace() failed: %v", err)
 			}
-			if gotOK != tc.wantOK || gotNS != tc.wantNS {
+			var gotNS specs.LinuxNamespace
+			if got.ns != nil {
+				gotNS = *got.ns
+			}
+			if gotOK := got.ns != nil; gotOK != tc.wantOK || gotNS != tc.wantNS {
 				t.Errorf("sandboxNetworkNamespace() = (%+v, %t), want (%+v, %t)", gotNS, gotOK, tc.wantNS, tc.wantOK)
+			}
+			if got.nullFile != nil {
+				t.Errorf("sandboxNetworkNamespace() joins the null network namespace")
+			}
+		})
+	}
+}
+
+// TestSandboxNetworkNamespaceNullPinned verifies the sandbox network
+// namespace when a null network namespace is pinned.
+func TestSandboxNetworkNamespaceNullPinned(t *testing.T) {
+	const envChild = "RUNSC_TEST_NULL_NETNS_PINNED"
+	if os.Getenv(envChild) == "" {
+		// The pin is a mount.
+		// The test pins a new network namespace of its own.
+		cmd := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$", "-test.v")
+		for _, env := range os.Environ() {
+			// The subprocess must not write the test output files of this
+			// process or apply test sharding.
+			envName, _, _ := strings.Cut(env, "=")
+			switch envName {
+			case "TEST_PREMATURE_EXIT_FILE", "XML_OUTPUT_FILE", "GUNIT_OUTPUT", "TEST_TOTAL_SHARDS", "TEST_SHARD_INDEX", "TEST_SHARD_STATUS_FILE":
+				continue
+			}
+			cmd.Env = append(cmd.Env, env)
+		}
+		cmd.Env = append(cmd.Env, envChild+"=1")
+		cmd.SysProcAttr = &unix.SysProcAttr{
+			Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNS | unix.CLONE_NEWNET,
+			UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+			GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+		}
+		out, err := cmd.CombinedOutput()
+		t.Logf("test output:\n%s", out)
+		if err != nil {
+			t.Fatalf("subprocess failed: %v", err)
+		}
+		if !strings.Contains(string(out), "--- PASS: "+t.Name()) {
+			t.Fatalf("subprocess did not run the test")
+		}
+		return
+	}
+
+	rootDir := t.TempDir()
+	conf := config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, RootDir: rootDir}
+	if err := specutils.PinNullNetNS(&conf, os.Getpid()); err != nil {
+		t.Fatalf("PinNullNetNS() failed: %v", err)
+	}
+	t.Cleanup(func() { specutils.UnmountNullNetNS(rootDir) })
+	namespaces := []specs.LinuxNamespace{{Type: specs.NetworkNamespace, Path: "/var/run/netns/cni0"}}
+	for _, tc := range []struct {
+		name          string
+		rdma          bool
+		wantNullNetNS bool
+	}{
+		{name: "joins null network namespace", wantNullNetNS: true},
+		{name: "RDMA creates empty network namespace", rdma: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := conf
+			spec := &specs.Spec{Linux: &specs.Linux{Namespaces: namespaces}}
+			if tc.rdma {
+				conf.RDMAProxy = true
+				spec.Linux.Devices = []specs.LinuxDevice{{Path: "/dev/infiniband/uverbs0"}}
+			}
+			got, err := sandboxNetworkNamespace(&conf, spec, false /* usePasst */)
+			if err != nil {
+				t.Fatalf("sandboxNetworkNamespace() failed: %v", err)
+			}
+			if got.nullFile != nil {
+				defer got.nullFile.Close()
+			}
+			if tc.wantNullNetNS {
+				if got.nullFile == nil || got.ns != nil {
+					t.Errorf("sandboxNetworkNamespace() = (%+v, null network namespace: %t), want (<nil>, null network namespace: true)", got.ns, got.nullFile != nil)
+				}
+			} else if want := (specs.LinuxNamespace{Type: specs.NetworkNamespace}); got.nullFile != nil || got.ns == nil || *got.ns != want {
+				t.Errorf("sandboxNetworkNamespace() = (%+v, null network namespace: %t), want (%+v, null network namespace: false)", got.ns, got.nullFile != nil, want)
 			}
 		})
 	}
