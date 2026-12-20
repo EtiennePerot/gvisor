@@ -15,8 +15,7 @@
 # limitations under the License.
 
 # This script will optionally map a PiperOrigin-RevId to a given commit,
-# validate a provided release name, create a tag and push it. It must be
-# run manually when a release is created.
+# validate a provided release name, create a tag and push it.
 
 set -xeuo pipefail
 

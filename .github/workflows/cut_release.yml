@@ -1,9 +1,10 @@
-# This workflow cuts the release branch for this week's gVisor release.
+# This workflow cuts the release branch of a published gVisor release.
 #
-# The branch is named release/<yyyymmdd>, where the date is the Monday of the
-# current week (UTC). It fixes the commit of the release before anything is
-# built; fixes are cherry-picked onto it by pull request. Once the branch is
-# ready, stage_release.yml turns it into a release.
+# The daily release has no branch.
+# Backports need branches, so this workflow creates release/<yyyymmdd> at the
+# newest release of that date.
+# Fixes are cherry-picked onto the branch by pull request.
+# Once the branch is ready, stage_release.yml turns it into a point release.
 #
 # The branch name contains a slash, so it matches neither the Buildkite
 # release-* branch filter nor build.yml's "*" branch filter; cutting it starts
@@ -13,9 +14,9 @@ name: "Cut Release Branch"
 "on":
   workflow_dispatch:
     inputs:
-      commit:
-        description: 'Commit on master (default: head of master when the run starts)'
-        required: false
+      date:
+        description: 'Date of the release (e.g. 20261217)'
+        required: true
         type: string
 
 concurrency:
@@ -34,50 +35,40 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Full history and tags are required for the checks below.
+          # Full history and tags are required for the step below.
           fetch-depth: 0
 
       - name: Cut the branch
         env:
-          COMMIT: ${{ inputs.commit }}
+          DATE: ${{ inputs.date }}
           REF: ${{ github.ref }}
-          RUN_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          export LC_ALL=C
 
-          # github.sha is pinned when the run is created, so "head of master"
-          # means the head at dispatch time, not whenever this job runs.
           if [[ "${REF}" != "refs/heads/master" ]]; then
             echo "::error::Run this workflow from master, not ${REF}."
             exit 1
           fi
 
-          date="$(date -u -d "-$(( $(date -u +%u) - 1 )) days" +%Y%m%d)"
-          branch="release/${date}"
-
-          if ! commit="$(git rev-parse --verify --quiet "${COMMIT:-${RUN_SHA}}^{commit}")"; then
-            echo "::error::Unknown commit: '${COMMIT}'"
+          if ! [[ "${DATE}" =~ ^20[0-9]{6}$ ]]; then
+            echo "::error::Not a valid release date: '${DATE}'"
             exit 1
           fi
-          # The full ref name: a tag can have the name "origin/master".
-          if ! git merge-base --is-ancestor "${commit}" refs/remotes/origin/master; then
-            echo "::error::${commit} is not on master."
-            exit 1
-          fi
+          branch="release/${DATE}"
 
           if git ls-remote --exit-code origin "refs/heads/${branch}" >/dev/null; then
             echo "::error::${branch} already exists. Cherry-pick fixes onto it instead."
             exit 1
           fi
 
-          # A release for this date, or a newer one, already exists.
-          newest="$(git tag -l 'release-*' --sort=-v:refname | awk '!/-staging$/ && !n++')"
-          newest_date="$(echo "${newest#release-}" | cut -d. -f1)"
-          if (( date <= newest_date )); then
-            echo "::error::${newest} is not older than ${date}."
+          tag="$(git tag -l "release-${DATE}.*" --sort=-v:refname |
+            awk '/^release-[0-9]+\.[0-9]+$/ && !n++')"
+          if [[ -z "${tag}" ]]; then
+            echo "::error::There is no release with the date ${DATE}."
             exit 1
           fi
 
-          git log -1 --format='commit %H%nauthor %an%ndate   %ad%n%n%s' "${commit}"
-          git push origin "${commit}:refs/heads/${branch}"
-          echo "Cut \`${branch}\` at \`${commit}\`." >>"${GITHUB_STEP_SUMMARY}"
+          git log -1 --format='commit %H%nauthor %an%ndate   %ad%n%n%s' "refs/tags/${tag}"
+          git push origin "refs/tags/${tag}^{commit}:refs/heads/${branch}"
+          echo "Cut \`${branch}\` at \`${tag}\`." >>"${GITHUB_STEP_SUMMARY}"
