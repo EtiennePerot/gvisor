@@ -52,8 +52,10 @@ var (
 	// passtGuestAddr is the IPv4 address of the sandbox eth0.
 	passtGuestAddr = netip.AddrFrom4([4]byte{10, 0, 2, 15})
 
+	// LINT.IfChange(passt_gateway)
 	// passtGateway is the default gateway of the sandbox.
 	passtGateway = netip.AddrFrom4([4]byte{10, 0, 2, 2})
+	// LINT.ThenChange(../../test/passt/passt_test.go:passt_gateway)
 
 	// passtGuestMAC is the Ethernet address of the sandbox eth0. It matches
 	// PasstGuestMAC in runsc/gofer/net/passt.go.
@@ -108,10 +110,12 @@ const (
 	// drops.
 	passtMTU = 65520
 
+	// LINT.IfChange(passt_mac)
 	// passtMAC is the MAC address of passt. It matches PasstMAC in
 	// runsc/gofer/net/passt.go, which netgofer sets as the destination MAC
 	// address on Ethernet frames sent to passt.
 	passtMAC = "02:02:02:02:02:03"
+	// LINT.ThenChange(../../test/passt/passt_test.go:passt_mac)
 
 	// maxPasstOutputBytes bounds diagnostic output captured from passt.
 	maxPasstOutputBytes = 64 << 10
