@@ -545,7 +545,10 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 
 	var createExecStart, startExecStart, startExecEnd time.Time
 	runCreateAndStart := func() {
-		createExecStart = time.Now()
+		// Round(0) drops the monotonic clock reading, so Boot is measured on
+		// the same wall clock as the saved timeline and the Sentry's
+		// midpoints.
+		createExecStart = time.Now().Round(0)
 		err := runCLIWithFileStderr(createStderr, []*os.File{stdoutW}, createArgs...)
 		stdoutW.Close()
 		if err != nil {
@@ -553,11 +556,11 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 		}
 		created = true
 
-		startExecStart = time.Now()
+		startExecStart = time.Now().Round(0)
 		if err := runCLIWithFileStderr(filepath.Join(bundleDir, "start.stderr"), nil, startArgs...); err != nil {
 			tb.Fatalf("runsc start: %v", err)
 		}
-		startExecEnd = time.Now()
+		startExecEnd = time.Now().Round(0)
 	}
 	if opts.enablePerf {
 		testutil.WithPerf(tb, runCreateAndStart)
@@ -660,22 +663,14 @@ func reportTimes(b *testing.B, phase bootoutput.Phase, results []*bootoutput.Tim
 	if len(results) == 0 {
 		b.Fatal("no startup timelines: the Boot sub-benchmark did not run or failed")
 	}
-	samples := make([]time.Duration, 0, len(results))
-	var total time.Duration
-	for i, r := range results {
-		d, err := phase.Duration(r)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if d <= 0 {
-			b.Fatalf("phase %s sample %d had non-positive duration %v (possible clock step)", phase.Name, i, d)
-		}
-		samples = append(samples, d)
-		total += d
+	stats, err := phase.Stats(results)
+	if err != nil {
+		b.Fatal(err)
 	}
 	// Report the measured durations instead of the local process runtime.
-	b.ReportMetric(float64(total.Nanoseconds())/float64(len(results)), "ns/op")
-	testutil.ReportPercentiles(b, samples)
+	b.ReportMetric(float64(stats.Avg.Nanoseconds()), "ns/op")
+	b.ReportMetric(float64(stats.P50.Nanoseconds()), "p50.ns")
+	b.ReportMetric(float64(stats.P90.Nanoseconds()), "p90.ns")
 }
 
 // newPhaseSubBenchmark returns a b.Run callback that reports phase from the

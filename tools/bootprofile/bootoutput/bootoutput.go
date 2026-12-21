@@ -19,6 +19,7 @@ package bootoutput
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/timing"
@@ -207,3 +208,43 @@ func between(start, end string) func(*Timeline) (time.Duration, error) {
 }
 
 // LINT.ThenChange(../../../runsc/starttime/starttime.go, ../../../runsc/cmd/sentry/sentrycmd/boot.go, ../../../runsc/boot/loader.go)
+
+// Stats holds the durations of one phase over several boots.
+type Stats struct {
+	// P50 and P90 are the median and 90th percentile durations.
+	P50, P90 time.Duration
+	// Avg is the mean duration.
+	Avg time.Duration
+}
+
+// Stats returns p's duration statistics over timelines. A percentile is the
+// duration at index (n-1)*percent/100 of the n sorted durations. It fails if
+// timelines is empty or if any duration is missing or not positive (for
+// example, after a backward wall-clock step).
+func (p Phase) Stats(timelines []*Timeline) (Stats, error) {
+	if len(timelines) == 0 {
+		return Stats{}, fmt.Errorf("phase %s: no boots", p.Name)
+	}
+	durations := make([]time.Duration, 0, len(timelines))
+	var total time.Duration
+	for i, t := range timelines {
+		d, err := p.Duration(t)
+		if err != nil {
+			return Stats{}, fmt.Errorf("phase %s sample %d: %w", p.Name, i, err)
+		}
+		if d <= 0 {
+			return Stats{}, fmt.Errorf("phase %s sample %d had non-positive duration %v (possible clock step)", p.Name, i, d)
+		}
+		durations = append(durations, d)
+		total += d
+	}
+	slices.Sort(durations)
+	percentile := func(percent int) time.Duration {
+		return durations[(len(durations)-1)*percent/100]
+	}
+	return Stats{
+		P50: percentile(50),
+		P90: percentile(90),
+		Avg: total / time.Duration(len(durations)),
+	}, nil
+}

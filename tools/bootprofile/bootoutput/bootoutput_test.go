@@ -162,6 +162,85 @@ func TestPhasesRejectEmptyTimeline(t *testing.T) {
 	}
 }
 
+func TestStats(t *testing.T) {
+	// Boots of 47, 41, 39, and 40 ms, in that order, so a percentile taken
+	// before sorting or at index n*percent/100 gives a different answer.
+	var timelines []*Timeline
+	for _, ms := range []int{47, 41, 39, 40} {
+		tl := testTimeline()
+		tl.StartExecEnd = at(ms)
+		timelines = append(timelines, tl)
+	}
+
+	got, err := Boot.Stats(timelines)
+
+	if err != nil {
+		t.Fatalf("Boot.Stats: %v", err)
+	}
+	want := Stats{
+		P50: 40 * time.Millisecond,
+		P90: 41 * time.Millisecond,
+		Avg: 41750 * time.Microsecond,
+	}
+	if got != want {
+		t.Errorf("Boot.Stats = %+v, want %+v", got, want)
+	}
+}
+
+func TestStatsErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		phase     string
+		timelines func() []*Timeline
+		wantErr   string // A substring of the expected error message.
+	}{
+		{
+			name:      "no_boots",
+			phase:     "Boot",
+			timelines: func() []*Timeline { return nil },
+			wantErr:   "phase Boot: no boots",
+		},
+		{
+			name:  "missing_midpoint",
+			phase: "New",
+			timelines: func() []*Timeline {
+				tl := testTimeline()
+				dropMidpoint(tl, MidpointLoaderCreated)
+				return []*Timeline{testTimeline(), tl}
+			},
+			wantErr: `phase New sample 1: timeline "runsc boot" did not reach midpoint "loader created"`,
+		},
+		{
+			name:  "zero_duration",
+			phase: "Boot",
+			timelines: func() []*Timeline {
+				tl := testTimeline()
+				tl.StartExecEnd = tl.CreateExecStart
+				return []*Timeline{tl}
+			},
+			wantErr: "phase Boot sample 0 had non-positive duration 0s",
+		},
+		{
+			name:  "negative_duration",
+			phase: "RunscCreate",
+			timelines: func() []*Timeline {
+				tl := testTimeline()
+				tl.CreateExecStart = at(5)
+				return []*Timeline{tl}
+			},
+			wantErr: "phase RunscCreate sample 0 had non-positive duration -3ms",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := phase(t, tc.phase).Stats(tc.timelines())
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s.Stats = %v, want an error containing %q", tc.phase, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestValidate(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
