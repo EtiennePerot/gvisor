@@ -198,7 +198,7 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 				// Race detected: A NIC has been created in between.
 				continue
 			}
-			return nil, linuxerr.EEXIST
+			return nil, linuxerr.EBUSY
 		default:
 			endpoint.DecRef(ctx)
 			return nil, linuxerr.EINVAL

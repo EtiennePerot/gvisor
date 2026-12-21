@@ -40,6 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +54,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/socket_netlink_route_util.h"
 #include "test/syscalls/linux/socket_netlink_util.h"
@@ -71,6 +73,12 @@
 namespace gvisor {
 namespace testing {
 namespace {
+
+// MillisecondsUntil returns the poll(2) timeout that ends at deadline.
+int MillisecondsUntil(absl::Time deadline) {
+  return std::max<int64_t>(0,
+                           absl::ToInt64Milliseconds(deadline - absl::Now()));
+}
 
 constexpr int kIPLen = 4;
 
@@ -362,9 +370,10 @@ TEST_F(TuntapTest, CreateWithExclFlag) {
   EXPECT_THAT(ioctl(fd.get(), TUNGETIFF, &ifr_get),
               SyscallSucceedsWithValue(0));
 
+  // TUNGETIFF reports IFF_NOFILTER when the device has no socket filter, and it
+  // does not report IFF_TUN_EXCL.
   struct ifreq ifr_expect = ifr_set;
-  // See __tun_chr_ioctl() in net/drivers/tun.c.
-  ifr_expect.ifr_flags |= IFF_NOFILTER;
+  ifr_expect.ifr_flags = IFF_TAP | IFF_NOFILTER;
 
   EXPECT_THAT(DumpLinkNames(),
               IsPosixErrorOkAndHolds(::testing::Contains(kTapName)));
@@ -376,7 +385,20 @@ TEST_F(TuntapTest, CreateWithExclFlag) {
   ifr_set.ifr_flags = (unsigned)IFF_TAP | IFF_TUN_EXCL;
   strncpy(ifr_set.ifr_name, kTapName, IFNAMSIZ);
   EXPECT_THAT(ioctl(fd2.get(), TUNSETIFF, &ifr_set),
-              SyscallFailsWithErrno(EEXIST));
+              SyscallFailsWithErrno(EBUSY));
+}
+
+TEST_F(TuntapTest, CreateWithExclFlagOnExistingNonTunDevice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  // The loopback device is not a TUN or TAP device, so the error comes from the
+  // IFF_TUN_EXCL check and not from an attach to the existing device.
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  struct ifreq ifr_set = {};
+  ifr_set.ifr_flags = (unsigned)IFF_TAP | IFF_TUN_EXCL;
+  strncpy(ifr_set.ifr_name, "lo", IFNAMSIZ);
+  EXPECT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr_set),
+              SyscallFailsWithErrno(EBUSY));
 }
 
 TEST_F(TuntapTest, CreateInterface) {
@@ -450,6 +472,13 @@ TEST_F(TuntapTest, CreatePersistentInterface) {
               IsPosixErrorOkAndHolds(::testing::Contains(ifname)));
 
   fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  {
+    // IFF_TUN_EXCL fails on the existing device even with no file attached.
+    struct ifreq ifr = {};
+    ifr.ifr_flags = (unsigned)IFF_TAP | IFF_TUN_EXCL;
+    strncpy(ifr.ifr_name, ifname.c_str(), IFNAMSIZ);
+    EXPECT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallFailsWithErrno(EBUSY));
+  }
   {
     struct ifreq ifr = {};
     ifr.ifr_flags = IFF_TAP;
@@ -690,8 +719,11 @@ TEST_F(TuntapTest, PingKernel) {
   }
 }
 
+// TODO(https://github.com/gvisor/gvisor/issues/18807): Accept a write larger
+// than the interface MTU, as Linux does, and test that on both.
 TEST_F(TuntapTest, LargeWritesFailWithEMSGSIZE) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!IsRunningOnGvisor());
 
   const auto& [fd, link] = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
       kTapName, kTapIPAddr, true /* tap */, false /* no_pi */));
@@ -762,22 +794,11 @@ TEST_F(TuntapTest, SendUdpTriggersArpResolution) {
 TEST_F(TuntapTest, TUNNoPacketInfo) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
 
-  // Interface creation.
-  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
-
-  struct ifreq ifr_set = {};
-  ifr_set.ifr_flags = IFF_TUN | IFF_NO_PI;
-  strncpy(ifr_set.ifr_name, kTunName, IFNAMSIZ);
-  EXPECT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr_set), SyscallSucceeds());
-
-  // Interface setup.
-  auto link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(kTunName));
+  // Linux returns EIO for a write to a TUN device whose interface is down, so
+  // the test uses OpenAndAttachTunTap, which also sets the interface up.
+  const auto& [fd, link] = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
+      kTunName, kTapIPAddr, false /* tap */, true /* no_pi */));
   EXPECT_EQ(link.flags & IFF_MULTICAST, IFF_MULTICAST);
-  const struct in_addr dev_ipv4_addr = {.s_addr = kTapIPAddr};
-  FileDescriptor nlsk =
-      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
-  EXPECT_NO_ERRNO(LinkAddLocalAddr(nlsk, link.index, AF_INET, 24,
-                                   &dev_ipv4_addr, sizeof(dev_ipv4_addr)));
 
   ping_ip_pkt ping_req = CreatePingIPPacket(kTapPeerIPAddr, kTapIPAddr);
 
@@ -785,11 +806,21 @@ TEST_F(TuntapTest, TUNNoPacketInfo) {
   EXPECT_THAT(write(fd.get(), &ping_req, sizeof(ping_req)),
               SyscallSucceedsWithValue(sizeof(ping_req)));
 
-  // Receive loop to process inbound packets.
+  // Receive loop to process inbound packets. Other packets can arrive once the
+  // interface is up, so skip packets that do not have the size of the reply.
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
   while (1) {
+    struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, MillisecondsUntil(deadline)),
+                SyscallSucceedsWithValue(1))
+        << "no ping reply";
     ping_ip_pkt ping_resp = {};
-    EXPECT_THAT(read(fd.get(), &ping_resp, sizeof(ping_req)),
-                SyscallSucceedsWithValue(sizeof(ping_req)));
+    ssize_t n;
+    ASSERT_THAT(n = read(fd.get(), &ping_resp, sizeof(ping_resp)),
+                SyscallSucceeds());
+    if (n != sizeof(ping_req)) {
+      continue;
+    }
 
     // Process ping response packet.
     if (!memcmp(&ping_resp.ip.saddr, &ping_req.ip.daddr, kIPLen) &&
@@ -843,12 +874,22 @@ TEST_F(TuntapTest, TCPNonBlockingConnectFailsArpResolution) {
                       sizeof(connect_addr)),
               SyscallFailsWithErrno(EINPROGRESS));
 
-  constexpr int kTimeout = 10000;
+  // Poll can report POLLERR before POLLHUP. Poll until it reports both.
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
   struct pollfd pfd = {
       .fd = sender.get(),
       .events = POLLIN | POLLOUT,
   };
-  ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+  while (true) {
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, MillisecondsUntil(deadline)),
+                SyscallSucceedsWithValue(1));
+    if (pfd.revents == (POLLIN | POLLOUT | POLLHUP | POLLERR) ||
+        absl::Now() >= deadline) {
+      break;
+    }
+    // poll returns at once while POLLERR is set, so wait between calls.
+    absl::SleepFor(absl::Milliseconds(10));
+  }
   ASSERT_EQ(pfd.revents, POLLIN | POLLOUT | POLLHUP | POLLERR);
 
   ASSERT_THAT(connect(sender.get(),

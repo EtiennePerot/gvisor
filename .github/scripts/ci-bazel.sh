@@ -107,11 +107,6 @@ runtime_failures=(
   # oversized packet, and recvfrom blocks until the test times out.
   -//test/syscalls:packet_mmap_test_native
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18808): Re-enable this after
-  # the TUN tests match Linux. TUNNoPacketInfo times out after writes to an
-  # interface that is down return EIO.
-  -//test/syscalls:tuntap_test_native
-
   # TODO(https://github.com/gvisor/gvisor/pull/18728): Re-enable these
   # after the pipe and UDP exhaustion tests bound their resources. Both pipe2
   # and socket reported EMFILE.
