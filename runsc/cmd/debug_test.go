@@ -83,6 +83,10 @@ func TestDebugPS(t *testing.T) {
 		t.Errorf("runsc debug --ps: got stdout:\n%s\nwant a table with sleep that starts with:\n%s", stdout, header)
 	}
 
+	if _, stderr, err := runRunscSplit(append(conf.ToFlags(), "exec", c.ID, "/bin/sh", "-c", "echo 500 > /proc/1/oom_score_adj")...); err != nil {
+		t.Fatalf("runsc exec failed: %v\nstderr: %s", err, stderr)
+	}
+
 	// Stdout only has the list.
 	stdout, err = debugPS("--format=json")
 	if err != nil {
@@ -92,8 +96,15 @@ func TestDebugPS(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &procs); err != nil {
 		t.Fatalf("runsc debug --ps --format=json: stdout is not a JSON process list: %v\nstdout: %s", err, stdout)
 	}
-	if len(procs) != 1 || procs[0].PID != 1 || procs[0].Cmd != "sleep" {
-		t.Errorf("runsc debug --ps --format=json: got %s, want only sleep with PID 1", stdout)
+	if len(procs) != 1 || procs[0].PID != 1 || procs[0].Cmd != "sleep" || procs[0].OOMScoreAdj != 500 {
+		t.Errorf("runsc debug --ps --format=json: got %s, want only sleep with PID 1 and OOMScoreAdj 500", stdout)
+	}
+	var raw []map[string]any
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		t.Fatalf("runsc debug --ps --format=json: unmarshaling raw JSON: %v\nstdout: %s", err, stdout)
+	}
+	if len(raw) == 1 && raw[0]["oom_score_adj"] != float64(500) {
+		t.Errorf("runsc debug --ps --format=json: got oom_score_adj=%v, want 500\nstdout: %s", raw[0]["oom_score_adj"], stdout)
 	}
 
 	if stdout, err := debugPS("--format=bogus"); err == nil || stdout != "" {
