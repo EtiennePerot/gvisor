@@ -371,3 +371,147 @@ func TestProxyCloseOrdersCancellationBeforeCleanup(t *testing.T) {
 		}
 	})
 }
+
+// partialWriteFD writes at most maxPerWrite bytes per Write call and returns
+// ErrWouldBlock whenever bytes remain, to test partial-write retries and
+// cancellation in fileDescriptionConn.Write.
+type partialWriteFD struct {
+	vfs.FileDescriptionDefaultImpl
+	vfs.NoLockFD
+	vfs.DentryMetadataFileDescriptionImpl
+
+	maxPerWrite int
+	queue       waiter.Queue
+
+	mu sync.Mutex
+	// +checklocks:mu
+	buf bytes.Buffer
+	// +checklocks:mu
+	writeCalls int
+}
+
+var _ vfs.FileDescriptionImpl = (*partialWriteFD)(nil)
+
+// Write implements vfs.FileDescriptionImpl.Write.
+//
+// +checklocksexclude:p.mu
+func (p *partialWriteFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.writeCalls++
+
+	toWrite := int(src.NumBytes())
+	partial := false
+	if toWrite > p.maxPerWrite {
+		toWrite = p.maxPerWrite
+		partial = true
+	}
+	buf := make([]byte, toWrite)
+	n, err := src.CopyIn(ctx, buf)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := p.buf.Write(buf[:n]); err != nil {
+		return 0, err
+	}
+	if partial {
+		return int64(n), linuxerr.ErrWouldBlock
+	}
+	return int64(n), nil
+}
+
+// EventRegister implements waiter.Waitable.EventRegister.
+func (p *partialWriteFD) EventRegister(we *waiter.Entry) error {
+	p.queue.EventRegister(we)
+	return nil
+}
+
+// EventUnregister implements waiter.Waitable.EventUnregister.
+func (p *partialWriteFD) EventUnregister(we *waiter.Entry) {
+	p.queue.EventUnregister(we)
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (p *partialWriteFD) Release(context.Context) {}
+
+func TestFileDescriptionConnPartialWrite(t *testing.T) {
+	ctx := context.Background()
+	want := []byte("0123456789abcdef")
+
+	t.Run("completes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			impl := &partialWriteFD{maxPerWrite: 5}
+			conn := newMockFileDescriptionConn(t, ctx, impl)
+
+			var (
+				n   int
+				err error
+			)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				n, err = conn.Write(ctx, want, nil)
+			}()
+
+			for {
+				synctest.Wait()
+				select {
+				case <-done:
+					goto finished
+				default:
+					impl.queue.Notify(waiter.WritableEvents)
+				}
+			}
+		finished:
+			if err != nil {
+				t.Fatalf("Write failed: %v", err)
+			}
+			if n != len(want) {
+				t.Errorf("Write returned %d, want %d", n, len(want))
+			}
+			impl.mu.Lock()
+			defer impl.mu.Unlock()
+			if !bytes.Equal(impl.buf.Bytes(), want) {
+				t.Errorf("written data mismatch: got %q, want %q", impl.buf.Bytes(), want)
+			}
+			if impl.writeCalls != 4 {
+				t.Errorf("writeCalls = %d, want 4", impl.writeCalls)
+			}
+		})
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			impl := &partialWriteFD{maxPerWrite: 5}
+			conn := newMockFileDescriptionConn(t, ctx, impl)
+
+			cancel := make(chan struct{})
+			var (
+				n   int
+				err error
+			)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				n, err = conn.Write(ctx, want, cancel)
+			}()
+
+			// Wait for the first partial write to block waiting for writability.
+			synctest.Wait()
+			close(cancel)
+			<-done
+
+			if err != io.EOF {
+				t.Errorf("Write error = %v, want %v", err, io.EOF)
+			}
+			if n != 5 {
+				t.Errorf("Write returned %d, want 5", n)
+			}
+			impl.mu.Lock()
+			defer impl.mu.Unlock()
+			if !bytes.Equal(impl.buf.Bytes(), want[:5]) {
+				t.Errorf("written data mismatch: got %q, want %q", impl.buf.Bytes(), want[:5])
+			}
+		})
+	})
+}
