@@ -856,8 +856,8 @@ func TestNetworkSendMultiRoute(t *testing.T) {
 
 	// Route 128.0.0.0/1 through the first NIC and 0.0.0.0/1 through the second.
 	{
-		subnet0 := netip.PrefixFrom(header.IPv4Any, 1)
-		subnet1 := netip.PrefixFrom(netip.AddrFrom4([4]byte{128}), 1)
+		subnet0 := netip.MustParsePrefix("0.0.0.0/1")
+		subnet1 := netip.MustParsePrefix("128.0.0.0/1")
 		s.SetRouteTable([]tcpip.Route{
 			{Destination: subnet1, Gateway: netip.IPv4Unspecified(), NIC: 1},
 			{Destination: subnet0, Gateway: netip.IPv4Unspecified(), NIC: 2},
@@ -1311,8 +1311,8 @@ func TestRouteWithDownNIC(t *testing.T) {
 
 		// Route 128.0.0.0/1 through the first NIC and 0.0.0.0/1 through the second.
 		{
-			subnet0 := netip.PrefixFrom(header.IPv4Any, 1)
-			subnet1 := netip.PrefixFrom(netip.AddrFrom4([4]byte{128}), 1)
+			subnet0 := netip.MustParsePrefix("0.0.0.0/1")
+			subnet1 := netip.MustParsePrefix("128.0.0.0/1")
 			s.SetRouteTable([]tcpip.Route{
 				{Destination: subnet1, Gateway: netip.IPv4Unspecified(), NIC: nicID1, MTU: uint32(nic1RouteMTU)},
 				{Destination: subnet0, Gateway: netip.IPv4Unspecified(), NIC: nicID2, MTU: uint32(nic2RouteMTU)},
@@ -1492,8 +1492,8 @@ func TestRoutes(t *testing.T) {
 	nic2RouteMTU := 1460
 	nic2RouteMTUAtNetworkLayer := nic2RouteMTU - fakeNetHeaderLen
 	{
-		subnet0 := netip.PrefixFrom(header.IPv4Any, 1)
-		subnet1 := netip.PrefixFrom(netip.AddrFrom4([4]byte{128}), 1)
+		subnet0 := netip.MustParsePrefix("0.0.0.0/1")
+		subnet1 := netip.MustParsePrefix("128.0.0.0/1")
 
 		s.SetRouteTable([]tcpip.Route{
 			{Destination: subnet1, Gateway: netip.IPv4Unspecified(), NIC: 1, MTU: uint32(nic1RouteMTU)},
@@ -2118,7 +2118,7 @@ func TestOutgoingBroadcastWithEmptyRouteTable(t *testing.T) {
 		}
 	}
 
-	protoAddr := tcpip.ProtocolAddress{Protocol: fakeNetNumber, AddressWithPrefix: netip.PrefixFrom(header.IPv4Any, 0)}
+	protoAddr := tcpip.ProtocolAddress{Protocol: fakeNetNumber, AddressWithPrefix: netip.MustParsePrefix("0.0.0.0/0")}
 	if err := s.AddProtocolAddress(1, protoAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(1, %+v, {}) failed: %s", protoAddr, err)
 	}
@@ -2144,12 +2144,12 @@ func TestOutgoingBroadcastWithEmptyRouteTable(t *testing.T) {
 }
 
 func TestOutgoingBroadcastWithRouteTable(t *testing.T) {
-	defaultAddr := netip.PrefixFrom(header.IPv4Any, 0)
+	defaultAddr := netip.MustParsePrefix("0.0.0.0/0")
 	// Local subnet on NIC1: 192.168.1.58/24, gateway 192.168.1.1.
-	nic1Addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 24)
+	nic1Addr := netip.MustParsePrefix("192.168.1.58/24")
 	nic1Gateway := netip.AddrFrom4([4]byte{192, 168, 1, 1})
 	// Local subnet on NIC2: 10.10.10.5/24, gateway 10.10.10.1.
-	nic2Addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 10, 10, 5}), 24)
+	nic2Addr := netip.MustParsePrefix("10.10.10.5/24")
 	nic2Gateway := netip.AddrFrom4([4]byte{10, 10, 10, 1})
 
 	// Create a new stack with two NICs.
@@ -3825,7 +3825,7 @@ func TestAddRemoveIPv4BroadcastAddressOnNICEnableDisable(t *testing.T) {
 	const nicID = 1
 	broadcastAddr := tcpip.ProtocolAddress{
 		Protocol:          header.IPv4ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(header.IPv4Broadcast, 32),
+		AddressWithPrefix: netip.MustParsePrefix("255.255.255.255/32"),
 	}
 
 	e := loopback.New()
@@ -4189,29 +4189,27 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 		nicID1           = 1
 	)
 
-	defaultAddr := netip.PrefixFrom(header.IPv4Any, 0)
+	defaultAddr := netip.MustParsePrefix("0.0.0.0/0")
 
 	defaultSubnet := defaultAddr.Masked()
-	ipv4Addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 24)
+	ipv4Addr := netip.MustParsePrefix("192.168.1.58/24")
 
 	ipv4Subnet := ipv4Addr.Masked()
 	ipv4SubnetBcast := header.IPv4SubnetBroadcast(ipv4Subnet)
 	ipv4Gateway := netip.AddrFrom4([4]byte{192, 168, 1, 1})
-	ipv4AddrPrefix31 := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 31)
+	ipv4AddrPrefix31 := netip.MustParsePrefix("192.168.1.58/31")
 
 	ipv4Subnet31 := ipv4AddrPrefix31.Masked()
 	ipv4Subnet31Bcast := header.IPv4SubnetBroadcast(ipv4Subnet31)
-	ipv4AddrPrefix32 := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 32)
+	ipv4AddrPrefix32 := netip.MustParsePrefix("192.168.1.58/32")
 
 	ipv4Subnet32 := ipv4AddrPrefix32.Masked()
 	ipv4Subnet32Bcast := header.IPv4SubnetBroadcast(ipv4Subnet32)
-	ipv6Addr := netip.PrefixFrom(
-		netip.MustParseAddr("200a::1"),
-		64)
+	ipv6Addr := netip.MustParsePrefix("200a::1/64")
 
 	ipv6Subnet := ipv6Addr.Masked()
 	ipv6SubnetBcast := netip.MustParseAddr("200a::ffff:ffff:ffff:ffff")
-	remNetAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 10, 123, 24}), 24)
+	remNetAddr := netip.MustParsePrefix("100.10.123.24/24")
 
 	remNetSubnet := remNetAddr.Masked()
 	remNetSubnetBcast := header.IPv4SubnetBroadcast(remNetSubnet)
@@ -4422,7 +4420,7 @@ func TestResolveWith(t *testing.T) {
 	}
 	addr := tcpip.ProtocolAddress{
 		Protocol:          header.IPv4ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 24),
+		AddressWithPrefix: netip.MustParsePrefix("192.168.1.58/24"),
 	}
 	if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, addr, err)
@@ -4553,7 +4551,7 @@ func TestGetMainNICAddressWhenNICDisabled(t *testing.T) {
 
 	protocolAddress := tcpip.ProtocolAddress{
 		Protocol:          fakeNetNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 0, 0, 0}), 32),
+		AddressWithPrefix: netip.MustParsePrefix("1.0.0.0/32"),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddress, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddress, err)
@@ -4577,7 +4575,7 @@ func TestGetMainNICAddressWhenNICDisabled(t *testing.T) {
 func TestAddRoute(t *testing.T) {
 	s := stack.New(stack.Options{})
 	expected := []tcpip.Route{
-		{Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{1}), 8), NIC: 1},
+		{Destination: netip.MustParsePrefix("1.0.0.0/8"), NIC: 1},
 		{Destination: header.IPv4EmptySubnet, NIC: 1},
 	}
 	checkRoutes := func() {
@@ -4595,13 +4593,13 @@ func TestAddRoute(t *testing.T) {
 	}
 
 	// Both insertion paths must mask host bits and retain prefix ordering.
-	s.SetRouteTable([]tcpip.Route{{Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 2, 3, 4}), 8), NIC: 1}})
-	s.AddRoute(tcpip.Route{Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), 0), NIC: 1})
+	s.SetRouteTable([]tcpip.Route{{Destination: netip.MustParsePrefix("1.2.3.4/8"), NIC: 1}})
+	s.AddRoute(tcpip.Route{Destination: netip.MustParsePrefix("192.0.2.1/0"), NIC: 1})
 	checkRoutes()
 
 	// Different host bits identify the same route for replacement and removal.
 	replacement := tcpip.Route{
-		Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 9, 8, 7}), 8),
+		Destination: netip.MustParsePrefix("1.9.8.7/8"),
 		Gateway:     netip.AddrFrom4([4]byte{1, 0, 0, 2}),
 		NIC:         1,
 	}
@@ -4624,7 +4622,7 @@ func TestRemoveRoutes(t *testing.T) {
 
 	subnet2 := netip.PrefixFrom(addressToRemove, 8)
 
-	subnet3 := netip.PrefixFrom(netip.AddrFrom4([4]byte{2, 0, 0, 0}), 8)
+	subnet3 := netip.MustParsePrefix("2.0.0.0/8")
 
 	routeList := []tcpip.Route{
 		{Destination: subnet1, Gateway: netip.IPv4Unspecified(), NIC: 1},

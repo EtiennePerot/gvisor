@@ -608,6 +608,69 @@ TEST(NetlinkRouteTest, LinkUp) {
   EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
 }
 
+TEST(NetlinkRouteTest, IPv4MappedPeerHasNoScopeID) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  FileDescriptor netlink =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  sockaddr_in ipv4 = {};
+  ipv4.sin_family = AF_INET;
+  // The first ten bits match fe80::/10 if read as an IPv6 prefix.
+  ASSERT_EQ(inet_pton(AF_INET, "254.128.0.1", &ipv4.sin_addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(netlink, lo.index, AF_INET, 24,
+                                   &ipv4.sin_addr, sizeof(ipv4.sin_addr)));
+  Cleanup remove_addr = Cleanup([&] {
+    EXPECT_NO_ERRNO(LinkDelLocalAddr(netlink, lo.index, AF_INET, 24,
+                                     &ipv4.sin_addr, sizeof(ipv4.sin_addr)));
+  });
+
+  FileDescriptor receiver =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  const int v6only = 0;
+  ASSERT_THAT(setsockopt(receiver.get(), IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+                         sizeof(v6only)),
+              SyscallSucceedsWithValue(0));
+  sockaddr_in6 listen_addr = {};
+  listen_addr.sin6_family = AF_INET6;
+  ASSERT_THAT(
+      bind(receiver.get(), AsSockAddr(&listen_addr), sizeof(listen_addr)),
+      SyscallSucceedsWithValue(0));
+  socklen_t len = sizeof(listen_addr);
+  ASSERT_THAT(getsockname(receiver.get(), AsSockAddr(&listen_addr), &len),
+              SyscallSucceedsWithValue(0));
+
+  FileDescriptor sender =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_THAT(bind(sender.get(), AsSockAddr(&ipv4), sizeof(ipv4)),
+              SyscallSucceedsWithValue(0));
+  ipv4.sin_port = listen_addr.sin6_port;
+  const char sent = 'a';
+  ASSERT_THAT(sendto(sender.get(), &sent, sizeof(sent), 0, AsSockAddr(&ipv4),
+                     sizeof(ipv4)),
+              SyscallSucceedsWithValue(sizeof(sent)));
+
+  struct pollfd readable = {.fd = receiver.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&readable, 1, 1000),
+              SyscallSucceedsWithValue(1));
+  char received;
+  sockaddr_in6 peer = {};
+  len = sizeof(peer);
+  ASSERT_THAT(recvfrom(receiver.get(), &received, sizeof(received), 0,
+                       AsSockAddr(&peer), &len),
+              SyscallSucceedsWithValue(sizeof(received)));
+  EXPECT_EQ(received, sent);
+  EXPECT_EQ(len, sizeof(peer));
+  EXPECT_EQ(peer.sin6_family, AF_INET6);
+  in6_addr expected;
+  ASSERT_EQ(inet_pton(AF_INET6, "::ffff:254.128.0.1", &expected), 1);
+  EXPECT_EQ(memcmp(&peer.sin6_addr, &expected, sizeof(expected)), 0);
+  EXPECT_EQ(peer.sin6_scope_id, 0);
+}
+
 TEST(NetlinkRouteTest, LinkChangeMulticast) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));

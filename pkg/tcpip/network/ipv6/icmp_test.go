@@ -237,11 +237,11 @@ func TestICMPEchoDefaultHandlerControlsReply(t *testing.T) {
 	var (
 		localAddr = tcpip.ProtocolAddress{
 			Protocol:          ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::1"), 64),
+			AddressWithPrefix: netip.MustParsePrefix("a::1/64"),
 		}
 		remoteAddr = tcpip.ProtocolAddress{
 			Protocol:          ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::2"), 64),
+			AddressWithPrefix: netip.MustParsePrefix("a::2/64"),
 		}
 	)
 
@@ -361,11 +361,11 @@ func TestICMPEchoDefaultHandlerControlsReply(t *testing.T) {
 func TestICMPEchoRegisteredEndpointDoesNotSuppressReply(t *testing.T) {
 	localAddr := tcpip.ProtocolAddress{
 		Protocol:          ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::1"), 64),
+		AddressWithPrefix: netip.MustParsePrefix("a::1/64"),
 	}
 	remoteAddr := tcpip.ProtocolAddress{
 		Protocol:          ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::2"), 64),
+		AddressWithPrefix: netip.MustParsePrefix("a::2/64"),
 	}
 
 	c := newTestContext()
@@ -1587,11 +1587,11 @@ func TestPacketQueing(t *testing.T) {
 
 		host1IPv6Addr = tcpip.ProtocolAddress{
 			Protocol:          ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::1"), 64),
+			AddressWithPrefix: netip.MustParsePrefix("a::1/64"),
 		}
 		host2IPv6Addr = tcpip.ProtocolAddress{
 			Protocol:          ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("a::2"), 64),
+			AddressWithPrefix: netip.MustParsePrefix("a::2/64"),
 		}
 	)
 

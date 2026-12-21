@@ -172,7 +172,7 @@ func dialLoopback(ctx context.Context, network, addr string) (net.Conn, error) {
 		return nil, err
 	}
 	loopbackHost := "127.0.0.1"
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().Is6() {
 		loopbackHost = "::1"
 	}
 	dialer := net.Dialer{
@@ -818,7 +818,7 @@ func TestProxyRejectsDisallowedDestinations(t *testing.T) {
 
 	localInterfaceAddr := netip.AddrFrom4([4]byte{198, 51, 100, 99})
 	ef, err := egressfilter.New(egressfilter.Options{
-		LocalAddrs: []net.IP{net.IPv4(198, 51, 100, 99)},
+		LocalAddrs: []netip.Addr{localInterfaceAddr},
 	})
 	if err != nil {
 		t.Fatalf("egressfilter.New: %v", err)

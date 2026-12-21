@@ -211,9 +211,9 @@ const (
 )
 
 var (
-	incomingIPv4Addr = netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8)
+	incomingIPv4Addr = netip.MustParsePrefix("10.0.0.1/8")
 
-	outgoingIPv4Addr = netip.PrefixFrom(netip.AddrFrom4([4]byte{11, 0, 0, 1}), 8)
+	outgoingIPv4Addr = netip.MustParsePrefix("11.0.0.1/8")
 
 	defaultEndpointConfigs = map[tcpip.NICID]netip.Prefix{
 		incomingNICID: incomingIPv4Addr,
@@ -1539,7 +1539,7 @@ func TestIPv4Sanity(t *testing.T) {
 		randomTimeOffset              = 0x10203040
 	)
 	var (
-		ipv4Addr = netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 24)
+		ipv4Addr = netip.MustParsePrefix("192.168.1.58/24")
 
 		remoteIPv4Addr = netip.AddrFrom4([4]byte{10, 0, 0, 1})
 	)
@@ -3941,11 +3941,11 @@ func TestPacketQueuing(t *testing.T) {
 
 		host1IPv4Addr = tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 1}), 24),
+			AddressWithPrefix: netip.MustParsePrefix("192.168.0.1/24"),
 		}
 		host2IPv4Addr = tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 2}), 8),
+			AddressWithPrefix: netip.MustParsePrefix("192.168.0.2/8"),
 		}
 	)
 
@@ -4267,11 +4267,11 @@ func TestICMPEchoDefaultHandlerControlsReply(t *testing.T) {
 	var (
 		localAddr = tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 1}), 24),
+			AddressWithPrefix: netip.MustParsePrefix("192.168.0.1/24"),
 		}
 		remoteAddr = tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 2}), 24),
+			AddressWithPrefix: netip.MustParsePrefix("192.168.0.2/24"),
 		}
 	)
 
@@ -4396,11 +4396,11 @@ func TestICMPEchoDefaultHandlerControlsReply(t *testing.T) {
 func TestICMPEchoRegisteredEndpointDoesNotSuppressReply(t *testing.T) {
 	localAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 1}), 24),
+		AddressWithPrefix: netip.MustParsePrefix("192.168.0.1/24"),
 	}
 	remoteAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 2}), 24),
+		AddressWithPrefix: netip.MustParsePrefix("192.168.0.2/24"),
 	}
 
 	clock := faketime.NewManualClock()
@@ -4491,12 +4491,12 @@ func TestICMPEchoRegisteredEndpointDoesNotSuppressReply(t *testing.T) {
 func TestICMPEchoTemporaryAddressSuppressesReply(t *testing.T) {
 	assignedAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 1}), 24),
+		AddressWithPrefix: netip.MustParsePrefix("192.168.0.1/24"),
 	}
 	temporaryAddr := netip.AddrFrom4([4]byte{192, 168, 0, 99})
 	remoteAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 2}), 24),
+		AddressWithPrefix: netip.MustParsePrefix("192.168.0.2/24"),
 	}
 
 	clock := faketime.NewManualClock()
@@ -4562,11 +4562,11 @@ func TestIcmpRateLimit(t *testing.T) {
 	var (
 		host1IPv4Addr = tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 1}), 24),
+			AddressWithPrefix: netip.MustParsePrefix("192.168.0.1/24"),
 		}
 		host2IPv4Addr = tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 0, 2}), 24),
+			AddressWithPrefix: netip.MustParsePrefix("192.168.0.2/24"),
 		}
 	)
 	ctx := newTestContext()

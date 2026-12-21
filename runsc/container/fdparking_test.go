@@ -17,6 +17,8 @@ package container
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -148,10 +150,8 @@ func TestFDParkingSidecar(t *testing.T) {
 			}
 			t.Fatalf("cannot create veth pair: %v", err)
 		}
-		addr, err := netlink.ParseAddr("192.0.2.1/24")
-		if err != nil {
-			t.Fatalf("cannot parse address: %v", err)
-		}
+		ip := netip.MustParseAddr("192.0.2.1")
+		addr := &netlink.Addr{IPNet: &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(24, ip.BitLen())}}
 		if err := netlink.AddrAdd(veth, addr); err != nil {
 			t.Fatalf("cannot add address: %v", err)
 		}

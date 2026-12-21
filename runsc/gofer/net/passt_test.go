@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -351,8 +350,8 @@ func TestRunPasstModePasstCloses(t *testing.T) {
 }
 
 func TestPasstPacketAllowed(t *testing.T) {
-	hostIP := net.IPv4(192, 0, 2, 7)
-	f, err := egressfilter.New(egressfilter.Options{LocalAddrs: []net.IP{hostIP}})
+	hostIP := netip.MustParseAddr("192.0.2.7")
+	f, err := egressfilter.New(egressfilter.Options{LocalAddrs: []netip.Addr{hostIP}})
 	if err != nil {
 		t.Fatalf("egressfilter.New() failed: %v", err)
 	}

@@ -18,7 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"net/netip"
 
 	"gvisor.dev/gvisor/test/netutils"
 )
@@ -43,7 +43,7 @@ func (*FilterInputAddrTypeLocalDrop) Name() string {
 	return "FilterInputAddrTypeLocalDrop"
 }
 
-func (*FilterInputAddrTypeLocalDrop) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeLocalDrop) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	if err := filterTable(ipv6, "-A", "INPUT", "-p", "udp", "-m", "addrtype", "--dst-type", "LOCAL", "--destination-port", fmt.Sprintf("%d", dropPort), "-j", "DROP"); err != nil {
 		return err
 	}
@@ -59,7 +59,7 @@ func (*FilterInputAddrTypeLocalDrop) ContainerAction(ctx context.Context, ip net
 	return nil
 }
 
-func (*FilterInputAddrTypeLocalDrop) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeLocalDrop) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return netutils.SendUDPLoop(ctx, ip, dropPort, ipv6)
 }
 
@@ -73,7 +73,7 @@ func (*FilterInputAddrTypeUnicastNotBroadcast) Name() string {
 	return "FilterInputAddrTypeUnicastNotBroadcast"
 }
 
-func (*FilterInputAddrTypeUnicastNotBroadcast) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeUnicastNotBroadcast) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// Drop broadcast packets, but unicast should pass through to acceptPort.
 	if err := filterTable(ipv6, "-A", "INPUT", "-p", "udp", "-m", "addrtype", "--dst-type", "BROADCAST", "-j", "DROP"); err != nil {
 		return err
@@ -81,7 +81,7 @@ func (*FilterInputAddrTypeUnicastNotBroadcast) ContainerAction(ctx context.Conte
 	return netutils.ListenUDP(ctx, acceptPort, ipv6)
 }
 
-func (*FilterInputAddrTypeUnicastNotBroadcast) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeUnicastNotBroadcast) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return netutils.SendUDPLoop(ctx, ip, acceptPort, ipv6)
 }
 
@@ -95,7 +95,7 @@ func (*FilterInputAddrTypeUnicastNotMulticast) Name() string {
 	return "FilterInputAddrTypeUnicastNotMulticast"
 }
 
-func (*FilterInputAddrTypeUnicastNotMulticast) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeUnicastNotMulticast) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// Drop multicast packets, but unicast should pass through.
 	if err := filterTable(ipv6, "-A", "INPUT", "-p", "udp", "-m", "addrtype", "--dst-type", "MULTICAST", "-j", "DROP"); err != nil {
 		return err
@@ -103,7 +103,7 @@ func (*FilterInputAddrTypeUnicastNotMulticast) ContainerAction(ctx context.Conte
 	return netutils.ListenUDP(ctx, acceptPort, ipv6)
 }
 
-func (*FilterInputAddrTypeUnicastNotMulticast) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeUnicastNotMulticast) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return netutils.SendUDPLoop(ctx, ip, acceptPort, ipv6)
 }
 
@@ -116,7 +116,7 @@ func (*FilterInputAddrTypeInvertBroadcastDrop) Name() string {
 	return "FilterInputAddrTypeInvertBroadcastDrop"
 }
 
-func (*FilterInputAddrTypeInvertBroadcastDrop) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeInvertBroadcastDrop) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// Drop anything that is NOT broadcast (i.e. unicast) destined for dropPort.
 	if err := filterTable(ipv6, "-A", "INPUT", "-p", "udp", "-m", "addrtype", "!", "--dst-type", "BROADCAST", "--destination-port", fmt.Sprintf("%d", dropPort), "-j", "DROP"); err != nil {
 		return err
@@ -133,7 +133,7 @@ func (*FilterInputAddrTypeInvertBroadcastDrop) ContainerAction(ctx context.Conte
 	return nil
 }
 
-func (*FilterInputAddrTypeInvertBroadcastDrop) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeInvertBroadcastDrop) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return netutils.SendUDPLoop(ctx, ip, dropPort, ipv6)
 }
 
@@ -147,14 +147,14 @@ func (*FilterInputAddrTypeFIBReject) Name() string {
 	return "FilterInputAddrTypeFIBReject"
 }
 
-func (*FilterInputAddrTypeFIBReject) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeFIBReject) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	if err := filterTable(ipv6, "-A", "INPUT", "-p", "udp", "-m", "addrtype", "--dst-type", "BLACKHOLE", "-j", "DROP"); err == nil {
 		return fmt.Errorf("expected error installing addrtype rule with unsupported BLACKHOLE type, but succeeded")
 	}
 	return nil
 }
 
-func (*FilterInputAddrTypeFIBReject) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeFIBReject) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return nil
 }
 
@@ -169,14 +169,14 @@ func (*FilterInputAddrTypeLocalAccept) Name() string {
 	return "FilterInputAddrTypeLocalAccept"
 }
 
-func (*FilterInputAddrTypeLocalAccept) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeLocalAccept) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	if err := filterTable(ipv6, "-A", "INPUT", "-p", "udp", "--destination-port", fmt.Sprintf("%d", acceptPort), "-m", "addrtype", "!", "--dst-type", "LOCAL", "-j", "DROP"); err != nil {
 		return err
 	}
 	return netutils.ListenUDP(ctx, acceptPort, ipv6)
 }
 
-func (*FilterInputAddrTypeLocalAccept) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeLocalAccept) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return netutils.SendUDPLoop(ctx, ip, acceptPort, ipv6)
 }
 
@@ -190,7 +190,7 @@ func (*FilterInputAddrTypeIPv6BroadcastReject) Name() string {
 	return "FilterInputAddrTypeIPv6BroadcastReject"
 }
 
-func (*FilterInputAddrTypeIPv6BroadcastReject) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeIPv6BroadcastReject) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	err := filterTable(ipv6, "-A", "INPUT", "-p", "udp", "-m", "addrtype", "--dst-type", "BROADCAST", "-j", "DROP")
 	if ipv6 && err == nil {
 		return fmt.Errorf("expected error installing addrtype BROADCAST rule for IPv6, but succeeded")
@@ -201,6 +201,6 @@ func (*FilterInputAddrTypeIPv6BroadcastReject) ContainerAction(ctx context.Conte
 	return nil
 }
 
-func (*FilterInputAddrTypeIPv6BroadcastReject) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*FilterInputAddrTypeIPv6BroadcastReject) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return nil
 }

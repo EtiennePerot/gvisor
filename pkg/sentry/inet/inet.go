@@ -196,7 +196,9 @@ type Interface struct {
 	Kind string
 }
 
-// InterfaceAddr contains information about a network interface address.
+// InterfaceAddr is the address record exchanged with rtnetlink. Family is
+// taken from the message header, and Addr retains the attribute bytes for
+// both IP and non-IP address families.
 type InterfaceAddr struct {
 	// Family is the address family, a Linux AF_* constant.
 	Family uint8
@@ -238,7 +240,9 @@ type MulticastGroup struct {
 	Users uint64
 }
 
-// Route contains information about a network route.
+// Route is a rtnetlink route record. Family and the prefix lengths belong
+// to the message header. The address attributes retain their wire bytes,
+// including non-IP addresses and absent attributes.
 type Route struct {
 	// Family is the address family, a Linux AF_* constant.
 	Family uint8

@@ -18,7 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -68,7 +68,7 @@ func TestIDMapSlice(t *testing.T) {
 }
 
 func TestPasstResolvConf(t *testing.T) {
-	filter, err := egressfilter.New(egressfilter.Options{LocalAddrs: []net.IP{net.IPv4(192, 168, 122, 1)}})
+	filter, err := egressfilter.New(egressfilter.Options{LocalAddrs: []netip.Addr{netip.MustParseAddr("192.168.122.1")}})
 	if err != nil {
 		t.Fatalf("egressfilter.New() failed: %v", err)
 	}

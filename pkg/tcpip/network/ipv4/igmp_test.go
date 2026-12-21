@@ -448,7 +448,7 @@ func TestIGMPPacketValidation(t *testing.T) {
 			messageType:              header.IGMPv2MembershipReport,
 			includeRouterAlertOption: true,
 			stackAddresses: []netip.Prefix{
-				netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 15, 1}), 24),
+				netip.MustParsePrefix("10.0.15.1/24"),
 				netip.PrefixFrom(stackAddr, 24),
 			},
 			srcAddr:                 remoteAddr,

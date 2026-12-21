@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"syscall"
@@ -58,7 +59,7 @@ func (*JumpAndDropAll) Name() string {
 }
 
 // ContainerAction are the commands that are ran in the container.
-func (*JumpAndDropAll) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*JumpAndDropAll) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	tableName := "TABLE"
 	cmds := [][]string{
 		// Create a table: JUMP_TABLE.
@@ -95,7 +96,7 @@ func (*JumpAndDropAll) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool
 }
 
 // LocalAction are the commands that are ran on the test runner.
-func (*JumpAndDropAll) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*JumpAndDropAll) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return netutils.SendUDPLoop(ctx, ip, dropPort, ipv6)
 }
 
@@ -117,11 +118,11 @@ func (*tcpDNAT) Name() string {
 // ContainerAction are the commands that are ran in the container.
 // Creates a table with a DNAT rule at serverAddr:serverPort.
 // Verify that the server is reachable at the dnatAddr:dnatPort.
-func (*tcpDNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*tcpDNAT) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	testMsg := "Hello World!"
-	serverAddr := netutils.LocalIP(ipv6)
+	serverAddr := netutils.LocalIP(ipv6).String()
 	serverPort := "9000"
-	dnatAddr := netutils.NowhereIP(ipv6)
+	dnatAddr := netutils.NowhereIP(ipv6).String()
 	dnatPort := "8080"
 	ipMatch := "ip"
 	dnatTarget := fmt.Sprintf("%s:%s", serverAddr, serverPort)
@@ -201,7 +202,7 @@ func (*tcpDNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error
 }
 
 // LocalAction are the commands that are ran on the test runner.
-func (*tcpDNAT) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*tcpDNAT) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return nil
 }
 
@@ -224,12 +225,12 @@ func (*tcpSNAT) Name() string {
 // Creates a table with a SNAT rule for TCP packets to port 9000.
 // Verify that any client connection to port 9000
 // has the source address: snatAddr.
-func (*tcpSNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*tcpSNAT) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// Expected SNAT address of client connection to server.
-	snatAddr := "127.0.0.99"
+	snatAddr := netip.MustParseAddr("127.0.0.99")
 	ipMatch := "ip"
 	if ipv6 {
-		snatAddr = "fd00::99"
+		snatAddr = netip.MustParseAddr("fd00::99")
 		ipMatch = "ip6"
 	}
 	cmds := [][]string{
@@ -238,7 +239,7 @@ func (*tcpSNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error
 		// Create input chain in NAT table.
 		{"add", "chain", "inet", "nat", "input", "{ type nat hook input priority 100; }"},
 		// Add rule to change source address to snatAddr for TCP packets to port 9000.
-		{"add", "rule", "inet", "nat", "input", "tcp", "dport", "9000", "counter", "snat", ipMatch, "to", snatAddr},
+		{"add", "rule", "inet", "nat", "input", "tcp", "dport", "9000", "counter", "snat", ipMatch, "to", snatAddr.String()},
 	}
 	for _, cmd := range cmds {
 		if err := nftCmd(cmd); err != nil {
@@ -246,46 +247,21 @@ func (*tcpSNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error
 		}
 	}
 
-	// start the server inside gvisor.
-	l, err := net.Listen(netutils.TCPNetwork(ipv6), ":9000")
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	remoteAddr, err := netutils.ListenTCPFrom(ctx, 9000, ipv6)
 	if err != nil {
-		return fmt.Errorf("net.Listen failed: %v", err)
+		return fmt.Errorf("receive SNAT peer address: %w", err)
 	}
-	defer l.Close()
-
-	errCh := make(chan error, 1)
-	go func() {
-		log.Infof("Waiting for client connection")
-		conn, err := l.Accept()
-		if err != nil {
-			errCh <- err
-			return
-		}
-		defer conn.Close()
-		remoteAddr, _, err := net.SplitHostPort(conn.RemoteAddr().String())
-		if err != nil {
-			errCh <- fmt.Errorf("failed to parse the client addr, err: %v", err)
-			return
-		}
-		if !net.ParseIP(remoteAddr).Equal(net.ParseIP(snatAddr)) {
-			errCh <- fmt.Errorf("unexpected client addr: %s, expected addr: %s", remoteAddr, snatAddr)
-			return
-		}
-		errCh <- nil
-	}()
-
-	// Wait for error or timeout.
-	select {
-	case err := <-errCh:
-		return err
-	case <-time.After(30 * time.Second):
-		return fmt.Errorf("timeout waiting for the client connection")
+	if remoteAddr.Addr() != snatAddr {
+		return fmt.Errorf("unexpected client addr: %s, expected addr: %s", remoteAddr.Addr(), snatAddr)
 	}
+	return nil
 }
 
 // LocalAction are the commands that are ran on the test runner.
 // Connects to the server inside the container at port 9000.
-func (*tcpSNAT) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*tcpSNAT) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// Connect to the server inside the container at port 9000.
 	var conn net.Conn
 	var err error
@@ -325,11 +301,11 @@ func (*udpDNAT) Name() string {
 // ContainerAction are the commands that are ran in the container.
 // Creates a table with a DNAT rule at serverAddr:serverPort.
 // Verify that the server is reachable at the dnatAddr:dnatPort.
-func (*udpDNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*udpDNAT) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	testMsg := "Hello World!"
-	serverAddr := netutils.LocalIP(ipv6)
+	serverAddr := netutils.LocalIP(ipv6).String()
 	serverPort := "9000"
-	dnatAddr := netutils.NowhereIP(ipv6)
+	dnatAddr := netutils.NowhereIP(ipv6).String()
 	dnatPort := "8080"
 	ipMatch := "ip"
 	dnatTarget := fmt.Sprintf("%s:%s", serverAddr, serverPort)
@@ -404,7 +380,7 @@ func (*udpDNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error
 }
 
 // LocalAction are the commands that are ran on the test runner.
-func (*udpDNAT) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*udpDNAT) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	return nil
 }
 
@@ -427,12 +403,12 @@ func (*udpSNAT) Name() string {
 // Creates a table with a SNAT rule for UDP packets to port 9000.
 // Verify that any client connection to port 9000
 // has the source address: snatAddr.
-func (*udpSNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*udpSNAT) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// Expected SNAT address of client connection to server.
-	snatAddr := "127.0.0.99"
+	snatAddr := netip.MustParseAddr("127.0.0.99")
 	ipMatch := "ip"
 	if ipv6 {
-		snatAddr = "fd00::99"
+		snatAddr = netip.MustParseAddr("fd00::99")
 		ipMatch = "ip6"
 	}
 	cmds := [][]string{
@@ -441,7 +417,7 @@ func (*udpSNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error
 		// Create input chain in NAT table.
 		{"add", "chain", "inet", "nat", "input", "{ type nat hook input priority 100; }"},
 		// Add rule to change source address to snatAddr for UDP packets to port 9000.
-		{"add", "rule", "inet", "nat", "input", "udp", "dport", "9000", "counter", "snat", ipMatch, "to", snatAddr},
+		{"add", "rule", "inet", "nat", "input", "udp", "dport", "9000", "counter", "snat", ipMatch, "to", snatAddr.String()},
 	}
 	for _, cmd := range cmds {
 		if err := nftCmd(cmd); err != nil {
@@ -449,47 +425,21 @@ func (*udpSNAT) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error
 		}
 	}
 
-	// start the UDP server inside gvisor.
-	l, err := net.ListenPacket(netutils.UDPNetwork(ipv6), ":9000")
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	remoteAddr, err := netutils.ListenUDPFrom(ctx, 9000, ipv6)
 	if err != nil {
-		return fmt.Errorf("net.ListenPacket failed: %v", err)
+		return fmt.Errorf("receive SNAT peer address: %w", err)
 	}
-	defer l.Close()
-
-	errCh := make(chan error, 1)
-	go func() {
-		log.Infof("Waiting for client connection")
-		buf := make([]byte, 1024)
-		l.SetReadDeadline(time.Now().Add(30 * time.Second))
-		_, remoteAddrNet, err := l.ReadFrom(buf)
-		if err != nil {
-			errCh <- err
-			return
-		}
-		remoteAddr, _, err := net.SplitHostPort(remoteAddrNet.String())
-		if err != nil {
-			errCh <- fmt.Errorf("failed to parse the client addr, err: %v", err)
-			return
-		}
-		if !net.ParseIP(remoteAddr).Equal(net.ParseIP(snatAddr)) {
-			errCh <- fmt.Errorf("unexpected client addr: %s, expected addr: %s", remoteAddr, snatAddr)
-			return
-		}
-		errCh <- nil
-	}()
-
-	// Wait for error or timeout.
-	select {
-	case err := <-errCh:
-		return err
-	case <-time.After(30 * time.Second):
-		return fmt.Errorf("timeout waiting for the client connection")
+	if remoteAddr.Addr() != snatAddr {
+		return fmt.Errorf("unexpected client addr: %s, expected addr: %s", remoteAddr.Addr(), snatAddr)
 	}
+	return nil
 }
 
 // LocalAction are the commands that are ran on the test runner.
 // Connects to the server inside the container at port 9000.
-func (*udpSNAT) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*udpSNAT) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	dialAddr := net.JoinHostPort(ip.String(), "9000")
 	conn, err := net.Dial(netutils.UDPNetwork(ipv6), dialAddr)
 	if err != nil {
@@ -529,14 +479,14 @@ func (*mapTest) Name() string {
 }
 
 // ContainerAction implements TestCase.ContainerAction.
-func (t *mapTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (t *mapTest) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	addrType := "ipv4_addr"
 	ipMatch := "ip"
-	snatAddr := "127.0.0.99"
+	snatAddr := netip.MustParseAddr("127.0.0.99")
 	if ipv6 {
 		addrType = "ipv6_addr"
 		ipMatch = "ip6"
-		snatAddr = "fd00::99"
+		snatAddr = netip.MustParseAddr("fd00::99")
 	}
 
 	//
@@ -591,7 +541,7 @@ func (t *mapTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) err
 		if err != nil {
 			return fmt.Errorf("failed to list client_snat_map: %v", err)
 		}
-		if !strings.Contains(out, ip.String()) || !strings.Contains(out, snatAddr) {
+		if !strings.Contains(out, ip.String()) || !strings.Contains(out, snatAddr.String()) {
 			return fmt.Errorf("unexpected normal map dump output: %s", out)
 		}
 
@@ -622,48 +572,20 @@ func (t *mapTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) err
 
 	// 4. Verify both maps behave correctly by listening on TCP port 9000.
 	// Packet must jump to snat_chain and get source IP translated to snatAddr.
-	l2, err := net.Listen(netutils.TCPNetwork(ipv6), ":9000")
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	remoteAddr, err := netutils.ListenTCPFrom(ctx, 9000, ipv6)
 	if err != nil {
-		return fmt.Errorf("second net.Listen failed: %v", err)
+		return fmt.Errorf("receive client address after SNAT: %w", err)
 	}
-
-	errCh2 := make(chan error, 1)
-	go func() {
-		defer l2.Close()
-		conn, err := l2.Accept()
-		if err != nil {
-			errCh2 <- err
-			return
-		}
-		defer conn.Close()
-
-		remoteAddr, _, err := net.SplitHostPort(conn.RemoteAddr().String())
-		if err != nil {
-			errCh2 <- fmt.Errorf("failed to parse client address, err: %v", err)
-			return
-		}
-		if !net.ParseIP(remoteAddr).Equal(net.ParseIP(snatAddr)) {
-			errCh2 <- fmt.Errorf("unexpected client address after SNAT: %s, expected: %s", remoteAddr, snatAddr)
-			return
-		}
-		errCh2 <- nil
-	}()
-
-	select {
-	case err := <-errCh2:
-		if err != nil {
-			return err
-		}
-	case <-time.After(15 * time.Second):
-		l2.Close()
-		return fmt.Errorf("timeout waiting for client TCP connection post-SNAT on port 9000")
+	if remoteAddr.Addr() != snatAddr {
+		return fmt.Errorf("unexpected client address after SNAT: %s, expected: %s", remoteAddr.Addr(), snatAddr)
 	}
-
 	return nil
 }
 
 // LocalAction implements TestCase.LocalAction.
-func (t *mapTest) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (t *mapTest) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	dialAddr1 := net.JoinHostPort(ip.String(), "8999")
 	dialAddr2 := net.JoinHostPort(ip.String(), "9000")
 
@@ -716,7 +638,7 @@ func (*fibTest) Name() string {
 }
 
 // ContainerAction implements TestCase.ContainerAction.
-func (t *fibTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (t *fibTest) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// Find the interface dynamically.
 	targetIface, ok := netutils.GetNonLoopbackInterface()
 	if !ok {
@@ -832,7 +754,7 @@ func (t *fibTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) err
 	// verify UDP negative logic (Local Loopback)
 	// Packets sent to itself should fail the FIB interface check
 	// and be dropped by the default policy.
-	loopbackAddr := net.JoinHostPort(netutils.LocalIP(ipv6), "9005")
+	loopbackAddr := net.JoinHostPort(netutils.LocalIP(ipv6).String(), "9005")
 	log.Infof("fibTest: Starting negative test (Local Loopback to %s)", loopbackAddr)
 	conn, err := net.Dial(netutils.UDPNetwork(ipv6), loopbackAddr)
 	if err != nil {
@@ -865,7 +787,7 @@ func (t *fibTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) err
 }
 
 // LocalAction implements TestCase.LocalAction.
-func (t *fibTest) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (t *fibTest) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// 1. Sync with ContainerAction by connecting to port 8995.
 	log.Infof("fibTest (LocalAction): Attempting to sync with container on port 8995")
 	{
@@ -922,7 +844,7 @@ func (*ctTest) Name() string {
 }
 
 // ContainerAction implements TestCase.ContainerAction.
-func (t *ctTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (t *ctTest) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// install_rules
 	{
 		cmds := [][]string{
@@ -1043,32 +965,8 @@ func (t *ctTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) erro
 	return nil
 }
 
-// dialTCPWithReuseAddr dials a TCP connection with the SO_REUSEADDR and SO_LINGER option set.
-func dialTCPWithReuseAddr(ctx context.Context, localAddr, remoteAddr net.Addr) (net.Conn, error) {
-	network := localAddr.Network()
-	if network == "" {
-		network = remoteAddr.Network()
-	}
-	d := net.Dialer{
-		LocalAddr: localAddr,
-		Control: func(network, address string, c syscall.RawConn) error {
-			var err error
-			c.Control(func(fd uintptr) {
-				err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
-			})
-			return err
-		},
-	}
-	conn, err := d.DialContext(ctx, network, remoteAddr.String())
-	if err != nil {
-		return nil, err
-	}
-	conn.(*net.TCPConn).SetLinger(0)
-	return conn, nil
-}
-
 // LocalAction implements TestCase.LocalAction.
-func (t *ctTest) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (t *ctTest) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// 1. Sync with ContainerAction setup.
 	{
 		log.Infof("ctTest (LocalAction): Waiting for sync...")
@@ -1091,26 +989,36 @@ func (t *ctTest) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
 	// 2. Connect using source port 29007 (allowed port).
 	log.Infof("ctTest (LocalAction): Sending positive TCP packets to container (port 29007 -> 29008)")
 	{
-		localBind := "0.0.0.0:29007"
+		localIP := netip.IPv4Unspecified()
 		if ipv6 {
-			localBind = "[::]:29007"
+			localIP = netip.IPv6Unspecified()
 		}
-		localAddr, err := net.ResolveTCPAddr(netutils.TCPNetwork(ipv6), localBind)
-		if err != nil {
-			return fmt.Errorf("resolve local TCP addr failed: %v", err)
+		d := net.Dialer{
+			Control: func(network, address string, c syscall.RawConn) error {
+				var err error
+				if err := c.Control(func(fd uintptr) {
+					err = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
+				}); err != nil {
+					return err
+				}
+				return err
+			},
 		}
-		remoteAddr, err := net.ResolveTCPAddr(netutils.TCPNetwork(ipv6), net.JoinHostPort(ip.String(), "29008"))
-		if err != nil {
-			return fmt.Errorf("resolve remote TCP addr failed: %v", err)
-		}
-
-		dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer dialCancel()
-		conn, err := dialTCPWithReuseAddr(dialCtx, localAddr, remoteAddr)
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		conn, err := d.DialTCP(
+			ctx,
+			netutils.TCPNetwork(ipv6),
+			netip.AddrPortFrom(localIP, 29007),
+			netip.AddrPortFrom(ip, 29008),
+		)
 		if err != nil {
 			return fmt.Errorf("positive TCP dial failed: %v", err)
 		}
 		defer conn.Close()
+		if err := conn.SetLinger(0); err != nil {
+			return fmt.Errorf("set positive TCP linger: %w", err)
+		}
 
 		if _, err := conn.Write([]byte("remote_test")); err != nil {
 			return fmt.Errorf("failed to write positive TCP payload: %v", err)
@@ -1201,7 +1109,7 @@ func (t *tcpMasq) setupClientNamespace(ipv6 bool) (func(), error) {
 
 // acceptSync listens on the specified port with a timeout,
 // and calls the handle function on the connection.
-func acceptSync(network string, ip net.IP, port string, timeout time.Duration, handle func(net.Conn) error) error {
+func acceptSync(network string, ip netip.Addr, port string, timeout time.Duration, handle func(net.Conn) error) error {
 	l, err := net.Listen(network, net.JoinHostPort(ip.String(), port))
 	if err != nil {
 		return err
@@ -1234,7 +1142,7 @@ func acceptSync(network string, ip net.IP, port string, timeout time.Duration, h
 
 // dialSync attempts to connect to the specified IP and port,
 // and calls the handle function on the connection.
-func dialSync(network string, ip net.IP, port string, retries int, handle func(net.Conn) error) error {
+func dialSync(network string, ip netip.Addr, port string, retries int, handle func(net.Conn) error) error {
 	dialAddr := net.JoinHostPort(ip.String(), port)
 	var lastErr error
 	for i := 0; i < retries; i++ {
@@ -1260,7 +1168,7 @@ func (*tcpMasq) Name() string {
 // Setup a client namespace and NAT masq TCP rules.
 // Enable IP forwarding.
 // Generate traffic from namespace to trigger NAT masq.
-func (t *tcpMasq) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (t *tcpMasq) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	targetIface, ok := netutils.GetNonLoopbackInterface()
 	if !ok {
 		return fmt.Errorf("no non-loopback interface found")
@@ -1291,9 +1199,9 @@ func (t *tcpMasq) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) err
 	// This is to avoid port in use issues.
 	var remotePort int
 
-	bindIP := net.ParseIP("0.0.0.0")
+	bindIP := netip.IPv4Unspecified()
 	if ipv6 {
-		bindIP = net.ParseIP("::")
+		bindIP = netip.IPv6Unspecified()
 	}
 
 	if err := acceptSync(netutils.TCPNetwork(ipv6), bindIP, "8995", 15*time.Second, func(conn net.Conn) error {
@@ -1362,7 +1270,7 @@ func (t *tcpMasq) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) err
 // LocalAction implements TestCase.LocalAction.
 // Setup a TCP server to listen on dynamic port (to avoid port reuse issues).
 // Share the port with ContainerAction and verify the masq IP.
-func (*tcpMasq) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*tcpMasq) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	// Listen on dynamic port to accept connections from container.
 	log.Infof("tcpMasq (LocalAction): Listening on dynamic port")
 	l, err := net.Listen(netutils.TCPNetwork(ipv6), ":0")
@@ -1400,15 +1308,15 @@ func (*tcpMasq) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
 			log.Infof("tcpMasq (LocalAction): Accepted connection from %s", conn.RemoteAddr())
 
 			// Assert that the remote port is in the masq range.
-			remoteAddr := conn.RemoteAddr().(*net.TCPAddr)
-			if remoteAddr.Port < 10000 || remoteAddr.Port > 10005 {
-				errCh <- fmt.Errorf("unexpected remote port: %d, expected range 10000-10005", remoteAddr.Port)
+			remoteAddr := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
+			if remoteAddr.Port() < 10000 || remoteAddr.Port() > 10005 {
+				errCh <- fmt.Errorf("unexpected remote port: %d, expected range 10000-10005", remoteAddr.Port())
 				return
 			}
 
 			// Assert that the remote IP is the container's IP and not the namespace IP.
-			if !remoteAddr.IP.Equal(ip) {
-				errCh <- fmt.Errorf("unexpected remote IP: %s, expected %s", remoteAddr.IP.String(), ip.String())
+			if remoteAddr.Addr() != ip {
+				errCh <- fmt.Errorf("unexpected remote IP: %s, expected %s", remoteAddr.Addr(), ip)
 				return
 			}
 			errCh <- nil
@@ -1445,20 +1353,22 @@ func (*deletionTest) Name() string {
 // Sets up drop rules in multiple chains and tables.
 // Verifies that Flush Chain, Flush Table, Flush Ruleset
 // and Delete Set Element clear the rules/set correctly and restore flow.
-func (*deletionTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+func (*deletionTest) ContainerAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
 	tableName := "FLUSH_TEST_TABLE"
 	chainName1 := "CHAIN1"
 	chainName2 := "CHAIN2"
-	port1 := 2402
-	port2 := 2403
-	port3 := 2404
+	const (
+		port1 = 2402
+		port2 = 2403
+		port3 = 2404
+	)
 
 	family := "ip"
 	if ipv6 {
 		family = "ip6"
 	}
 
-	verifyDrop := func(p int) error {
+	verifyDrop := func(p uint16) error {
 		timedCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		if err := netutils.ListenTCP(timedCtx, p, ipv6); err == nil {
@@ -1469,7 +1379,7 @@ func (*deletionTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) 
 		return nil
 	}
 
-	verifyAccept := func(p int) error {
+	verifyAccept := func(p uint16) error {
 		timedCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		if err := netutils.ListenTCP(timedCtx, p, ipv6); err != nil {
@@ -1617,15 +1527,12 @@ func (*deletionTest) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) 
 // LocalAction implements TestCase.LocalAction.
 // Continuously sends TCP packets to all target ports (2402, 2403, 2404)
 // to generate traffic for the container to filter and verify.
-func (*deletionTest) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
-	ports := []int{2402, 2403, 2404}
+func (*deletionTest) LocalAction(ctx context.Context, ip netip.Addr, ipv6 bool) error {
+	ports := []uint16{2402, 2403, 2404}
 	errCh := make(chan error, len(ports))
 	for _, port := range ports {
-		go func(p int) {
-			contAddr := net.TCPAddr{
-				IP:   ip,
-				Port: p,
-			}
+		go func(p uint16) {
+			contAddr := netip.AddrPortFrom(ip, p)
 			for {
 				select {
 				case <-ctx.Done():
@@ -1634,7 +1541,7 @@ func (*deletionTest) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) erro
 				default:
 					// Dial with short timeout to generate frequent SYNs.
 					d := net.Dialer{Timeout: 500 * time.Millisecond}
-					conn, err := d.DialContext(ctx, netutils.TCPNetwork(ipv6), contAddr.String())
+					conn, err := d.DialTCP(ctx, netutils.TCPNetwork(ipv6), netip.AddrPort{}, contAddr)
 					if err == nil {
 						conn.Close()
 					}

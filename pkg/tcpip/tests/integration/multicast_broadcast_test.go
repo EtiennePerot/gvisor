@@ -481,7 +481,7 @@ func TestReuseAddrAndBroadcast(t *testing.T) {
 			}
 			protoAddr := tcpip.ProtocolAddress{
 				Protocol:          header.IPv4ProtocolNumber,
-				AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
+				AddressWithPrefix: netip.MustParsePrefix("127.0.0.1/8"),
 			}
 			if err := s.AddProtocolAddress(nicID, protoAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protoAddr, err)
@@ -764,7 +764,7 @@ func TestFindNICForMulticast(t *testing.T) {
 				addr := netip.PrefixFrom(utils.Ipv6Addr.Addr(), 64)
 				if nicID == 1 {
 					ep = loopback.New()
-					addr = netip.PrefixFrom(header.IPv6Loopback, 128)
+					addr = netip.MustParsePrefix("::1/128")
 				} else {
 					channelEP := channel.New(0, defaultMTU, "")
 					defer channelEP.Close()
@@ -796,7 +796,7 @@ func TestAddMembershipInterfacePrecedence(t *testing.T) {
 	// This address is nonsensical. If the precedence is correct, this should not
 	// matter, because ADD_IP_MEMBERSHIP should consider the interface index
 	// and use that before checking the address.
-	localAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{8, 0, 8, 0}), 24)
+	localAddr := netip.MustParsePrefix("8.0.8.0/24")
 
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},

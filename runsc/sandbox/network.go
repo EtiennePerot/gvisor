@@ -318,7 +318,7 @@ func prefixFromIPNet(ipNet *net.IPNet) (netip.Prefix, error) {
 	}
 	ones, bits := ipNet.Mask.Size()
 	if bits == 8*net.IPv4len {
-		// Go can represent an IPv4 address as a 16-byte net.IP.
+		// Go can represent an IPv4 address in its 16-byte mapped form.
 		addr = addr.Unmap()
 	}
 	// A mapped address with an IPv6 mask cannot describe an IPv4 route.
@@ -375,7 +375,7 @@ func removeLinkAddresses(linkName string, addresses []netip.Prefix) error {
 		return fmt.Errorf("getting link for interface %q: %w", linkName, err)
 	}
 	for _, addr := range addresses {
-		if err := removeAddress(ifaceLink, addr.String()); err != nil {
+		if err := removeAddress(ifaceLink, addr); err != nil {
 			// If we encounter an error while deleting the ip,
 			// verify the ip is still present on the interface.
 			if present, err := isAddressOnInterface(linkName, addr); err != nil {
@@ -1092,15 +1092,20 @@ func routesForIface(iface net.Interface, disableIPv6 bool) ([]sentryapi.Route, *
 	return routes, defv4, defv6, nil
 }
 
-// removeAddress removes IP address from network device. It's equivalent to:
-//
-//	ip addr del <ipAndMask> dev <name>
-func removeAddress(source netlink.Link, ipAndMask string) error {
-	addr, err := netlink.ParseAddr(ipAndMask)
-	if err != nil {
-		return err
+func prefixIPNet(prefix netip.Prefix) *net.IPNet {
+	if !prefix.IsValid() {
+		return nil
 	}
-	return netlink.AddrDel(source, addr)
+	return &net.IPNet{IP: prefix.Addr().AsSlice(), Mask: net.CIDRMask(prefix.Bits(), prefix.Addr().BitLen())}
+}
+
+// removeAddress removes an IP address and prefix from a network device.
+func removeAddress(source netlink.Link, prefix netip.Prefix) error {
+	ipNet := prefixIPNet(prefix)
+	if ipNet == nil {
+		return fmt.Errorf("invalid interface prefix %v", prefix)
+	}
+	return netlink.AddrDel(source, &netlink.Addr{IPNet: ipNet})
 }
 
 func pcapAndNAT(args *sentryapi.CreateLinksAndRoutesArgs, conf *config.Config) error {

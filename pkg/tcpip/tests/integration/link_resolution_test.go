@@ -532,9 +532,9 @@ func TestForwardingWithLinkResolutionFailure(t *testing.T) {
 			networkProtocolNumber:  header.IPv4ProtocolNumber,
 			sourceAddr:             netip.AddrFrom4([4]byte{10, 0, 0, 2}),
 			destAddr:               netip.AddrFrom4([4]byte{11, 0, 0, 2}),
-			incomingAddr:           netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 8),
+			incomingAddr:           netip.MustParsePrefix("10.0.0.1/8"),
 
-			outgoingAddr: netip.PrefixFrom(netip.AddrFrom4([4]byte{11, 0, 0, 1}), 8),
+			outgoingAddr: netip.MustParsePrefix("11.0.0.1/8"),
 
 			transportProtocol:            icmp.NewProtocol4,
 			linkResolutionRequestChecker: arpChecker,
@@ -548,9 +548,9 @@ func TestForwardingWithLinkResolutionFailure(t *testing.T) {
 			networkProtocolNumber:  header.IPv6ProtocolNumber,
 			sourceAddr:             netip.MustParseAddr("10::2"),
 			destAddr:               netip.MustParseAddr("11::2"),
-			incomingAddr:           netip.PrefixFrom(netip.MustParseAddr("10::1"), 64),
+			incomingAddr:           netip.MustParsePrefix("10::1/64"),
 
-			outgoingAddr: netip.PrefixFrom(netip.MustParseAddr("11::1"), 64),
+			outgoingAddr: netip.MustParsePrefix("11::1/64"),
 
 			transportProtocol:            icmp.NewProtocol6,
 			linkResolutionRequestChecker: ndpChecker,

@@ -2082,26 +2082,24 @@ func TestShutdownWrite(t *testing.T) {
 func TestOutgoingSubnetBroadcast(t *testing.T) {
 	const nicID1 = 1
 
-	ipv4Addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 24)
+	ipv4Addr := netip.MustParsePrefix("192.168.1.58/24")
 
 	ipv4Subnet := ipv4Addr.Masked()
 	ipv4SubnetBcast := header.IPv4SubnetBroadcast(ipv4Subnet)
 	ipv4Gateway := netip.AddrFrom4([4]byte{192, 168, 1, 1})
-	ipv4AddrPrefix31 := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 31)
+	ipv4AddrPrefix31 := netip.MustParsePrefix("192.168.1.58/31")
 
 	ipv4Subnet31 := ipv4AddrPrefix31.Masked()
 	ipv4Subnet31Bcast := header.IPv4SubnetBroadcast(ipv4Subnet31)
-	ipv4AddrPrefix32 := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 168, 1, 58}), 32)
+	ipv4AddrPrefix32 := netip.MustParsePrefix("192.168.1.58/32")
 
 	ipv4Subnet32 := ipv4AddrPrefix32.Masked()
 	ipv4Subnet32Bcast := header.IPv4SubnetBroadcast(ipv4Subnet32)
-	ipv6Addr := netip.PrefixFrom(
-		netip.MustParseAddr("200a::1"),
-		64)
+	ipv6Addr := netip.MustParsePrefix("200a::1/64")
 
 	ipv6Subnet := ipv6Addr.Masked()
 	ipv6SubnetBcast := netip.MustParseAddr("200a::ffff:ffff:ffff:ffff")
-	remNetAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 10, 123, 24}), 24)
+	remNetAddr := netip.MustParsePrefix("100.10.123.24/24")
 
 	remNetSubnet := remNetAddr.Masked()
 	remNetSubnetBcast := header.IPv4SubnetBroadcast(remNetSubnet)

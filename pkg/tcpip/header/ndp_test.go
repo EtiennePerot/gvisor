@@ -106,7 +106,7 @@ func TestNDPRouteInformationOption(t *testing.T) {
 			prf:            LowRoutePreference,
 			lifetimeS:      1,
 			prefixBytes:    nil,
-			expectedPrefix: netip.PrefixFrom(netip.IPv6Unspecified(), 1).Masked(),
+			expectedPrefix: netip.MustParsePrefix("::/1").Masked(),
 		},
 		{
 			name:           "Length=2 with Prefix Length in [1, 64] (64)",
@@ -115,7 +115,7 @@ func TestNDPRouteInformationOption(t *testing.T) {
 			prf:            HighRoutePreference,
 			lifetimeS:      1,
 			prefixBytes:    nil,
-			expectedPrefix: netip.PrefixFrom(netip.IPv6Unspecified(), 64).Masked(),
+			expectedPrefix: netip.MustParsePrefix("::/64").Masked(),
 		},
 		{
 			name:         "Length=2 with Prefix Length > 64",
@@ -142,7 +142,7 @@ func TestNDPRouteInformationOption(t *testing.T) {
 			prf:            LowRoutePreference,
 			lifetimeS:      1,
 			prefixBytes:    nil,
-			expectedPrefix: netip.PrefixFrom(netip.IPv6Unspecified(), 1).Masked(),
+			expectedPrefix: netip.MustParsePrefix("::/1").Masked(),
 		},
 		{
 			name:           "Length=3 with Prefix Length in [1, 64] (64)",
@@ -151,7 +151,7 @@ func TestNDPRouteInformationOption(t *testing.T) {
 			prf:            HighRoutePreference,
 			lifetimeS:      1,
 			prefixBytes:    nil,
-			expectedPrefix: netip.PrefixFrom(netip.IPv6Unspecified(), 64).Masked(),
+			expectedPrefix: netip.MustParsePrefix("::/64").Masked(),
 		},
 		{
 			name:           "Length=3 with Prefix Length in [65, 128] (65)",
@@ -160,7 +160,7 @@ func TestNDPRouteInformationOption(t *testing.T) {
 			prf:            HighRoutePreference,
 			lifetimeS:      1,
 			prefixBytes:    nil,
-			expectedPrefix: netip.PrefixFrom(netip.IPv6Unspecified(), 65).Masked(),
+			expectedPrefix: netip.MustParsePrefix("::/65").Masked(),
 		},
 		{
 			name:           "Length=3 with Prefix Length in [65, 128] (128)",
@@ -169,7 +169,7 @@ func TestNDPRouteInformationOption(t *testing.T) {
 			prf:            HighRoutePreference,
 			lifetimeS:      1,
 			prefixBytes:    nil,
-			expectedPrefix: netip.PrefixFrom(netip.IPv6Unspecified(), 128).Masked(),
+			expectedPrefix: netip.MustParsePrefix("::/128").Masked(),
 		},
 		{
 			name:         "Length=3 with (invalid) Prefix Length > 128",

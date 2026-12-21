@@ -32,7 +32,7 @@ func TestAddressableEndpointStateCleanup(t *testing.T) {
 	var s stack.AddressableEndpointState
 	s.Init(&ep, stack.AddressableEndpointStateOptions{HiddenWhileDisabled: false})
 
-	addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 0, 0, 0}), 32)
+	addr := netip.MustParsePrefix("1.0.0.0/32")
 
 	{
 		properties := stack.AddressProperties{PEB: stack.NeverPrimaryEndpoint}
@@ -65,7 +65,7 @@ func TestAddressDispatcherExpiredToAssigned(t *testing.T) {
 	var s stack.AddressableEndpointState
 	s.Init(&networkEp, stack.AddressableEndpointStateOptions{HiddenWhileDisabled: false})
 
-	addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 0, 0, 0}), 32)
+	addr := netip.MustParsePrefix("1.0.0.0/32")
 
 	ep, err := s.AddAndAcquirePermanentAddress(addr, stack.AddressProperties{})
 	if err != nil {
@@ -100,7 +100,7 @@ func TestAddressDispatcherExpiredToAssigned(t *testing.T) {
 // TestAddressableEndpointStateDisabled tests address acquisition while the
 // network endpoint is disabled.
 func TestAddressableEndpointStateDisabled(t *testing.T) {
-	addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 0, 0, 0}), 32)
+	addr := netip.MustParsePrefix("1.0.0.0/32")
 
 	for _, tc := range []struct {
 		name                string

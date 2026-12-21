@@ -39,7 +39,7 @@ type Options struct {
 	// filter. If nil, New queries the host network interfaces using
 	// net.InterfaceAddrs(). This query must be performed before seccomp filters
 	// are installed.
-	LocalAddrs []net.IP
+	LocalAddrs []netip.Addr
 }
 
 // Filter validates whether a destination is permitted for outbound traffic.
@@ -61,12 +61,18 @@ func New(opts Options) (*Filter, error) {
 			return nil, fmt.Errorf("querying interface addresses: %w", err)
 		}
 		for _, a := range addrs {
-			var ip net.IP
+			var raw []byte
 			switch v := a.(type) {
 			case *net.IPNet:
-				ip = v.IP
+				raw = v.IP
 			case *net.IPAddr:
-				ip = v.IP
+				raw = v.IP
+			default:
+				return nil, fmt.Errorf("unexpected interface address type %T", a)
+			}
+			ip, ok := netip.AddrFromSlice(raw)
+			if !ok {
+				return nil, fmt.Errorf("invalid interface address %v", a)
 			}
 			recordLocalIP(localAddrs, ip)
 		}
@@ -77,10 +83,16 @@ func New(opts Options) (*Filter, error) {
 	}, nil
 }
 
-func recordLocalIP(m map[netip.Addr]struct{}, ip net.IP) {
-	addr, ok := netip.AddrFromSlice(ip)
-	if ok && !addr.IsLoopback() {
-		m[addr.Unmap()] = struct{}{}
+// addressKey compares host addresses independent of IPv6 interface zones or
+// IPv4-mapped encoding. The filter denies a local address on every interface.
+func addressKey(addr netip.Addr) netip.Addr {
+	return addr.Unmap().WithZone("")
+}
+
+func recordLocalIP(m map[netip.Addr]struct{}, addr netip.Addr) {
+	addr = addressKey(addr)
+	if addr.IsValid() && !addr.IsLoopback() {
+		m[addr] = struct{}{}
 	}
 }
 
@@ -99,7 +111,7 @@ func (f *Filter) AllowsAddr(addr netip.Addr) bool {
 	if f == nil || !addr.IsValid() {
 		return false
 	}
-	addr = addr.WithZone("").Unmap()
+	addr = addressKey(addr)
 	if _, isLocal := f.localAddrs[addr]; isLocal {
 		return false
 	}

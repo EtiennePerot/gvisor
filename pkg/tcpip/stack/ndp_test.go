@@ -1361,7 +1361,7 @@ func TestDynamicConfigurationsDisabled(t *testing.T) {
 		maxRtrSolicitDelay = time.Second
 	)
 
-	prefix := netip.PrefixFrom(netip.MustParseAddr("102:304:506:708::"), 64)
+	prefix := netip.MustParsePrefix("102:304:506:708::/64")
 
 	tests := []struct {
 		name   string
@@ -1547,7 +1547,7 @@ func testWithRAs(t *testing.T, f func(*testing.T, ipv6.HandleRAsConfiguration, b
 func TestOffLinkRouteDiscovery(t *testing.T) {
 	const nicID = 1
 
-	moreSpecificPrefix := netip.PrefixFrom(netip.MustParseAddr("a00::"), 16)
+	moreSpecificPrefix := netip.MustParsePrefix("a00::/16")
 	tests := []struct {
 		name string
 
@@ -1861,7 +1861,7 @@ func TestPrefixDiscovery(t *testing.T) {
 }
 
 func TestPrefixDiscoveryWithInfiniteLifetime(t *testing.T) {
-	prefix := netip.PrefixFrom(netip.MustParseAddr("102:304:506:708::"), 64)
+	prefix := netip.MustParsePrefix("102:304:506:708::/64")
 
 	subnet := prefix.Masked()
 

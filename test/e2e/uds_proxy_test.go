@@ -78,7 +78,7 @@ const (
 type externalUDSProxyEnv struct {
 	container   *dockerutil.Container
 	proxyStack  *stack.Stack
-	containerIP net.IP
+	containerIP netip.Addr
 	targetAddr  netip.Addr
 }
 
@@ -217,7 +217,7 @@ func setupExternalUDSProxyEnv(ctx context.Context, t *testing.T) *externalUDSPro
 		container:   d,
 		proxyStack:  proxyStack,
 		containerIP: containerIP,
-		targetAddr:  netip.AddrFrom4([4]byte{198, 51, 100, 1}),
+		targetAddr:  netip.MustParseAddr(externalUDSTargetIP),
 	}
 }
 
@@ -276,8 +276,8 @@ func TestExternalUDSProxyOutbound(t *testing.T) {
 	defer tcpLn.Close()
 
 	type proxyResult struct {
-		remoteAddr *net.TCPAddr
-		localAddr  *net.TCPAddr
+		remoteAddr netip.AddrPort
+		localAddr  netip.AddrPort
 		payload    string
 		err        error
 	}
@@ -300,11 +300,16 @@ func TestExternalUDSProxyOutbound(t *testing.T) {
 			proxyDone <- proxyResult{err: fmt.Errorf("writing to container TCP connection failed: %w", err)}
 			return
 		}
-		rAddr, _ := conn.RemoteAddr().(*net.TCPAddr)
-		lAddr, _ := conn.LocalAddr().(*net.TCPAddr)
+		remote, local := conn.RemoteAddr(), conn.LocalAddr()
+		rAddr, remoteOK := remote.(*net.TCPAddr)
+		lAddr, localOK := local.(*net.TCPAddr)
+		if !remoteOK || !localOK {
+			proxyDone <- proxyResult{err: fmt.Errorf("expected TCP addresses, got remote %T and local %T", remote, local)}
+			return
+		}
 		proxyDone <- proxyResult{
-			remoteAddr: rAddr,
-			localAddr:  lAddr,
+			remoteAddr: rAddr.AddrPort(),
+			localAddr:  lAddr.AddrPort(),
 			payload:    line,
 		}
 	}()
@@ -326,10 +331,10 @@ func TestExternalUDSProxyOutbound(t *testing.T) {
 		if res.payload != wantReq {
 			t.Errorf("external UDS proxy received %q, want %q", res.payload, wantReq)
 		}
-		if res.remoteAddr == nil || !res.remoteAddr.IP.Equal(env.containerIP) {
+		if res.remoteAddr.Addr().Unmap() != env.containerIP {
 			t.Errorf("external UDS proxy saw source IP %v, want container IP %v", res.remoteAddr, env.containerIP)
 		}
-		if res.localAddr == nil || !res.localAddr.IP.Equal(net.ParseIP(externalUDSTargetIP)) || res.localAddr.Port != externalUDSTargetPort {
+		if res.localAddr.Addr().Unmap() != env.targetAddr || res.localAddr.Port() != externalUDSTargetPort {
 			t.Errorf("external UDS proxy saw destination %v, want %s:%d", res.localAddr, externalUDSTargetIP, externalUDSTargetPort)
 		}
 	case <-time.After(externalUDSWait):
@@ -366,12 +371,9 @@ func TestExternalUDSProxyInbound(t *testing.T) {
 
 	waitForContainerListener(ctx, t, env.container, listenPort, serverDone)
 
-	containerIPv4 := env.containerIP.To4()
-	if containerIPv4 == nil {
+	if !env.containerIP.Is4() {
 		t.Fatalf("container IP %v is not an IPv4 address", env.containerIP)
 	}
-	var containerAddrBytes [4]byte
-	copy(containerAddrBytes[:], containerIPv4)
 
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -379,7 +381,7 @@ func TestExternalUDSProxyInbound(t *testing.T) {
 		dialCtx,
 		env.proxyStack,
 		tcpip.FullAddress{NIC: externalUDSProxyNIC, Addr: env.targetAddr},
-		tcpip.FullAddress{NIC: externalUDSProxyNIC, Addr: netip.AddrFrom4(containerAddrBytes), Port: listenPort},
+		tcpip.FullAddress{NIC: externalUDSProxyNIC, Addr: env.containerIP, Port: listenPort},
 		ipv4.ProtocolNumber,
 	)
 	if err != nil {
@@ -664,10 +666,13 @@ func TestNetgoferProxyDockerCompose(t *testing.T) {
 		t.Fatalf("getent hosts echo-server in client-loopback failed: %v (output: %q)", err, getentOut)
 	}
 	fields := strings.Fields(getentOut)
-	if len(fields) == 0 || net.ParseIP(fields[0]) == nil {
+	if len(fields) == 0 {
 		t.Fatalf("getent hosts echo-server returned unexpected output %q", getentOut)
 	}
 	serverIP := fields[0]
+	if _, err := netip.ParseAddr(serverIP); err != nil {
+		t.Fatalf("invalid server IP %q: %v", serverIP, err)
+	}
 
 	// Verify outbound TCP communication by Compose service name ("echo-server").
 	const wantComposeTCP = "compose-tcp-ping"

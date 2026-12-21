@@ -705,8 +705,8 @@ func TestGetNetworkConfig(t *testing.T) {
 				t.Fatalf("network config loopback links: got %d, want %d", got, want)
 			}
 			want := []netip.Prefix{
-				netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
-				netip.PrefixFrom(netip.IPv6Loopback(), 128),
+				netip.MustParsePrefix("127.0.0.1/8"),
+				netip.MustParsePrefix("::1/128"),
 			}
 			if got := networkArgs.LoopbackLinks[0].Addresses; !slices.Equal(got, want) {
 				t.Errorf("network config loopback addresses: got %v, want %v", got, want)

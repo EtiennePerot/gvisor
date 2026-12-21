@@ -341,14 +341,15 @@ func setup(t *testing.T) *env {
 }
 
 // hostIPv4 returns a non-loopback, non-link-local IPv4 address of an up host
-// interface that does not collide with the sandbox's own addresses, or nil.
-func hostIPv4() net.IP {
+// interface that does not collide with the sandbox's own addresses, or the
+// zero netip.Addr.
+func hostIPv4() netip.Addr {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil
+		return netip.Addr{}
 	}
-	guestIP := sandbox.PasstGuestIPv4()
-	gatewayIP := netip.MustParseAddr(passtGateway).As4()
+	guestIP := netip.AddrFrom4(sandbox.PasstGuestIPv4())
+	gatewayIP := netip.MustParseAddr(passtGateway)
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 {
 			continue
@@ -362,18 +363,21 @@ func hostIPv4() net.IP {
 			if !ok {
 				continue
 			}
-			ip4 := ipNet.IP.To4()
-			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsMulticast() || ip4.IsUnspecified() {
+			ip, ok := netip.AddrFromSlice(ipNet.IP)
+			if !ok {
 				continue
 			}
-			raw := [4]byte(ip4)
-			if raw == guestIP || raw == gatewayIP {
+			ip = ip.Unmap()
+			if !ip.Is4() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
 				continue
 			}
-			return ip4
+			if ip == guestIP || ip == gatewayIP {
+				continue
+			}
+			return ip
 		}
 	}
-	return nil
+	return netip.Addr{}
 }
 
 // checkOutput checks that the workload finished, every check in wantOK
@@ -630,7 +634,7 @@ func TestImplicitRootlessCreateStart(t *testing.T) {
 		"hostloopback=" + e.listener.probeArg(passtGateway),
 	}
 	wantFail := []string{"hostloopback"}
-	if hostIP := hostIPv4(); hostIP != nil {
+	if hostIP := hostIPv4(); hostIP.IsValid() {
 		// The netgofer egress filter blocks the host's own addresses.
 		e.hostIPListener = listen(t, net.JoinHostPort(hostIP.String(), "0"))
 		targetArgs = append(targetArgs, "hostip="+e.hostIPListener.probeArg(hostIP.String()))

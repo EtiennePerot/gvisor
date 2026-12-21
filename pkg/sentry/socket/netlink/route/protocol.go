@@ -17,6 +17,7 @@ package route
 
 import (
 	"bytes"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -364,38 +365,12 @@ func (p *Protocol) AddAddrMessage(ms *nlmsg.MessageSet, typ uint16, idx int32, i
 	// TODO(gvisor.dev/issue/578): There are many more attributes.
 }
 
-// commonPrefixLen reports the length of the longest IP address prefix.
-// This is a simplified version from Golang's src/net/addrselect.go.
-func commonPrefixLen(a, b []byte) (cpl int) {
-	if len(a) != len(b) {
-		return 0
+// fillRoute selects the longest matching IP prefix from the route dump.
+func fillRoute(routes []inet.Route, destination netip.Addr) (inet.Route, *syserr.Error) {
+	family := uint8(linux.AF_INET6)
+	if destination.Is4() {
+		family = linux.AF_INET
 	}
-
-	for len(a) > 0 {
-		if a[0] == b[0] {
-			cpl += 8
-			a = a[1:]
-			b = b[1:]
-			continue
-		}
-		bits := 8
-		ab, bb := a[0], b[0]
-		for {
-			ab >>= 1
-			bb >>= 1
-			bits--
-			if ab == bb {
-				cpl += bits
-				return
-			}
-		}
-	}
-	return
-}
-
-// fillRoute returns the Route using LPM algorithm. Refer to Linux's
-// net/ipv4/route.c:rt_fill_info().
-func fillRoute(routes []inet.Route, family uint8, addr []byte) (inet.Route, *syserr.Error) {
 	idx := -1    // Index of the Route rule to be returned.
 	idxDef := -1 // Index of the default route rule.
 	prefix := 0  // Current longest prefix.
@@ -409,14 +384,14 @@ func fillRoute(routes []inet.Route, family uint8, addr []byte) (inet.Route, *sys
 			continue
 		}
 
-		cpl := commonPrefixLen(addr, route.DstAddr)
-		if cpl < int(route.DstLen) {
+		bits := int(route.DstLen)
+		if bits <= prefix {
 			continue
 		}
-		cpl = int(route.DstLen)
-		if cpl > prefix {
+		network, ok := netip.AddrFromSlice(route.DstAddr)
+		if ok && netip.PrefixFrom(network, bits).Contains(destination) {
 			idx = i
-			prefix = cpl
+			prefix = bits
 		}
 	}
 	if idx == -1 {
@@ -427,21 +402,19 @@ func fillRoute(routes []inet.Route, family uint8, addr []byte) (inet.Route, *sys
 	}
 
 	route := routes[idx]
-	if family == linux.AF_INET {
-		route.DstLen = 32
-	} else {
-		route.DstLen = 128
-	}
-	route.DstAddr = addr
+	route.DstLen = uint8(destination.BitLen())
+	route.DstAddr = destination.AsSlice()
 	route.Flags |= linux.RTM_F_CLONED // This route is cloned.
 	return route, nil
 }
 
-// parseForDestination parses a message as format of RouteMessage-RtAttr-dst.
-func parseForDestination(msg *nlmsg.Message) (uint8, []byte, *syserr.Error) {
+// parseForDestination decodes RTA_DST at the width specified by the
+// rtnetlink header. The resulting address retains that family, including
+// for IPv4-mapped IPv6 destinations.
+func parseForDestination(msg *nlmsg.Message) (netip.Addr, *syserr.Error) {
 	var family primitive.Uint8
 	if _, ok := msg.GetData(&family); !ok {
-		return 0, nil, syserr.ErrInvalidArgument
+		return netip.Addr{}, syserr.ErrInvalidArgument
 	}
 
 	var addrSize int
@@ -451,13 +424,13 @@ func parseForDestination(msg *nlmsg.Message) (uint8, []byte, *syserr.Error) {
 	case linux.AF_INET6:
 		addrSize = header.IPv6AddressSize
 	default:
-		return 0, nil, syserr.ErrNotSupported
+		return netip.Addr{}, syserr.ErrNotSupported
 	}
 
 	var rtMsg linux.RouteMessage
 	attrs, ok := msg.GetData(&rtMsg)
 	if !ok {
-		return 0, nil, syserr.ErrInvalidArgument
+		return netip.Addr{}, syserr.ErrInvalidArgument
 	}
 
 	for !attrs.Empty() {
@@ -468,12 +441,15 @@ func parseForDestination(msg *nlmsg.Message) (uint8, []byte, *syserr.Error) {
 		attrs = rest
 		if hdr.Type == linux.RTA_DST {
 			if len(value) < addrSize {
-				return 0, nil, syserr.ErrInvalidArgument
+				return netip.Addr{}, syserr.ErrInvalidArgument
 			}
-			return rtMsg.Family, value[:addrSize], nil
+			if family == linux.AF_INET {
+				return netip.AddrFrom4([4]byte(value)), nil
+			}
+			return netip.AddrFrom16([16]byte(value)), nil
 		}
 	}
-	return 0, nil, syserr.ErrInvalidArgument
+	return netip.Addr{}, syserr.ErrInvalidArgument
 }
 
 // newRoute handles RTM_NEWROUTE requests.
@@ -530,11 +506,11 @@ func (p *Protocol) dumpRoutes(ctx context.Context, s *netlink.Socket, msg *nlmsg
 			routeTables = familyRoutes
 		}
 	} else if hdr.Flags&linux.NLM_F_REQUEST != 0 {
-		family, dst, err := parseForDestination(msg)
+		dst, err := parseForDestination(msg)
 		if err != nil {
 			return err
 		}
-		route, err := fillRoute(routeTables, family, dst)
+		route, err := fillRoute(routeTables, dst)
 		if err != nil {
 			return err
 		}

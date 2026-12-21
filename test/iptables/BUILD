@@ -47,7 +47,6 @@ go_test(
     deps = [
         "//pkg/log",
         "//pkg/test/dockerutil",
-        "//test/netutils",
         "//test/netutils/container",
     ],
 )
@@ -68,7 +67,6 @@ go_test(
     deps = [
         "//pkg/log",
         "//pkg/test/dockerutil",
-        "//test/netutils",
         "//test/netutils/container",
     ],
 )

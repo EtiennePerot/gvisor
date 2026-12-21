@@ -3092,11 +3092,11 @@ const (
 )
 
 var (
-	incomingIPv6Addr = netip.PrefixFrom(netip.MustParseAddr("10::1"), 64)
+	incomingIPv6Addr = netip.MustParsePrefix("10::1/64")
 
-	outgoingIPv6Addr = netip.PrefixFrom(netip.MustParseAddr("11::1"), 64)
+	outgoingIPv6Addr = netip.MustParsePrefix("11::1/64")
 
-	multicastIPv6Addr = netip.PrefixFrom(netip.MustParseAddr("ff00::"), 64)
+	multicastIPv6Addr = netip.MustParsePrefix("ff00::/64")
 
 	remoteIPv6Addr1        = netip.MustParseAddr("10::2")
 	remoteIPv6Addr2        = netip.MustParseAddr("11::2")
@@ -4153,11 +4153,11 @@ func TestIcmpRateLimit(t *testing.T) {
 	var (
 		host1IPv6Addr = tcpip.ProtocolAddress{
 			Protocol:          ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("10::1"), 64),
+			AddressWithPrefix: netip.MustParsePrefix("10::1/64"),
 		}
 		host2IPv6Addr = tcpip.ProtocolAddress{
 			Protocol:          ProtocolNumber,
-			AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("10::2"), 64),
+			AddressWithPrefix: netip.MustParsePrefix("10::2/64"),
 		}
 	)
 	const icmpBurst = 5
