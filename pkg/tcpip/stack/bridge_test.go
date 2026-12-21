@@ -15,6 +15,7 @@
 package bridge_test
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"testing"
@@ -412,6 +413,17 @@ var (
 	dispatchSrcIP    = netip.AddrFrom4([4]byte{192, 0, 2, 2})
 )
 
+// tapEndpoint behaves like a TAP device: it reports Ethernet hardware but does
+// not classify frames.
+type tapEndpoint struct {
+	*channel.Endpoint
+}
+
+// ARPHardwareType implements stack.LinkEndpoint.ARPHardwareType.
+func (tapEndpoint) ARPHardwareType() header.ARPHardwareType {
+	return header.ARPHardwareEther
+}
+
 // dispatchTestContext is a bridge with two ports. It records the packet type
 // of every frame the bridge passes up.
 type dispatchTestContext struct {
@@ -451,7 +463,7 @@ func newDispatchTestContext(t *testing.T, classifying bool) *dispatchTestContext
 	if err := c.s.CreateNICWithOptions(dispatchBridgeID, c.bridge, stack.NICOptions{DeliverLinkPackets: true}); err != nil {
 		t.Fatalf("s.CreateNICWithOptions(%d, _, _): %s", dispatchBridgeID, err)
 	}
-	port1 := stack.LinkEndpoint(c.ch1)
+	port1 := stack.LinkEndpoint(tapEndpoint{c.ch1})
 	if classifying {
 		port1 = ethernet.New(c.ch1)
 	}
@@ -672,6 +684,45 @@ func TestBridgeARPRequests(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestBridgeDropsShortLinkHeader checks that the bridge drops packets whose
+// link header is too short to be an Ethernet header.
+func TestBridgeDropsShortLinkHeader(t *testing.T) {
+	for _, n := range []int{0, header.EthernetMinimumSize - 1} {
+		t.Run(fmt.Sprintf("%d bytes", n), func(t *testing.T) {
+			c := newDispatchTestContext(t, false /* classifying */)
+			c.passedUp = nil
+			ipRx := c.s.Stats().IP.PacketsReceived
+			ipBefore := ipRx.Value()
+
+			frame := makeEthernetFrame(dispatchSrcAddr, header.EthernetBroadcastAddress, header.IPv4ProtocolNumber, nil)
+			b := frame.ToBuffer()
+			frame.DecRef()
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				ReserveHeaderBytes: n,
+				Payload:            buffer.MakeWithData(make([]byte, header.IPv4MinimumSize)),
+			})
+			defer pkt.DecRef()
+			copy(pkt.LinkHeader().Push(n), b.Flatten())
+			b.Release()
+			c.ch1.InjectInbound(header.IPv4ProtocolNumber, pkt)
+
+			if len(c.passedUp) != 0 {
+				t.Errorf("got frames passed up with packet types %v, want none", c.passedUp)
+			}
+			if got := ipRx.Value() - ipBefore; got != 0 {
+				t.Errorf("got %d frames received by IPv4, want 0", got)
+			}
+			if fwd := c.ch2.Read(); fwd != nil {
+				fwd.DecRef()
+				t.Error("frame was forwarded to port 2")
+			}
+			if e := c.bridge.FindFDBEntry(dispatchSrcAddr); e.PortLinkAddress() != "" {
+				t.Errorf("bridge learned %s on port %s", dispatchSrcAddr, e.PortLinkAddress())
+			}
+		})
 	}
 }
 

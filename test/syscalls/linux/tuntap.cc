@@ -491,6 +491,58 @@ TEST_F(TuntapTest, CreatePersistentInterface) {
   EXPECT_THAT(GetLinkByName(ifname), PosixErrorIs(ENOENT));
 }
 
+struct ModeMismatchParams {
+  int16_t create_flags;
+  int16_t attach_flags;
+  bool persistent;
+};
+
+class TuntapModeMismatchTest
+    : public TuntapTest,
+      public ::testing::WithParamInterface<ModeMismatchParams> {};
+
+TEST_P(TuntapModeMismatchTest, AttachFails) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  const auto param = GetParam();
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  struct ifreq ifr = {};
+  ifr.ifr_flags = param.create_flags;
+  ASSERT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallSucceeds());
+  const std::string ifname = ifr.ifr_name;
+  if (param.persistent) {
+    ASSERT_THAT(ioctl(fd.get(), TUNSETPERSIST, 1), SyscallSucceeds());
+    fd.reset();
+  }
+  auto cleanup = Cleanup([&] {
+    if (!param.persistent) {
+      return;
+    }
+    FileDescriptor cleanup_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+    struct ifreq cleanup_ifr = {};
+    cleanup_ifr.ifr_flags = param.create_flags;
+    strncpy(cleanup_ifr.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
+    ASSERT_THAT(ioctl(cleanup_fd.get(), TUNSETIFF, &cleanup_ifr),
+                SyscallSucceeds());
+    EXPECT_THAT(ioctl(cleanup_fd.get(), TUNSETPERSIST, 0), SyscallSucceeds());
+  });
+
+  FileDescriptor fd2 = ASSERT_NO_ERRNO_AND_VALUE(Open(kDevNetTun, O_RDWR));
+  struct ifreq ifr2 = {};
+  ifr2.ifr_flags = param.attach_flags;
+  strncpy(ifr2.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
+  EXPECT_THAT(ioctl(fd2.get(), TUNSETIFF, &ifr2),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TuntapModeMismatch, TuntapModeMismatchTest,
+    ::testing::Values(ModeMismatchParams{IFF_TAP, IFF_TUN, false},
+                      ModeMismatchParams{IFF_TUN, IFF_TAP, false},
+                      ModeMismatchParams{IFF_TAP, IFF_TUN, true},
+                      ModeMismatchParams{IFF_TUN, IFF_TAP, true}));
+
 TEST_F(TuntapTest, SetPersistAfterLinkDeletion) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   const FileDescriptor tun =

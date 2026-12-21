@@ -32,6 +32,7 @@
 #include <linux/if_ether.h>
 #include <linux/if_link.h>
 #include <linux/if_packet.h>
+#include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/sockios.h>
@@ -470,6 +471,95 @@ TEST_F(BridgeLocalDeliveryTest, PortAddressChangeIsTracked) {
   ASSERT_NO_FATAL_FAILURE(Deliver(port_b_mac_, &delivered, &forwarded));
   EXPECT_FALSE(delivered) << "old other-port address";
   EXPECT_TRUE(forwarded) << "old other-port address";
+}
+
+// The bridge br0 is created in a new network namespace. Each test tries to add
+// one device to it.
+class BridgePortTypeTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+    SKIP_IF(IsRunningWithHostinet());
+
+    netns_ =
+        ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+    ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+
+    nl_ = ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+    PosixError err = NewLink(nl_, kSeq, "bridge", "br0", nullptr);
+    // Native Linux kernels may not be built with CONFIG_BRIDGE.
+    SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+    ASSERT_NO_ERRNO(err);
+    br_ = if_nametoindex("br0");
+    ASSERT_NE(br_, 0);
+  }
+
+  void TearDown() override {
+    if (netns_.get() >= 0) {
+      EXPECT_THAT(setns(netns_.get(), CLONE_NEWNET), SyscallSucceeds());
+    }
+  }
+
+  // Opens /dev/net/tun and attaches it to device name in the given mode, with
+  // IFF_NO_PI.
+  PosixErrorOr<FileDescriptor> OpenTunTap(const char* name, int16_t flags) {
+    ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd, Open("/dev/net/tun", O_RDWR));
+    struct ifreq ifr = {};
+    ifr.ifr_flags = flags | IFF_NO_PI;
+    strncpy(ifr.ifr_name, name, IFNAMSIZ - 1);
+    RETURN_ERROR_IF_SYSCALL_FAIL(ioctl(fd.get(), TUNSETIFF, &ifr));
+    return fd;
+  }
+
+  PosixError SetMaster(const char* name) {
+    const int index = if_nametoindex(name);
+    if (index == 0) {
+      return PosixError(errno, "if_nametoindex");
+    }
+    return SetLinkAttr(nl_, kSeq + 1, index, IFLA_MASTER, &br_, sizeof(br_));
+  }
+
+  // Don't do cooperative save/restore because netstack state is not restored.
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds_;
+  FileDescriptor netns_;
+  FileDescriptor nl_;
+  int br_ = 0;
+};
+
+TEST_F(BridgePortTypeTest, TunIsRejected) {
+  FileDescriptor tun = ASSERT_NO_ERRNO_AND_VALUE(OpenTunTap("tun0", IFF_TUN));
+  EXPECT_THAT(SetMaster("tun0"), PosixErrorIs(EINVAL));
+}
+
+TEST_F(BridgePortTypeTest, LoopbackIsRejected) {
+  EXPECT_THAT(SetMaster("lo"), PosixErrorIs(EINVAL));
+}
+
+TEST_F(BridgePortTypeTest, TapIsAccepted) {
+  FileDescriptor tap = ASSERT_NO_ERRNO_AND_VALUE(OpenTunTap("tap0", IFF_TAP));
+  ASSERT_NO_ERRNO(SetMaster("tap0"));
+  const int index = if_nametoindex("tap0");
+  ASSERT_NE(index, 0);
+  ASSERT_NO_ERRNO(LinkChangeFlags(index, IFF_UP, IFF_UP));
+
+  // A frame can be written to the bridged TAP device.
+  struct {
+    struct ethhdr eth;
+    struct iphdr ip;
+  } __attribute__((packed)) frame = {};
+  memcpy(frame.eth.h_dest, kBroadcastMac.data(), ETH_ALEN);
+  memcpy(frame.eth.h_source, kUnknownMac.data(), ETH_ALEN);
+  frame.eth.h_proto = htons(ETH_P_IP);
+  frame.ip.version = 4;
+  frame.ip.ihl = sizeof(frame.ip) / 4;
+  frame.ip.ttl = 64;
+  frame.ip.tot_len = htons(sizeof(frame.ip));
+  frame.ip.protocol = IPPROTO_UDP;
+  ASSERT_EQ(inet_pton(AF_INET, kPeerIP, &frame.ip.saddr), 1);
+  ASSERT_EQ(inet_pton(AF_INET, kBridgeIP, &frame.ip.daddr), 1);
+  EXPECT_THAT(write(tap.get(), &frame, sizeof(frame)),
+              SyscallSucceedsWithValue(sizeof(frame)));
 }
 
 }  // namespace
