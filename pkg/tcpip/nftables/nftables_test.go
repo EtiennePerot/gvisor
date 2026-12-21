@@ -6632,6 +6632,63 @@ func TestMasqueradeOutputInterface(t *testing.T) {
 	}
 }
 
+// TestSNATWithoutPortRange tests that snat and SNAT without a port range
+// remap a clashing source port into the default range, like
+// net/netfilter/nf_nat_core.c:nf_nat_l4proto_unique_tuple.
+func TestSNATWithoutPortRange(t *testing.T) {
+	for _, target := range []struct {
+		name string
+		ops  func(t *testing.T) []operation
+	}{
+		{name: "snat", ops: func(t *testing.T) []operation {
+			op, err := newNATOp(0 /* NFT_NAT_SNAT */, linux.NFPROTO_IPV4, linux.NFT_REG_1, -1, -1, -1, linux.NF_NAT_RANGE_MAP_IPS)
+			if err != nil {
+				t.Fatalf("newNATOp: %v", err)
+			}
+			return []operation{mustCreateImmediate(t, linux.NFT_REG_1, oifEth0Addr.AsSlice(), Verdict{}), op}
+		}},
+		{name: "SNAT", ops: func(t *testing.T) []operation {
+			return []operation{&compatNATTarget{info: natTargetInfo{
+				netProto:      header.IPv4ProtocolNumber,
+				natType:       stack.SNAT,
+				address:       oifEth0Addr,
+				portsOrIdents: stack.PortOrIdentRange{Start: 0, Size: 1},
+				changeAddress: true,
+			}}}
+		}},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			st := newOutputInterfaceStack(t)
+			defer st.Destroy()
+			nf := newOutputInterfaceNFTables(t, st, BaseChainTypeNat, target.ops(t)...)
+			nf.InitConnTrackOnce()
+			nf.SetNATState(true)
+
+			// The second client clashes with the first after SNAT.
+			var ports []uint16
+			for _, client := range []netip.Addr{oifClient, netip.AddrFrom4([4]byte{10, 0, 0, 3})} {
+				pkt := makeUDPv4Packet(client, oifRemote, arbitraryPort, oifRemotePort)
+				defer pkt.DecRef()
+				nf.GetConnTrack().GetConnAndUpdatePkt(pkt, false /* skipChecksumValidation */)
+				v, err := nf.EvaluateHook(stack.IP, stack.NFPostrouting, pkt, nil /* route */, oifEth0NIC)
+				if err != nil {
+					t.Fatalf("EvaluateHook for client %s: %v", client, err)
+				}
+				if v.Code != VC(linux.NF_ACCEPT) {
+					t.Fatalf("EvaluateHook for client %s verdict = %s, want %s", client, VerdictCodeToString(v.Code), VerdictCodeToString(VC(linux.NF_ACCEPT)))
+				}
+				ports = append(ports, header.UDP(pkt.TransportHeader().Slice()).SourcePort())
+			}
+			if ports[0] != arbitraryPort {
+				t.Errorf("first source port = %d, want %d", ports[0], arbitraryPort)
+			}
+			if ports[1] == arbitraryPort || ports[1] < 1024 {
+				t.Errorf("second source port = %d, want a port other than %d from 1024 up", ports[1], arbitraryPort)
+			}
+		})
+	}
+}
+
 // TestFIBOutputInterface tests that fib daddr . oif type classifies the
 // address on the hook's output interface when the packet has no route, like
 // net/ipv4/netfilter/nft_fib_ipv4.c:nft_fib4_eval_type.

@@ -540,7 +540,7 @@ func (pk *PacketBuffer) ConfigureNoopNAT(natType NATType) bool {
 	if !pk.IsConnTrackConfigured() {
 		return false
 	}
-	return pk.tuple.conn.ConfigureNoopNAT(pk, natType)
+	return pk.tuple.conn.ConfigureNoopNAT(natType)
 }
 
 // ConfigureNAT configures NAT for the packet.
