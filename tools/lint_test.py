@@ -16,6 +16,9 @@
 
 """Checks failure propagation through the lint tools."""
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -181,6 +184,12 @@ class LintTest(unittest.TestCase):
     config = self.root / ".clang-tidy"
     config.write_text("Checks: '-*,misc-include-cleaner'\n")
     analyzer = self.bin / "clang-tidy"
+    # Run clang_tidy.py in-process: sys.executable can be empty or None in
+    # embedded test runners, and hermetic sandboxes may have no python3 on
+    # PATH to fall back to.
+    spec = importlib.util.spec_from_file_location("clang_tidy", CLANG_TIDY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     for body, status, diagnostic in (
         ("exit 0", 0, "1 sources analyzed."),
         ("echo progress >&2", 0, "1 sources analyzed."),
@@ -202,22 +211,27 @@ class LintTest(unittest.TestCase):
     ):
       with self.subTest(body=body):
         self.tool(analyzer, body)
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(CLANG_TIDY),
-                f"--clang-tidy={analyzer}",
-                f"--config-file={config}",
-                f"--database={database}",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-        self.assertIn(diagnostic, result.stdout + result.stderr)
+        argv = sys.argv
+        sys.argv = [
+            str(CLANG_TIDY),
+            f"--clang-tidy={analyzer}",
+            f"--config-file={config}",
+            f"--database={database}",
+        ]
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        try:
+          with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+              stderr
+          ):
+            returncode = module.main()
+        finally:
+          sys.argv = argv
+        output = stdout.getvalue() + stderr.getvalue()
+        self.assertEqual(returncode, status, output)
+        self.assertIn(diagnostic, output)
         if status:
-          self.assertNotIn("sources analyzed.", result.stdout)
+          self.assertNotIn("sources analyzed.", stdout.getvalue())
 
 
 if __name__ == "__main__":
