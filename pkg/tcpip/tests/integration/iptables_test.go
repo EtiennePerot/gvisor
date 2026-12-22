@@ -3558,13 +3558,14 @@ func TestRejectWith(t *testing.T) {
 func TestRejectWithTCPReset(t *testing.T) {
 	const seq = 100
 	tests := []struct {
-		name       string
-		netProto   tcpip.NetworkProtocolNumber
-		srcAddr    netip.Addr
-		dstAddr    netip.Addr
-		rejectWith int
-		genTCP     func(src, dst netip.Addr) *stack.PacketBuffer
-		wantReset  bool
+		name               string
+		netProto           tcpip.NetworkProtocolNumber
+		srcAddr            netip.Addr
+		dstAddr            netip.Addr
+		rejectWith         int
+		genTCP             func(src, dst netip.Addr) *stack.PacketBuffer
+		validateRXChecksum bool
+		wantReset          bool
 	}{
 		{
 			name:       "IPv4",
@@ -3660,6 +3661,47 @@ func TestRejectWithTCPReset(t *testing.T) {
 			},
 			wantReset: false,
 		},
+		{
+			name:               "IPv4 DataOffset Exceeds Packet",
+			netProto:           header.IPv4ProtocolNumber,
+			srcAddr:            utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
+			dstAddr:            utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
+			rejectWith:         int(stack.RejectIPv4WithTCPReset),
+			validateRXChecksum: true,
+			genTCP: func(src, dst netip.Addr) *stack.PacketBuffer {
+				zero := uint16(0)
+				return genTCP4WithOpts(tcpOpts{
+					srcAddr:    src,
+					dstAddr:    dst,
+					seq:        seq,
+					flags:      header.TCPFlagSyn,
+					checksum:   &zero,
+					pktSize:    header.IPv4MinimumSize + header.TCPMinimumSize,
+					dataOffset: header.TCPHeaderMaximumSize,
+				})
+			},
+			wantReset: false,
+		},
+		{
+			name:       "IPv4 DataOffset Too Small",
+			netProto:   header.IPv4ProtocolNumber,
+			srcAddr:    utils.Host1IPv4Addr.AddressWithPrefix.Addr(),
+			dstAddr:    utils.RouterNIC1IPv4Addr.AddressWithPrefix.Addr(),
+			rejectWith: int(stack.RejectIPv4WithTCPReset),
+			genTCP: func(src, dst netip.Addr) *stack.PacketBuffer {
+				zero := uint16(0)
+				return genTCP4WithOpts(tcpOpts{
+					srcAddr:    src,
+					dstAddr:    dst,
+					seq:        seq,
+					flags:      header.TCPFlagSyn,
+					checksum:   &zero,
+					pktSize:    header.IPv4MinimumSize + header.TCPMinimumSize,
+					dataOffset: header.TCPMinimumSize - 4,
+				})
+			},
+			wantReset: false,
+		},
 	}
 
 	for _, test := range tests {
@@ -3671,7 +3713,9 @@ func TestRejectWithTCPReset(t *testing.T) {
 			defer s.Destroy()
 
 			ep1 := channel.New(1, header.IPv6MinimumMTU, "")
-			ep1.LinkEPCapabilities = stack.CapabilityRXChecksumOffload
+			if !test.validateRXChecksum {
+				ep1.LinkEPCapabilities = stack.CapabilityRXChecksumOffload
+			}
 			ep2 := channel.New(1, header.IPv6MinimumMTU, "")
 			utils.SetupRouterStack(t, s, ep1, ep2)
 
@@ -3703,7 +3747,7 @@ func TestRejectWithTCPReset(t *testing.T) {
 
 			// Inject a TCP packet.
 			pkt := test.genTCP(test.srcAddr, test.dstAddr)
-			pkt.RXChecksumValidated = true
+			pkt.RXChecksumValidated = !test.validateRXChecksum
 			defer pkt.DecRef()
 			ep1.InjectInbound(test.netProto, pkt)
 
