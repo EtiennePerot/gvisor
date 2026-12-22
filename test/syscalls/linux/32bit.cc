@@ -59,6 +59,10 @@ void ExitGroup32(const char instruction[2], int code) {
   // will unconditionally dereference %ebp for arg6, so we must pass a valid
   // address or it will return EFAULT.
   //
+  // SYSCALL on AMD also needs a readable user stack: with ESP set to 0, Linux
+  // kills the process with SIGSEGV and does not run the syscall. Use the IP as
+  // the stack address too.
+  //
   // SYSENTER also unconditionally returns to thread_info->sysenter_return which
   // is ostensibly a stub in the 32-bit VDSO. But a 64-bit binary doesn't have
   // the 32-bit VDSO mapped, so sysenter_return will simply be the value
@@ -70,7 +74,7 @@ void ExitGroup32(const char instruction[2], int code) {
       "movl %%edx, %%ebp\n"    // SYSENTER: user stack (use IP as a valid addr)
       "leaq -20(%%rsp), %%rsp\n"
       "movl $0x2b, 16(%%rsp)\n"  // SS = CPL3 data segment
-      "movl $0,12(%%rsp)\n"      // ESP = nullptr (unused)
+      "movl %%edx, 12(%%rsp)\n"  // ESP: SYSCALL user stack (use IP)
       "movl $0, 8(%%rsp)\n"      // EFLAGS
       "movl $0x23, 4(%%rsp)\n"   // CS = CPL3 32-bit code segment
       "movl %%edx, 0(%%rsp)\n"   // EIP

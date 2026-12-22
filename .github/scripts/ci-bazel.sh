@@ -190,11 +190,6 @@ runtime_failures=(
   -//test/syscalls:uidgid_test_native
   -//test/syscalls:xattr_test_native
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18799): Re-enable this after
-  # the 32-bit SYSCALL test has a readable stack. On AMD64, the process got
-  # SIGSEGV.
-  -//test/syscalls:32bit_test_native
-
   # TODO(https://github.com/gvisor/gvisor/pull/18798): Re-enable this after
   # the test passes process_vm_readv flags at full width. On AMD64, the read
   # returned EINVAL.
