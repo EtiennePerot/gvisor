@@ -373,6 +373,12 @@ func (gd *GRO) dispatch4(pkt *stack.PacketBuffer) {
 		return
 	}
 	ipHdr := header.IPv4(hdrBytes)
+	// Let normal IP processing trim link padding before transport checksum
+	// validation.
+	if int(ipHdr.TotalLength()) != pkt.Data().Size() {
+		gd.handlePacket(pkt)
+		return
+	}
 
 	// We don't handle fragments. That should be the vast majority of
 	// traffic, and simplifies handling.
@@ -438,6 +444,12 @@ func (gd *GRO) dispatch6(pkt *stack.PacketBuffer) {
 		return
 	}
 	ipHdr := header.IPv6(hdrBytes)
+	// Let normal IP processing trim link padding before transport checksum
+	// validation.
+	if int(ipHdr.PayloadLength()) != pkt.Data().Size()-header.IPv6MinimumSize {
+		gd.handlePacket(pkt)
+		return
+	}
 
 	// Getting the IP header (+ extension headers) size is a bit of a pain
 	// on IPv6.
