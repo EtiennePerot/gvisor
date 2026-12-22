@@ -18,6 +18,7 @@
 package kvm
 
 import (
+	"gvisor.dev/gvisor/pkg/sentry/selfmaps"
 	"gvisor.dev/gvisor/pkg/timing"
 )
 
@@ -40,6 +41,9 @@ type Config struct {
 
 	// TSCOffset is the offset to apply to the guest TSC.
 	TSCOffset uint64
+
+	// SelfMaps reads `/proc/self/maps`. May be nil. See `platform.Options.SelfMaps`.
+	SelfMaps *selfmaps.File
 }
 
 func (*machine) applyConfig(config *Config) error { return nil }

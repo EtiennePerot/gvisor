@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/selfmaps"
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -649,6 +650,11 @@ type Options struct {
 
 	// TSCOffset is an offset to apply to the guest TSC counter (currently KVM only).
 	TSCOffset uint64
+
+	// SelfMaps is how platforms read `/proc/self/maps`.
+	// Does *not* take ownership of it. May be nil.
+	// Platforms may use it only during construction.
+	SelfMaps *selfmaps.File
 }
 
 // Constructor represents a platform type.

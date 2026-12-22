@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -49,6 +50,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
+	"gvisor.dev/gvisor/pkg/sentry/selfmaps"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -228,7 +230,11 @@ func createLoaderWithArgs(conf *config.Config, spec *specs.Spec, setArgs func(*A
 
 // TestRun runs a simple application in a sandbox and checks that it succeeds.
 func TestRun(t *testing.T) {
-	l, cleanup, err := createLoader(testConfig(), testSpec())
+	selfMaps, err := selfmaps.Open()
+	if err != nil {
+		t.Fatalf("selfmaps.Open() failed: %v", err)
+	}
+	l, cleanup, err := createLoaderWithArgs(testConfig(), testSpec(), func(args *Args) { args.SelfMaps = selfMaps })
 	if err != nil {
 		t.Fatalf("error creating loader: %v", err)
 	}
@@ -255,6 +261,10 @@ func TestRun(t *testing.T) {
 	wg.Wait()
 	if resultChanErr != nil {
 		t.Errorf("error on startResultChan: %v", resultChanErr)
+	}
+
+	if _, err := selfMaps.Mappings(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("selfMaps.Mappings() after Run(): got %v, expected %v", err, os.ErrClosed)
 	}
 
 	// Wait for the application to exit.  It should succeed.
@@ -1048,6 +1058,28 @@ func TestPrepareSeccompFilters(t *testing.T) {
 		}
 		if _, err := unix.FcntlInt(uintptr(dupFD), unix.F_GETFD, 0); err != nil {
 			t.Errorf("dupFD closed unexpectedly: %v", err)
+		}
+	})
+
+	t.Run("selfMaps is closed before callback", func(t *testing.T) {
+		selfMaps, err := selfmaps.Open()
+		if err != nil {
+			t.Fatalf("selfmaps.Open() failed: %v", err)
+		}
+		conf := testConfig()
+		conf.DisableSeccomp = true
+		var callbackErr error
+		l := &Loader{
+			root:               containerInfo{conf: conf},
+			procSelfFD:         -1,
+			selfMaps:           selfMaps,
+			PreSeccompCallback: func() { _, callbackErr = selfMaps.Mappings() },
+		}
+		if err := l.prepareSeccompFilters(filter.HostFSNone); err != nil {
+			t.Fatalf("prepareSeccompFilters() failed: %v", err)
+		}
+		if !errors.Is(callbackErr, os.ErrClosed) {
+			t.Errorf("selfMaps.Mappings() in PreSeccompCallback: got %v, expected %v", callbackErr, os.ErrClosed)
 		}
 	})
 

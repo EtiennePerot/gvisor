@@ -152,7 +152,7 @@ func checkVDSOPatchFootprint(t *testing.T, before, after []byte, patch vdsoPatch
 func hostVDSO(t *testing.T) []byte {
 	t.Helper()
 	var vdso []byte
-	if err := applyVirtualRegions(func(vr virtualRegion) bool {
+	if err := applyVirtualRegions(nil, func(vr virtualRegion) bool {
 		if vr.filename != "[vdso]" {
 			return false
 		}

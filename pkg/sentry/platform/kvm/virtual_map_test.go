@@ -15,10 +15,13 @@
 package kvm
 
 import (
+	"errors"
+	"os"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/selfmaps"
 )
 
 type checker struct {
@@ -42,8 +45,13 @@ func TestParseMaps(t *testing.T) {
 	c := new(checker)
 
 	// Simple test.
-	if err := applyVirtualRegions(c.Containing(0)); err != nil {
+	if err := applyVirtualRegions(nil, c.Containing(0)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+
+	maps, err := selfmaps.Open()
+	if err != nil {
+		t.Fatalf("selfmaps.Open() failed: %v", err)
 	}
 
 	// MMap a new page.
@@ -56,7 +64,7 @@ func TestParseMaps(t *testing.T) {
 	}
 
 	// Re-parse maps.
-	if err := applyVirtualRegions(c.Containing(addr)); err != nil {
+	if err := applyVirtualRegions(maps, c.Containing(addr)); err != nil {
 		unix.RawSyscall(unix.SYS_MUNMAP, addr, hostarch.PageSize, 0)
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -65,6 +73,10 @@ func TestParseMaps(t *testing.T) {
 	if !c.ok {
 		unix.RawSyscall(unix.SYS_MUNMAP, addr, hostarch.PageSize, 0)
 		t.Fatalf("updated map does not contain 0x%08x, expected true", addr)
+	}
+	if c.accessType != hostarch.ReadWrite {
+		unix.RawSyscall(unix.SYS_MUNMAP, addr, hostarch.PageSize, 0)
+		t.Fatalf("updated map has access %v for 0x%08x, expected %v", c.accessType, addr, hostarch.ReadWrite)
 	}
 
 	// Map the region as PROT_NONE.
@@ -80,7 +92,7 @@ func TestParseMaps(t *testing.T) {
 	}
 
 	// Re-parse maps.
-	if err := applyVirtualRegions(c.Containing(addr)); err != nil {
+	if err := applyVirtualRegions(maps, c.Containing(addr)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !c.ok {
@@ -92,4 +104,11 @@ func TestParseMaps(t *testing.T) {
 
 	// Unmap the region.
 	unix.RawSyscall(unix.SYS_MUNMAP, addr, hostarch.PageSize, 0)
+
+	if err := maps.Close(); err != nil {
+		t.Fatalf("Close() failed: %v", err)
+	}
+	if err := applyVirtualRegions(maps, c.Containing(addr)); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("applyVirtualRegions() after Close(): got %v, expected %v", err, os.ErrClosed)
+	}
 }

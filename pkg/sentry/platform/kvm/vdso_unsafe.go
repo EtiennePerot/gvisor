@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/selfmaps"
 )
 
 // sliceFromAddr returns a byte slice over the memory at [addr, addr+length).
@@ -49,13 +50,13 @@ func (m *machine) shadowVDSOVirt() uintptr {
 // No shadow is needed if the guest cannot execute the host [vdso] at all: the
 // Go runtime then issues the corresponding system calls, which trap to the
 // host and are unaffected by the offset.
-func (m *machine) initShadowVDSO() error {
+func (m *machine) initShadowVDSO(maps *selfmaps.File) error {
 	if m.tscOffset == 0 {
 		return nil
 	}
 	var vdsoRegion virtualRegion
 	found := false
-	if err := applyVirtualRegions(func(vr virtualRegion) bool {
+	if err := applyVirtualRegions(maps, func(vr virtualRegion) bool {
 		if vr.filename == "[vdso]" {
 			vdsoRegion = vr
 			found = true

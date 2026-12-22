@@ -109,6 +109,7 @@ go_library(
         "//pkg/sentry/platform/systrap/stubfilter",
         "//pkg/sentry/platform/systrap/sysmsg",
         "//pkg/sentry/platform/systrap/usertrap",
+        "//pkg/sentry/selfmaps",
         "//pkg/sentry/usage",
         "//pkg/sighandling",
         "//pkg/sync",
