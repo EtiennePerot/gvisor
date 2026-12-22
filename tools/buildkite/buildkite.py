@@ -517,7 +517,16 @@ def job_info(
     retry: Outcome of the next attempt, or None if there is none.
   """
 
+  stack_error = None
+  if (
+      job.get("stack_errored")
+      and not job.get("agent_assigned_at")
+      and not job.get("started_at")
+  ):
+    stack_error = job.get("stack_error_detail")
+
   return _compact({
+      "stack_error": stack_error,
       "name": job.get("name") or (job.get("step") or {}).get("label"),
       "parallel_job": job.get("parallel_group_index"),
       "state": job.get("state"),
@@ -540,6 +549,10 @@ def _add_log(
     build: Build, job: dict[str, Any], info: dict[str, Any], excerpt_lines: int
 ) -> None:
   """Downloads and analyzes a job's log and updates info in place."""
+
+  # A job rejected before agent assignment has no command log.
+  if info.get("stack_error"):
+    return
 
   try:
     raw = _fetch(build.job_log_url(job["id"]))
@@ -577,6 +590,7 @@ def failed(
 
   If logs is set, adds the analysis of the job log of each attempt whose
   retry did not finish, or of all attempts if all_attempts is set.
+  A job rejected before assignment has a stack_error instead of a log.
 
   Args:
     build: Target Buildkite build.
@@ -682,6 +696,7 @@ def _parse_args(argv):
           " finish, and add the failure lines, the end of the command output,"
           " and the Bazel status of the annotated targets. If Bazel omitted"
           " oversized output, also read linked failure logs for that job"
+          ". Jobs rejected before agent assignment report stack_error instead"
       ),
   )
   p.add_argument(

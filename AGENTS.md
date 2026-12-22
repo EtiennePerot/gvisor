@@ -282,8 +282,10 @@ build URLs. The default is the main pipeline.
     cannot identify.
 -   `REGEX` is case-insensitive and matches the job name or an annotated target.
     `--soft-failed` adds the soft-failed jobs, which do not fail the build.
+-   `stack_error` explains why Buildkite rejected a job before assigning an
+    agent. These jobs have no command log.
 -   `--logs` downloads the log of each failed attempt whose retry did not
-    finish, and adds the lines that tell why the job failed: `log.error`,
+    finish and that has no `stack_error`. It adds the failure details: `log.error`,
     `log.failure_lines` and `log.excerpt`, the end of the command output. The
     failure lines include the Bazel results, the failed Go tests and Google Test
     tests with their messages, and compiler errors. Each annotated target gets

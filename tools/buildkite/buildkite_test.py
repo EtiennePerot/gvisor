@@ -510,6 +510,29 @@ class FailedTest(unittest.TestCase):
         self.assertEqual(names(result), want)
     self.assertIn("Benchmarks", names(self.failed(soft_failed=True)))
 
+  def test_logs_skip_rejected_jobs(self):
+    responses = _build_responses()
+    error = "Author has reached 1 day quota of 36000 compute-minutes"
+    responses[_BUILD.data_url("jobs")]["records"] = [
+        _job(1, "Rejected", stack_errored=True, stack_error_detail=error),
+        _job(
+            2,
+            "Assigned",
+            stack_errored=True,
+            stack_error_detail=error,
+            agent_assigned_at="2026-12-16T00:00:00Z",
+        ),
+    ]
+    assigned_url = _BUILD.job_log_url(_job_id(2))
+    responses[assigned_url] = b"ERROR: compilation failed\n"
+    fetch = FakeFetch(responses)
+    with mock.patch.object(buildkite, "_fetch", fetch):
+      assigned, rejected = buildkite.failed(_BUILD, logs=True)["jobs"]
+    self.assertEqual(rejected["stack_error"], error)
+    self.assertNotIn(_BUILD.job_log_url(_job_id(1)), fetch.urls)
+    self.assertIn(assigned_url, fetch.urls)
+    self.assertNotIn("stack_error", assigned)
+
   def test_logs(self):
     responses = _build_responses()
     responses[_BUILD.job_log_url(_job_id(2))] = (
