@@ -453,6 +453,7 @@ go_test(
         "//pkg/abi",
         "//pkg/abi/linux",
         "//pkg/abi/sentry",
+        "//pkg/atomicbitops",
         "//pkg/bpf",
         "//pkg/context",
         "//pkg/errors/linuxerr",

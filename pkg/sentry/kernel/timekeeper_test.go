@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -867,4 +868,255 @@ func TestTimekeeperPauseWaitsForInFlightAfterFunc(t *testing.T) {
 	default:
 		t.Fatal("Pause() returned while AfterFunc was still running")
 	}
+}
+
+type blockingMockClocks struct {
+	calls        atomicbitops.Int32
+	firstStarted chan struct{}
+	unblockFirst chan struct{}
+}
+
+// Update implements sentrytime.Clocks.Update. It does nothing.
+func (*blockingMockClocks) Update(bool) sentrytime.UpdateResult {
+	return sentrytime.UpdateResult{}
+}
+
+// MonotonicRawEnabled implements sentrytime.Clocks.MonotonicRawEnabled.
+func (*blockingMockClocks) MonotonicRawEnabled() bool {
+	return false
+}
+
+// TSCSnapshot implements sentrytime.Clocks.TSCSnapshot. It reports no snapshot.
+func (*blockingMockClocks) TSCSnapshot() (sentrytime.TSCSnapshot, bool) {
+	return sentrytime.TSCSnapshot{}, false
+}
+
+// GetTime implements sentrytime.Clocks.GetTime. The first call blocks until
+// unblockFirst is closed.
+func (c *blockingMockClocks) GetTime(sentrytime.ClockID) (int64, error) {
+	if c.calls.Add(1) == 1 {
+		close(c.firstStarted)
+		<-c.unblockFirst
+		return 1, nil
+	}
+	return 2, nil
+}
+
+func TestTimekeeperGetTimeRetriesAfterUpdaterStateChange(t *testing.T) {
+	c := &blockingMockClocks{
+		firstStarted: make(chan struct{}),
+		unblockFirst: make(chan struct{}),
+	}
+	tk := NewTimekeeper()
+	tk.clocks = c
+	tk.updaterState.Store(updaterActive)
+
+	type result struct {
+		now int64
+		err error
+	}
+	resultCh := make(chan result)
+	go func() {
+		now, err := tk.GetTime(sentrytime.Realtime)
+		resultCh <- result{now, err}
+	}()
+
+	<-c.firstStarted
+	tk.updateMu.Lock()
+	tk.markUpdaterIdle()
+	tk.updateMu.Unlock()
+	close(c.unblockFirst)
+
+	got := <-resultCh
+	if got.err != nil {
+		t.Fatalf("GetTime failed: %v", got.err)
+	}
+	if got.now != 2 {
+		t.Fatalf("GetTime got %d, want 2 from the coherent retry", got.now)
+	}
+	if gotCalls := c.calls.Load(); gotCalls != 2 {
+		t.Fatalf("GetTime called the clock %d times, want 2", gotCalls)
+	}
+	if state := tk.updaterState.Load(); state != updaterActive {
+		t.Fatalf("updaterState = %d, want updaterActive (%d) after slow-path retry", state, updaterActive)
+	}
+}
+
+func TestTimekeeperStopUpdaterInvalidatesRead(t *testing.T) {
+	tk := NewTimekeeper()
+	tk.updaterState.Store(updaterActive)
+	tk.stop = make(chan struct{})
+
+	epoch := tk.updaterStateSeq.BeginRead()
+	tk.mu.Lock()
+	tk.stopUpdater()
+	tk.mu.Unlock()
+	if tk.updaterStateSeq.ReadOk(epoch) {
+		t.Fatal("stopUpdater did not invalidate an optimistic read")
+	}
+}
+
+func TestTimekeeperMarkUpdaterIdleWithRefsBumpsEpoch(t *testing.T) {
+	tk := NewTimekeeper()
+	tk.updaterState.Store(updaterActive)
+	tk.addRef()
+	defer tk.release()
+
+	epoch := tk.updaterStateSeq.BeginRead()
+	tk.updateMu.Lock()
+	tk.markUpdaterIdle()
+	tk.updateMu.Unlock()
+	if state := tk.updaterState.Load(); state != updaterActive {
+		t.Fatalf("updaterState = %d, want updaterActive (%d)", state, updaterActive)
+	}
+	if tk.updaterStateSeq.ReadOk(epoch) {
+		t.Fatal("markUpdaterIdle with refs != 0 did not bump updaterStateSeq")
+	}
+}
+
+func TestTimekeeperParkUpdaterDoesNotParkAfterReactivation(t *testing.T) {
+	tk := NewTimekeeper()
+	tk.updaterState.Store(updaterIdle)
+
+	epoch := tk.updaterStateSeq.BeginRead()
+	tk.addRef()
+	tk.release()
+	tk.updateMu.Lock()
+	parked := tk.parkUpdater()
+	tk.updateMu.Unlock()
+	if parked {
+		t.Fatal("parkUpdater parked after addRef reactivated updaterState")
+	}
+	if state := tk.updaterState.Load(); state != updaterActive {
+		t.Fatalf("updaterState = %d, want updaterActive (%d)", state, updaterActive)
+	}
+	if tk.updaterStateSeq.ReadOk(epoch) {
+		t.Fatal("parkUpdater did not bump updaterStateSeq")
+	}
+}
+
+func TestTimekeeperParkUpdaterWithRefsStaysActive(t *testing.T) {
+	tk := NewTimekeeper()
+	tk.updaterState.Store(updaterIdle)
+	tk.refs.Add(1)
+	defer tk.release()
+
+	epoch := tk.updaterStateSeq.BeginRead()
+	tk.updateMu.Lock()
+	parked := tk.parkUpdater()
+	tk.updateMu.Unlock()
+	if parked {
+		t.Fatal("parkUpdater parked with refs != 0")
+	}
+	if state := tk.updaterState.Load(); state != updaterActive {
+		t.Fatalf("updaterState = %d, want updaterActive (%d)", state, updaterActive)
+	}
+	if tk.updaterStateSeq.ReadOk(epoch) {
+		t.Fatal("parkUpdater with refs != 0 did not bump updaterStateSeq")
+	}
+}
+
+// constantMockClocks is a lock-free sentrytime.Clocks that always returns the
+// same time, so that benchmarks measure Timekeeper overhead rather than
+// contention on mockClocks.mu.
+type constantMockClocks struct {
+	now int64
+}
+
+// Update implements sentrytime.Clocks.Update. It does nothing.
+func (*constantMockClocks) Update(bool) sentrytime.UpdateResult {
+	return sentrytime.UpdateResult{}
+}
+
+// MonotonicRawEnabled implements sentrytime.Clocks.MonotonicRawEnabled.
+func (*constantMockClocks) MonotonicRawEnabled() bool {
+	return false
+}
+
+// TSCSnapshot implements sentrytime.Clocks.TSCSnapshot. It reports no snapshot.
+func (*constantMockClocks) TSCSnapshot() (sentrytime.TSCSnapshot, bool) {
+	return sentrytime.TSCSnapshot{}, false
+}
+
+// GetTime implements sentrytime.Clocks.GetTime.
+func (c *constantMockClocks) GetTime(sentrytime.ClockID) (int64, error) {
+	return c.now, nil
+}
+
+func BenchmarkTimekeeperGetTime(b *testing.B) {
+	runBench := func(b *testing.B, tk *Timekeeper, clk sentrytime.ClockID) {
+		b.Run("serial", func(b *testing.B) {
+			for b.Loop() {
+				if _, err := tk.GetTime(clk); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("parallel", func(b *testing.B) {
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if _, err := tk.GetTime(clk); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
+	}
+
+	b.Run("mock_realtime", func(b *testing.B) {
+		tk := NewTimekeeper()
+		tk.clocks = &constantMockClocks{now: 1}
+		tk.updaterState.Store(updaterActive)
+		runBench(b, tk, sentrytime.Realtime)
+	})
+
+	newWarmedCalibratedClocks := func(b *testing.B) *sentrytime.CalibratedClocks {
+		b.Helper()
+		// Warm CalibratedClocks across one ApproxUpdateInterval outside the timed
+		// sub-benchmarks and keep updating periodically so both Realtime and
+		// Monotonic stay on the steady-state calibrated TSC path throughout the
+		// entire benchmark run.
+		cc := sentrytime.NewCalibratedClocks(false)
+		cc.Update(true)
+		time.Sleep(sentrytime.ApproxUpdateInterval)
+		res := cc.Update(false)
+		if !res.RealtimeOk || !res.MonotonicOk {
+			b.Fatalf("CalibratedClocks not ready after warmup: RealtimeOk=%t MonotonicOk=%t", res.RealtimeOk, res.MonotonicOk)
+		}
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(sentrytime.ApproxUpdateInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					cc.Update(false)
+				case <-stop:
+					return
+				}
+			}
+		}()
+		b.Cleanup(func() {
+			close(stop)
+			<-done
+		})
+		return cc
+	}
+
+	b.Run("calibrated_realtime", func(b *testing.B) {
+		tk := NewTimekeeper()
+		tk.clocks = newWarmedCalibratedClocks(b)
+		tk.updaterState.Store(updaterActive)
+		runBench(b, tk, sentrytime.Realtime)
+	})
+
+	b.Run("calibrated_monotonic", func(b *testing.B) {
+		tk := NewTimekeeper()
+		tk.clocks = newWarmedCalibratedClocks(b)
+		tk.updaterState.Store(updaterActive)
+		runBench(b, tk, sentrytime.Monotonic)
+	})
 }
