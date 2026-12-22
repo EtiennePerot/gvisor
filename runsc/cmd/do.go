@@ -258,16 +258,17 @@ func (c *Do) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommand
 	}
 
 	var checkedPasstBin sandbox.CheckedPasstBinary
-	if conf.Network == config.NetworkNone {
-		addNamespace(spec, specs.LinuxNamespace{Type: specs.NetworkNamespace})
-	} else if conf.Rootless {
+	switch {
+	case conf.Network == config.NetworkNone:
+		// No network namespace in the spec, so that the sandbox can join the null network namespace.
+	case conf.Rootless:
 		var clean func()
 		checkedPasstBin, clean, err = c.setupRootlessNet(conf, spec, "/", sandbox.ResolvePasstBinary)
 		if err != nil {
 			return util.Errorf("Error setting up rootless network: %v", err)
 		}
 		defer clean()
-	} else {
+	default:
 		switch clean, err := c.setupNet(cid, spec); err {
 		case errNoDefaultInterface:
 			log.Warningf("Network interface not found, using internal network")

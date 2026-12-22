@@ -762,6 +762,18 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 			Namespaces: []specs.LinuxNamespace{{Type: specs.NetworkNamespace, Path: "/var/run/netns/cni0"}},
 		},
 	}
+	// A file that is not a namespace is at the null network namespace path.
+	unusableNullNetNS := config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, RootDir: t.TempDir()}
+	if err := os.WriteFile(specutils.NullNetNSPath(&unusableNullNetNS), nil, 0444); err != nil {
+		t.Fatalf("cannot create file: %v", err)
+	}
+	unusableSharedNullNetNS := unusableNullNetNS
+	unusableSharedNullNetNS.SharedRootDir = unusableNullNetNS.RootDir
+	// A symlink to a network namespace is at the null network namespace path.
+	symlinkNullNetNS := config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, RootDir: t.TempDir()}
+	if err := os.Symlink("/proc/self/ns/net", specutils.NullNetNSPath(&symlinkNullNetNS)); err != nil {
+		t.Fatalf("cannot create symlink: %v", err)
+	}
 	for _, tc := range []struct {
 		name     string
 		conf     config.Config
@@ -769,6 +781,7 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 		usePasst bool
 		wantNS   specs.LinuxNamespace
 		wantOK   bool
+		wantPin  bool
 		wantErr  bool
 	}{
 		{
@@ -803,8 +816,68 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 			wantOK:   true,
 		},
 		{
-			name:   "network none creates empty network namespace",
-			conf:   config.Config{Network: config.NetworkNone},
+			name:   "network none without null network namespace creates empty network namespace",
+			conf:   config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, RootDir: t.TempDir()},
+			spec:   specWithPath,
+			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK: true,
+		},
+		{
+			name:   "network none with unusable null network namespace creates empty network namespace",
+			conf:   unusableNullNetNS,
+			spec:   specWithPath,
+			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK: true,
+		},
+		{
+			name:   "network none with symlink at the null network namespace path creates empty network namespace",
+			conf:   symlinkNullNetNS,
+			spec:   specWithPath,
+			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK: true,
+		},
+		{
+			name:    "network none with shared root and without null network namespace pins a new network namespace",
+			conf:    config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, SharedRootDir: t.TempDir()},
+			spec:    specWithPath,
+			wantPin: true,
+		},
+		{
+			name:    "network none with shared root and no spec network namespace pins a new network namespace",
+			conf:    config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, SharedRootDir: t.TempDir()},
+			spec:    &specs.Spec{},
+			wantPin: true,
+		},
+		{
+			name:    "network none with shared root and unusable null network namespace pins a new network namespace",
+			conf:    unusableSharedNullNetNS,
+			spec:    specWithPath,
+			wantPin: true,
+		},
+		{
+			name:   "network sandbox with shared root and no spec network namespace creates empty network namespace",
+			conf:   config.Config{Network: config.NetworkSandbox, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, SharedRootDir: t.TempDir()},
+			spec:   &specs.Spec{},
+			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK: true,
+		},
+		{
+			name:   "network none with shared root and pathless spec network namespace creates empty network namespace",
+			conf:   config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNull, SharedRootDir: t.TempDir()},
+			spec:   &specs.Spec{Linux: &specs.Linux{Namespaces: []specs.LinuxNamespace{{Type: specs.NetworkNamespace}}}},
+			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK: true,
+		},
+		{
+			name:   "network none with shared root and new gofer network namespaces creates empty network namespace",
+			conf:   config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceNew, SharedRootDir: t.TempDir()},
+			spec:   specWithPath,
+			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK: true,
+		},
+		{
+			name:   "network none with shared root and host gofer network namespace creates empty network namespace",
+			conf:   config.Config{Network: config.NetworkNone, GoferNetworkNamespace: config.GoferNetworkNamespaceHost, SharedRootDir: t.TempDir()},
 			spec:   specWithPath,
 			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
 			wantOK: true,
@@ -824,7 +897,7 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gotNS, gotOK, err := sandboxNetworkNamespace(&tc.conf, tc.spec, tc.usePasst)
+			got, err := sandboxNetworkNamespace(&tc.conf, tc.spec, tc.usePasst)
 			if tc.wantErr {
 				if err == nil || !strings.Contains(err.Error(), "/var/run/netns/cni0") {
 					t.Errorf("sandboxNetworkNamespace() error = %v, want an error that names the spec path", err)
@@ -834,8 +907,18 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 			if err != nil {
 				t.Fatalf("sandboxNetworkNamespace() failed: %v", err)
 			}
-			if gotOK != tc.wantOK || gotNS != tc.wantNS {
+			var gotNS specs.LinuxNamespace
+			if got.ns != nil {
+				gotNS = *got.ns
+			}
+			if gotOK := got.ns != nil; gotOK != tc.wantOK || gotNS != tc.wantNS {
 				t.Errorf("sandboxNetworkNamespace() = (%+v, %t), want (%+v, %t)", gotNS, gotOK, tc.wantNS, tc.wantOK)
+			}
+			if got.nullFile != nil {
+				t.Errorf("sandboxNetworkNamespace() joins the null network namespace")
+			}
+			if got.pinNull != tc.wantPin {
+				t.Errorf("sandboxNetworkNamespace() pinNull = %t, want %t", got.pinNull, tc.wantPin)
 			}
 		})
 	}

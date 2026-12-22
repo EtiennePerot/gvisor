@@ -15,16 +15,22 @@
 package cmd
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"google.golang.org/protobuf/proto"
+	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/flag"
 )
 
 func makedev(maj, min uint32) uint64 {
@@ -102,5 +108,44 @@ func TestFindAllTPUs(t *testing.T) {
 
 	if diff := cmp.Diff(wantDevices, foundDevices); diff != "" {
 		t.Errorf("findAllTPUs() returned diff (-want +got):\n%s", diff)
+	}
+}
+
+// TestSpecNetworkNamespace checks the namespaces that `runsc spec` writes for
+// each network type.
+func TestSpecNetworkNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		network   config.NetworkType
+		netns     string
+		wantNetNS bool
+	}{
+		{name: "sandbox", network: config.NetworkSandbox, wantNetNS: true},
+		{name: "host", network: config.NetworkHost, wantNetNS: true},
+		{name: "none", network: config.NetworkNone},
+		{name: "none with netns", network: config.NetworkNone, netns: "/run/netns/test", wantNetNS: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Spec{bundle: t.TempDir(), cwd: "/", netns: tc.netns}
+			f := flag.NewFlagSet("spec", flag.ContinueOnError)
+			if got := s.Execute(context.Background(), f, &config.Config{Network: tc.network}); got != subcommands.ExitSuccess {
+				t.Fatalf("Execute returned %v, expected %v", got, subcommands.ExitSuccess)
+			}
+			out, err := os.ReadFile(filepath.Join(s.bundle, "config.json"))
+			if err != nil {
+				t.Fatalf("reading the specification: %v", err)
+			}
+			var spec specs.Spec
+			if err := json.Unmarshal(out, &spec); err != nil {
+				t.Fatalf("parsing the specification: %v", err)
+			}
+			want := []specs.LinuxNamespace{{Type: "pid"}, {Type: "network", Path: tc.netns}, {Type: "ipc"}, {Type: "uts"}, {Type: "mount"}}
+			if !tc.wantNetNS {
+				want = slices.Delete(want, 1, 2)
+			}
+			if diff := cmp.Diff(want, spec.Linux.Namespaces); diff != "" {
+				t.Errorf("namespaces (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

@@ -74,6 +74,8 @@ func TestBootPosture(t *testing.T) {
 		{name: "directfs_suppressed", directfs: true, suppressDirectFS: true, network: config.NetworkSandbox},
 		{name: "no_directfs", directfs: false, network: config.NetworkSandbox},
 		{name: "no_directfs_hostinet", directfs: false, network: config.NetworkHost},
+		{name: "no_network", directfs: true, network: config.NetworkNone},
+		{name: "no_directfs_no_network", directfs: false, network: config.NetworkNone},
 		{name: "kvm", directfs: true, network: config.NetworkSandbox, platform: "kvm", extraFDClasses: sandboxposture.KVMFDClasses()},
 		{name: "fdlimit", directfs: true, network: config.NetworkSandbox, fdLimit: postureFDLimit},
 		{name: "coretags", directfs: true, network: config.NetworkSandbox, coreTags: true},
@@ -224,6 +226,12 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		opts.NOFILE = nofile
 	}
 
+	const nullNetNS = "null-netns"
+	nsTargets := map[string]string{nullNetNS: specutils.NullNetNSPath(conf)}
+	if tc.network == config.NetworkNone {
+		opts.NetNamespaceTarget = nullNetNS
+	}
+
 	pid := c.Sandbox.Getpid()
 	// Wait for the control server to be responsive.
 	if _, err := c.Sandbox.Stacks(); err != nil {
@@ -244,7 +252,7 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		if got := c.Sandbox.Getpid(); got != pid {
 			t.Errorf("Sandbox PID changed from %d to %d across start", pid, got)
 		}
-		got, err := sandboxposture.Collect(sandboxposture.Opts{PID: pid, RefPID: os.Getpid()})
+		got, err := sandboxposture.Collect(sandboxposture.Opts{PID: pid, RefPID: os.Getpid(), NamespaceTargets: nsTargets})
 		if err != nil {
 			t.Fatalf("Error collecting posture of sandbox %d: %v", pid, err)
 		}

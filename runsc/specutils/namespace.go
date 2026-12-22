@@ -15,12 +15,14 @@
 package specutils
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -110,31 +112,50 @@ func setNS(fd, nsType uintptr) error {
 //
 // Preconditions: Must be called with os thread locked.
 func ApplyNS(ns specs.LinuxNamespace) (func() error, error) {
-	log.Infof("Applying namespace %v at path %q", ns.Type, ns.Path)
-	newNS, err := os.Open(ns.Path)
+	newNS, err := unix.Open(ns.Path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOCTTY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("error opening %q: %v", ns.Path, err)
 	}
-	defer newNS.Close()
+	defer unix.Close(newNS)
+	return applyNSFD(ns, newNS)
+}
 
+// applyNSFD is `ApplyNS` with the namespace at `ns.Path` open as `newNS`.
+//
+// Preconditions: Must be called with os thread locked.
+func applyNSFD(ns specs.LinuxNamespace, newNS int) (func() error, error) {
+	log.Infof("Applying namespace %v at path %q", ns.Type, ns.Path)
+	return moveNS(ns.Type, func() error {
+		if err := setNS(uintptr(newNS), nsCloneFlag(ns.Type)); err != nil {
+			return fmt.Errorf("error setting namespace of type %v and path %q: %w", ns.Type, ns.Path, err)
+		}
+		return nil
+	})
+}
+
+// moveNS calls `move`, which moves the current thread to another namespace of
+// type `nst`.
+// moveNS returns a function that moves the thread back.
+//
+// Preconditions: Must be called with os thread locked.
+func moveNS(nst specs.LinuxNamespaceType, move func() error) (func() error, error) {
 	// Store current namespace to restore back.
-	curPath := nsPath(ns.Type)
-	oldNS, err := os.Open(curPath)
+	curPath := nsPath(nst)
+	oldNS, err := unix.Open(curPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("error opening %q: %v", curPath, err)
 	}
 
 	// Set namespace to the one requested and setup function to restore it back.
-	flag := nsCloneFlag(ns.Type)
-	if err := setNS(newNS.Fd(), flag); err != nil {
-		oldNS.Close()
-		return nil, fmt.Errorf("error setting namespace of type %v and path %q: %v", ns.Type, ns.Path, err)
+	if err := move(); err != nil {
+		_ = unix.Close(oldNS)
+		return nil, err
 	}
 	return func() error {
-		log.Infof("Restoring namespace %v", ns.Type)
-		defer oldNS.Close()
-		if err := setNS(oldNS.Fd(), flag); err != nil {
-			return fmt.Errorf("error restoring namespace: of type %v: %v", ns.Type, err)
+		log.Infof("Restoring namespace %v", nst)
+		defer unix.Close(oldNS)
+		if err := setNS(uintptr(oldNS), nsCloneFlag(nst)); err != nil {
+			return fmt.Errorf("error restoring namespace: of type %v: %v", nst, err)
 		}
 		return nil
 	}, nil
@@ -142,13 +163,24 @@ func ApplyNS(ns specs.LinuxNamespace) (func() error, error) {
 
 // StartInNS joins or creates the given namespaces and calls cmd.Start before
 // restoring the namespaces to the original values.
-func StartInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace) error {
+// It also joins the network namespace `netNS` if not nil.
+// `nss` must then have no network namespace.
+func StartInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace, netNS *os.File) error {
+	return startOnLockedThread(func() ([]func() error, error) {
+		return startInNS(cmd, nss, netNS)
+	})
+}
+
+// startOnLockedThread calls `start` on a locked thread.
+// `start` moves the thread to other namespaces, starts a process, and returns
+// the functions that move the thread back.
+func startOnLockedThread(start func() ([]func() error, error)) error {
 	errChan := make(chan error)
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
-		rstFuncs, err := startInNS(cmd, nss)
+		rstFuncs, err := start()
 		errChan <- err
 		for _, rstFunc := range rstFuncs {
 			err := rstFunc()
@@ -167,12 +199,27 @@ func StartInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace) error {
 	return <-errChan
 }
 
-func startInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace) ([]func() error, error) {
+func startInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace, netNS *os.File) ([]func() error, error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &unix.SysProcAttr{}
 	}
 
 	var deferFuncs []func() error
+	if netNS != nil {
+		if slices.ContainsFunc(nss, func(ns specs.LinuxNamespace) bool { return ns.Type == specs.NetworkNamespace }) {
+			return nil, fmt.Errorf("cannot join network namespace %q: `nss` has a network namespace", netNS.Name())
+		}
+		restoreNS, err := applyNSFD(specs.LinuxNamespace{Type: specs.NetworkNamespace, Path: netNS.Name()}, int(netNS.Fd()))
+		runtime.KeepAlive(netNS)
+		if err != nil {
+			if errors.Is(err, unix.EPERM) {
+				// `netNS` is the null network namespace.
+				err = fmt.Errorf("%w: this runsc may have no privilege over the user namespace that owns this network namespace (did a runsc in another user namespace create it?); set --shared-root to another directory", err)
+			}
+			return deferFuncs, err
+		}
+		deferFuncs = append(deferFuncs, restoreNS)
+	}
 	for _, ns := range nss {
 		if ns.Path == "" {
 			// No path.  Just set a flag to create a new namespace.
@@ -318,12 +365,12 @@ func MaybeRunAsRoot() error {
 	panic("unreachable")
 }
 
-// NullNetNSFilename is the name of the file (relative to `--shared-root`,
-// which defaults to `--root`) that the shared empty ("null") gofer network
-// namespace is bind-mounted to.
-const NullNetNSFilename = "null-netns"
+// nullNetNSFilename is the name of the file (relative to `--shared-root`,
+// which defaults to `--root`) that the shared empty ("null") network namespace
+// is bind-mounted to.
+const nullNetNSFilename = "null-netns"
 
-// UnmountNullNetNS unmounts null gofer network namespace bind mounts under
+// UnmountNullNetNS unmounts null network namespace bind mounts under
 // `sharedRootDir`, if any.
 // Must be called before removing a shared root (or runtime root) directory,
 // which would otherwise fail with `EBUSY`.
@@ -331,8 +378,8 @@ func UnmountNullNetNS(sharedRootDir string) {
 	// Namespace creation isn't serialized across invocations, so concurrent
 	// creations may stack bind mounts on the same path.
 	// So loop until none are left.
-	path := filepath.Join(sharedRootDir, NullNetNSFilename)
-	for unix.Unmount(path, unix.MNT_DETACH) == nil {
+	path := filepath.Join(sharedRootDir, nullNetNSFilename)
+	for unix.Unmount(path, unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW) == nil {
 	}
 }
 

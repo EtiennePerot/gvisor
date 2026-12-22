@@ -21,6 +21,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"syscall"
 
 	"github.com/google/subcommands"
@@ -84,7 +85,7 @@ func findAllTPUs(testDevicePrefix string) []specs.LinuxDevice {
 	return devs
 }
 
-func writeSpec(w io.Writer, cwd string, netns string, args []string, tpu bool) error {
+func writeSpec(w io.Writer, cwd string, netns string, network config.NetworkType, args []string, tpu bool) error {
 	spec := &specs.Spec{
 		Version: "1.0.0",
 		Process: &specs.Process{
@@ -179,6 +180,13 @@ func writeSpec(w io.Writer, cwd string, netns string, args []string, tpu bool) e
 		},
 	}
 
+	if network == config.NetworkNone && netns == "" {
+		// No network namespace in the spec, so that the sandbox can join the null network namespace.
+		spec.Linux.Namespaces = slices.DeleteFunc(spec.Linux.Namespaces, func(ns specs.LinuxNamespace) bool {
+			return ns.Type == specs.NetworkNamespace
+		})
+	}
+
 	if tpu {
 		spec.Linux.Devices = append(spec.Linux.Devices, findAllTPUs( /*testDevicePrefix= */ "")...)
 	}
@@ -223,6 +231,10 @@ You can find out more about the format of the specification file by visiting
 the OCI runtime spec repository:
 https://github.com/opencontainers/runtime-spec/
 
+With the global flag --network=none and without --netns, the specification has
+no network namespace, so that the sandbox can use the shared empty network
+namespace. You *must* run such a specification with --network=none as well.
+
 EXAMPLE:
     $ mkdir -p bundle/rootfs
     $ cd bundle
@@ -250,6 +262,8 @@ func (s *Spec) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.S
 
 // Execute implements subcommands.Command.Execute.
 func (s *Spec) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
+	conf := args[0].(*config.Config)
+
 	// Grab the arguments.
 	containerArgs := f.Args()
 	if len(containerArgs) == 0 {
@@ -266,7 +280,7 @@ func (s *Spec) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		util.Fatalf("opening file %q: %v", confPath, err)
 	}
 
-	err = writeSpec(configFile, s.cwd, s.netns, containerArgs, s.tpu)
+	err = writeSpec(configFile, s.cwd, s.netns, conf.Network, containerArgs, s.tpu)
 	if err != nil {
 		util.Fatalf("writing to %q: %v", confPath, err)
 	}

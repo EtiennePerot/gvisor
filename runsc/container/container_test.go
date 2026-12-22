@@ -3582,6 +3582,24 @@ func TestIDMappedMountFile(t *testing.T) {
 	}
 }
 
+// checkInNetNS checks that the process `pid` is in the network namespace
+// `netNS`.
+func checkInNetNS(t *testing.T, name string, pid int, netNS *os.File) {
+	t.Helper()
+	want, err := netNS.Stat()
+	if err != nil {
+		t.Fatalf("stat of %q failed: %v", netNS.Name(), err)
+	}
+	path := fmt.Sprintf("/proc/%d/ns/net", pid)
+	got, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("%s: stat of %q failed: %v", name, path, err)
+	}
+	if !os.SameFile(got, want) {
+		t.Errorf("%s is not in the network namespace %q", name, netNS.Name())
+	}
+}
+
 func TestUIDMap(t *testing.T) {
 	for name, conf := range configs(t, true /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
@@ -3645,6 +3663,32 @@ func TestUIDMap(t *testing.T) {
 				t.Fatalf("error creating container: %v", err)
 			}
 			defer c.Destroy()
+
+			// The gofer started in a new user namespace, in the null network
+			// namespace that this process created and pinned.
+			// The user namespace of this process must own the pinned namespace.
+			nullNetNS, err := specutils.OpenNullNetNS(conf)
+			if err != nil {
+				t.Fatalf("OpenNullNetNS() failed: %v", err)
+			}
+			defer nullNetNS.Close()
+			checkInNetNS(t, "gofer", c.GoferPid.Load(), nullNetNS)
+			ownerFD, err := unix.IoctlRetInt(int(nullNetNS.Fd()), unix.NS_GET_USERNS)
+			if err != nil {
+				t.Fatalf("NS_GET_USERNS on %q failed: %v", nullNetNS.Name(), err)
+			}
+			defer unix.Close(ownerFD)
+			var owner, self unix.Stat_t
+			if err := unix.Fstat(ownerFD, &owner); err != nil {
+				t.Fatalf("fstat of the owner of %q failed: %v", nullNetNS.Name(), err)
+			}
+			if err := unix.Stat("/proc/self/ns/user", &self); err != nil {
+				t.Fatalf("stat of /proc/self/ns/user failed: %v", err)
+			}
+			if owner.Dev != self.Dev || owner.Ino != self.Ino {
+				t.Errorf("user namespace %d owns %q, expected the user namespace of this process (%d)", owner.Ino, nullNetNS.Name(), self.Ino)
+			}
+
 			if err := c.Start(conf); err != nil {
 				t.Fatalf("error starting container: %v", err)
 			}

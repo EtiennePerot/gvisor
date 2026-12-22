@@ -1485,17 +1485,24 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	// directly to the host network, which may have been configured in the
 	// namespace. In passt mode, the sandbox always uses a new empty network
 	// namespace.
-	ns, ok, err := sandboxNetworkNamespace(conf, args.Spec, s.PasstBinary != "")
+	// With `--network=none`, the sandbox may join the shared "null" network
+	// namespace.
+	netNS, err := sandboxNetworkNamespace(conf, args.Spec, s.PasstBinary != "")
 	if err != nil {
 		return err
 	}
-	if ok {
+	if netNS.nullFile != nil {
+		defer netNS.nullFile.Close()
+		log.Infof("Sandbox will be started in the null network namespace")
+	} else if netNS.pinNull {
+		log.Infof("Sandbox will be started in a new null network namespace")
+	} else if ns := netNS.ns; ns != nil {
 		if ns.Path != "" {
-			log.Infof("Sandbox will be started in the container's network namespace: %+v", ns)
+			log.Infof("Sandbox will be started in the container's network namespace: %+v", *ns)
 		} else {
 			log.Infof("Sandbox will be started in new network namespace")
 		}
-		nss = append(nss, ns)
+		nss = append(nss, *ns)
 	} else {
 		log.Infof("Sandbox will be started in the host network namespace")
 	}
@@ -1789,8 +1796,13 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	log.Debugf("SysProcAttr: %+v", cmd.SysProcAttr)
 	// Pass the current time so the sandbox process knows when it was spawned.
 	cmd.Env = starttime.SpawnEnviron(cmd.Env)
-	if err := specutils.StartInNS(cmd, nss); err != nil {
-		err := fmt.Errorf("starting sandbox: %v", err)
+	if netNS.pinNull {
+		err = specutils.StartInNewNullNetNS(conf, cmd, nss)
+	} else {
+		err = specutils.StartInNS(cmd, nss, netNS.nullFile)
+	}
+	if err != nil {
+		err = fmt.Errorf("starting sandbox: %v", err)
 		// If the sandbox failed to start, it may be because the binary
 		// permissions were incorrect. Check the bits and return a more helpful
 		// error message.

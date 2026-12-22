@@ -415,31 +415,68 @@ func isExecutableFile(path string) bool {
 	return unix.Stat(path, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && unix.Access(path, unix.X_OK) == nil
 }
 
-// sandboxNetworkNamespace returns the network namespace to configure on the
-// sandbox process, or (_, false) when the sandbox uses the host network
-// namespace.
+// sandboxNetNS is the network namespace of a sandbox process.
+type sandboxNetNS struct {
+	// ns is the namespace to configure on the sandbox process.
+	// Nil when the sandbox joins `nullFile`, when `pinNull` is set, or when
+	// the sandbox uses the host network namespace.
+	ns *specs.LinuxNamespace
+
+	// nullFile is the shared "null" network namespace that the sandbox
+	// process joins.
+	// Set to nil when the sandbox doesn't join it.
+	nullFile *os.File
+
+	// pinNull is set when the sandbox process starts in a new network
+	// namespace, pinned as the shared "null" network namespace (see
+	// `specutils.StartInNewNullNetNS`).
+	pinNull bool
+}
+
+// sandboxNetworkNamespace returns the network namespace of the sandbox
+// process.
 //
 // In passt mode, the sandbox gets a new empty network namespace, and host
 // traffic leaves from the network namespace of runsc. A network namespace path
 // in the spec is an error: the caller expects the container traffic to stay in
-// that namespace.
-func sandboxNetworkNamespace(conf *config.Config, spec *specs.Spec, usePasst bool) (specs.LinuxNamespace, bool, error) {
+// that namespace. The caller should close `nullFile` if non-nil.
+func sandboxNetworkNamespace(conf *config.Config, spec *specs.Spec, usePasst bool) (sandboxNetNS, error) {
 	ns, ok := specutils.GetNS(specs.NetworkNamespace, spec)
 	if conf.Network == config.NetworkHost {
 		// Join the spec network namespace if there is one, otherwise stay in
 		// the host network namespace.
-		return ns, ok, nil
+		if !ok {
+			return sandboxNetNS{}, nil
+		}
+		return sandboxNetNS{ns: &ns}, nil
 	}
 	if usePasst {
 		if ok && ns.Path != "" {
-			return specs.LinuxNamespace{}, false, fmt.Errorf("passt mode cannot use network namespace %q from the OCI spec: remove it from the spec, or use --network=none or --network=host", ns.Path)
+			return sandboxNetNS{}, fmt.Errorf("passt mode cannot use network namespace %q from the OCI spec: remove it from the spec, or use --network=none or --network=host", ns.Path)
 		}
-		return specs.LinuxNamespace{Type: specs.NetworkNamespace}, true, nil
+		return sandboxNetNS{ns: &specs.LinuxNamespace{Type: specs.NetworkNamespace}}, nil
 	}
 	if ok && conf.Network != config.NetworkNone {
-		return ns, true, nil
+		return sandboxNetNS{ns: &ns}, nil
 	}
-	return specs.LinuxNamespace{Type: specs.NetworkNamespace}, true, nil
+	if conf.Network == config.NetworkNone && conf.GoferNetworkNamespace == config.GoferNetworkNamespaceNull && (!ok || ns.Path != "") && !specutils.RDMAEnabled(spec, conf) {
+		nullFile, err := specutils.OpenNullNetNS(conf)
+		if err == nil {
+			return sandboxNetNS{nullFile: nullFile}, nil
+		}
+		switch {
+		case !os.IsNotExist(err):
+			log.Warningf("PERF: No usable null network namespace at %q (%v); starting the sandbox in a new network namespace. This issue is slowing down your sandboxes' startup.", specutils.NullNetNSPath(conf), err)
+		case conf.SharedRootDir == "":
+			log.Warningf("PERF: No null network namespace at %q; starting the sandbox in a new network namespace. This slows down sandbox startup. Please set --shared-root to a directory that sandboxes reuse.", specutils.NullNetNSPath(conf))
+		default:
+			log.Infof("No null network namespace at %q; starting the sandbox in a new network namespace. This is expected during the first sandbox start for this --shared-root (which you should make sure to reuse across sandboxes, as otherwise this slows down sandbox startup).", specutils.NullNetNSPath(conf))
+		}
+		if conf.SharedRootDir != "" {
+			return sandboxNetNS{pinNull: true}, nil
+		}
+	}
+	return sandboxNetNS{ns: &specs.LinuxNamespace{Type: specs.NetworkNamespace}}, nil
 }
 
 // passtLinksAndRoutes returns the sandbox network configuration for passt

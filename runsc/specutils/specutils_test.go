@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -1482,7 +1483,7 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 			cmd.Env = append(cmd.Env, env)
 		}
 		cmd.SysProcAttr = &unix.SysProcAttr{
-			Cloneflags: unix.CLONE_NEWUSER | unix.CLONE_NEWNET,
+			Cloneflags: unix.CLONE_NEWUSER | unix.CLONE_NEWNET | unix.CLONE_NEWUTS,
 			UidMappings: []syscall.SysProcIDMap{
 				{ContainerID: 0, HostID: os.Getuid(), Size: 1},
 			},
@@ -1545,6 +1546,28 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 		t.Fatalf("thread netns %q equals leader netns %q after unshare", threadNS, leaderNS)
 	}
 
+	// nsFiles returns the open namespace files of the process.
+	nsFiles := func() []int {
+		t.Helper()
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatalf("ReadDir(/proc/self/fd): %v", err)
+		}
+		var fds []int
+		for _, entry := range entries {
+			fd, err := strconv.Atoi(entry.Name())
+			if err != nil {
+				t.Fatalf("Atoi(%q): %v", entry.Name(), err)
+			}
+			var st unix.Statfs_t
+			if err := unix.Fstatfs(fd, &st); err == nil && st.Type == unix.NSFS_MAGIC {
+				fds = append(fds, fd)
+			}
+		}
+		return fds
+	}
+	nsFilesBefore := len(nsFiles())
+
 	// Join the leader's network namespace via ApplyNS, then restore.
 	restore, err := ApplyNS(specs.LinuxNamespace{
 		Type: specs.NetworkNamespace,
@@ -1560,6 +1583,15 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 	if joinedNS != leaderNS {
 		t.Errorf("after ApplyNS, thread netns = %q, want %q", joinedNS, leaderNS)
 	}
+	joinedNSFiles := nsFiles()
+	if got, want := len(joinedNSFiles), nsFilesBefore+1; got != want {
+		t.Errorf("after ApplyNS, %d namespace files are open, want %d", got, want)
+	}
+	for _, fd := range joinedNSFiles {
+		if flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+			t.Errorf("namespace file %d: flags = %#x, %v, want FD_CLOEXEC", fd, flags, err)
+		}
+	}
 
 	if err := restore(); err != nil {
 		restoreFailed = true
@@ -1571,6 +1603,76 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 	}
 	if restoredNS != threadNS {
 		t.Errorf("after restore, thread netns = %q, want %q (leader netns is %q)", restoredNS, threadNS, leaderNS)
+	}
+	if got := len(nsFiles()); got != nsFilesBefore {
+		t.Errorf("after restore, %d namespace files are open, want %d", got, nsFilesBefore)
+	}
+
+	// `setns` refuses UTS namespaces as a network namespace.
+	// Where this process has capabilities over its UTS namespace, only the
+	// namespace type refuses the join.
+	if restore, err := ApplyNS(specs.LinuxNamespace{Type: specs.NetworkNamespace, Path: "/proc/self/ns/uts"}); err == nil {
+		restoreFailed = restore() != nil
+		t.Fatalf("ApplyNS joined a UTS namespace as a network namespace")
+	}
+	if got := len(nsFiles()); got != nsFilesBefore {
+		t.Errorf("after failed ApplyNS, %d namespace files are open, want %d", got, nsFilesBefore)
+	}
+}
+
+func TestOpenNullNetNSMagicLink(t *testing.T) {
+	conf := &config.Config{RootDir: filepath.Join("/proc/self/root", t.TempDir())}
+	f, err := OpenNullNetNS(conf)
+	if err == nil {
+		f.Close()
+	}
+	if !errors.Is(err, unix.ELOOP) {
+		t.Errorf("OpenNullNetNS() = %v, want ELOOP", err)
+	}
+}
+
+// TestStartInNewNullNetNSWithoutPrivilege checks that the command starts in a
+// new network namespace when the caller cannot create network namespaces.
+func TestStartInNewNullNetNSWithoutPrivilege(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root")
+	}
+	conf := &config.Config{RootDir: t.TempDir()}
+	cmd := testProcess("pause")
+	cmd.SysProcAttr = &unix.SysProcAttr{
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	probe := testProcess("exit")
+	probe.SysProcAttr = &unix.SysProcAttr{
+		Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNET,
+		UidMappings: cmd.SysProcAttr.UidMappings,
+		GidMappings: cmd.SysProcAttr.GidMappings,
+	}
+	if err := probe.Run(); err != nil {
+		t.Skipf("cannot start a process in new user and network namespaces: %v", err)
+	}
+	if err := StartInNewNullNetNS(conf, cmd, []specs.LinuxNamespace{{Type: specs.UserNamespace}}); err != nil {
+		t.Fatalf("StartInNewNullNetNS() failed: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	callerNetNS, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatalf("readlink(/proc/self/ns/net) failed: %v", err)
+	}
+	cmdNetNSPath := fmt.Sprintf("/proc/%d/ns/net", cmd.Process.Pid)
+	cmdNetNS, err := os.Readlink(cmdNetNSPath)
+	if err != nil {
+		t.Fatalf("readlink(%q) failed: %v", cmdNetNSPath, err)
+	}
+	if cmdNetNS == callerNetNS {
+		t.Errorf("command runs in the network namespace of the caller (%s)", cmdNetNS)
+	}
+	if _, err := os.Stat(NullNetNSPath(conf)); !os.IsNotExist(err) {
+		t.Errorf("stat(%q) = %v, want no file", NullNetNSPath(conf), err)
 	}
 }
 

@@ -552,7 +552,7 @@ type Config struct {
 	ControlRPCStopTimeout time.Duration `flag:"control-rpc-stop-timeout"`
 
 	// SharedRootDir is the directory used for state shared across sandboxes
-	// regardless of their runtime root directory (e.g. the null gofer network
+	// regardless of their runtime root directory (e.g. the null network
 	// namespace bind mount). If empty, RootDir is used.
 	// Access to SharedRootDir grants the ability to identify sandboxes, but
 	// not to control them.
@@ -988,10 +988,12 @@ const (
 	// namespace. The namespace is pinned by a bind mount under the shared
 	// root directory (`--shared-root`, defaulting to `--root`; same hack as
 	// `ip netns add`), and shared by all gofers using the same directory.
-	// This provides the same isolation as `GoferNetworkNamespaceNew`
-	// without the cost of a new nets per gofer.
+	// This provides gofers the same isolation as `GoferNetworkNamespaceNew`
+	// without the cost of a new netns per gofer.
 	// Falls back to `GoferNetworkNamespaceNew` if the shared namespace cannot
 	// be set up (e.g. rootless).
+	// Sandboxes with `--network=none` join the shared namespace too, unless
+	// the spec asks for a new network namespace or the sandbox uses RDMA.
 	GoferNetworkNamespaceNull GoferNetworkNamespace = "null"
 )
 

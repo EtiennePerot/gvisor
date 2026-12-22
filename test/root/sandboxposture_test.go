@@ -38,6 +38,7 @@ import (
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 // postureConfig returns the `runsc` configuration the sandbox under test is
@@ -337,6 +338,7 @@ func TestSandboxPostureDo(t *testing.T) {
 		t.Fatalf("Creating a root directory: %v", err)
 	}
 	defer os.RemoveAll(rootDir)
+	defer specutils.UnmountNullNetNS(rootDir)
 	const readyMarker = "sandbox-posture-ready"
 	cmd := exec.CommandContext(ctx, runsc,
 		"--network=none",
@@ -345,6 +347,9 @@ func TestSandboxPostureDo(t *testing.T) {
 		"--enable-core-tags="+strconv.FormatBool(conf.EnableCoreTags),
 		"--profile="+strconv.FormatBool(conf.ProfileEnable),
 		"--root", rootDir,
+		// `runsc do` replaces `--root` with a temporary directory.
+		// `--shared-root` puts the null network namespace at a path that this test knows.
+		"--shared-root", rootDir,
 		"do", "/bin/sh", "-c", "echo "+readyMarker+"; exec sleep 300")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -394,10 +399,12 @@ func TestSandboxPostureDo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Describing the reference process: %v", err)
 	}
+	const nullNetNS = "null-netns"
 	got, err := sandboxposture.Collect(sandboxposture.Opts{
-		PID:      pid,
-		RefPID:   os.Getpid(),
-		ProcRoot: procPath(),
+		PID:              pid,
+		RefPID:           os.Getpid(),
+		NamespaceTargets: map[string]string{nullNetNS: specutils.NullNetNSPath(&config.Config{SharedRootDir: rootDir})},
+		ProcRoot:         procPath(),
 	})
 	if err != nil {
 		t.Fatalf("Collecting posture of sandbox %d: %v", pid, err)
@@ -411,6 +418,7 @@ func TestSandboxPostureDo(t *testing.T) {
 		ExtraFDClasses:       extraFDClasses(conf),
 		CgoEnabled:           config.CgoEnabled,
 		CoreTags:             conf.EnableCoreTags,
+		NetNamespaceTarget:   nullNetNS,
 		// The sandbox is a child of the `runsc do` process this test spawned,
 		// not of the test itself.
 		ChildOfRef: false,

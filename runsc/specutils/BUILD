@@ -13,6 +13,7 @@ go_library(
         "gofer_conf.go",
         "hooks.go",
         "namespace.go",
+        "null_netns.go",
         "nvidia.go",
         "rdma.go",
         "regular_file.go",

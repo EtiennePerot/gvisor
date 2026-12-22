@@ -349,6 +349,27 @@ func TestNoRootContainerSignal(t *testing.T) {
 	}
 }
 
+// TestNoRootContainerNullNetNS checks that, with `--shared-root`, a sandbox
+// that starts with no gofer pins the null network namespace, and that the next
+// sandbox (and its gofer) join that netns.
+func TestNoRootContainerNullNetNS(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.SharedRootDir = setupTestRootDir(t, conf)
+
+	first := startNoRootContainerSandbox(t, conf, testutil.RandomContainerID())
+	nullNetNS, err := specutils.OpenNullNetNS(conf)
+	if err != nil {
+		t.Fatalf("OpenNullNetNS() failed: %v", err)
+	}
+	defer nullNetNS.Close()
+	secondID := testutil.RandomContainerID()
+	second := startNoRootContainerSandbox(t, conf, secondID)
+	sub := startNoRootContainerSub(t, conf, secondID, nil)
+	checkInNetNS(t, "first sandbox", first.SandboxPid(), nullNetNS)
+	checkInNetNS(t, "second sandbox", second.SandboxPid(), nullNetNS)
+	checkInNetNS(t, "gofer", sub.GoferPid.Load(), nullNetNS)
+}
+
 // TestNoRootContainerSIGTERM checks that SIGTERM to the sandbox process stops
 // the sandbox and releases waiters.
 func TestNoRootContainerSIGTERM(t *testing.T) {
