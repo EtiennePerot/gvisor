@@ -1691,6 +1691,22 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
+	// A replaced directory must be empty. The remote rename or unlink checks
+	// this only for files that exist on the remote filesystem. Synthetic
+	// children exist only in the Sentry, so check them here.
+	//
+	// Read replaced.syntheticChildren before PrepareRenameDentry, because
+	// PrepareRenameDentry locks vfs.Dentry.mu, and the VFS lock order puts
+	// FilesystemImpl locks before it. Return ENOTEMPTY only after
+	// PrepareRenameDentry succeeds, so that a rename over a mount point fails
+	// with EBUSY first. fs.renameMu, locked for writing, keeps
+	// replaced.syntheticChildren unchanged in between.
+	replacedSyntheticChildren := 0
+	if replaced != nil && !exchange && replaced.isDir() {
+		replaced.childrenMu.Lock()
+		replacedSyntheticChildren = replaced.syntheticChildren
+		replaced.childrenMu.Unlock()
+	}
 	handle, err := vfsObj.PrepareRenameDentry(mntns, &renamed.vfsd, replacedVFSD)
 	if err != nil {
 		return err
@@ -1700,6 +1716,10 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if opts.Flags&linux.RENAME_WHITEOUT != 0 {
 		vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
 		return linuxerr.EINVAL
+	}
+	if replacedSyntheticChildren != 0 {
+		vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+		return linuxerr.ENOTEMPTY
 	}
 
 	// Update the remote filesystem.

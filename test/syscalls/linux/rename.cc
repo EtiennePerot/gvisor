@@ -19,9 +19,12 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -303,6 +306,77 @@ TEST(RenameTest, DirectoryDoesNotOverwriteNonemptyDirectory) {
               SyscallFailsWithErrno(ENOTEMPTY));
 }
 
+// Renaming a directory over a directory that holds only a named pipe fails
+// with ENOTEMPTY or EEXIST, and the pipe is kept.
+TEST(RenameTest, DirectoryDoesNotOverwriteDirectoryWithFifo) {
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string src = JoinPath(dir.path(), "src");
+  const std::string dst = JoinPath(dir.path(), "dst");
+  const std::string fifo = JoinPath(dst, "fifo");
+  ASSERT_THAT(mkdir(src.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(dst.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkfifo(fifo.c_str(), 0644), SyscallSucceeds());
+
+  EXPECT_THAT(rename(src.c_str(), dst.c_str()),
+              SyscallFailsWithErrno(AnyOf(Eq(ENOTEMPTY), Eq(EEXIST))));
+  EXPECT_THAT(Exists(src), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(Exists(fifo), IsPosixErrorOkAndHolds(true));
+}
+
+// A directory that held named pipes can be replaced once they are gone.
+TEST(RenameTest, DirectoryOverwritesDirectoryEmptiedOfFifos) {
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string src = JoinPath(dir.path(), "src");
+  const std::string dst = JoinPath(dir.path(), "dst");
+  const std::string outside = JoinPath(dir.path(), "fifo");
+  const std::string fifo1 = JoinPath(dst, "fifo1");
+  const std::string fifo2 = JoinPath(dst, "fifo2");
+  ASSERT_THAT(mkdir(src.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(dst.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkfifo(fifo1.c_str(), 0644), SyscallSucceeds());
+  ASSERT_THAT(mkfifo(outside.c_str(), 0644), SyscallSucceeds());
+  ASSERT_THAT(rename(outside.c_str(), fifo2.c_str()), SyscallSucceeds());
+
+  ASSERT_THAT(unlink(fifo1.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rename(src.c_str(), dst.c_str()),
+              SyscallFailsWithErrno(AnyOf(Eq(ENOTEMPTY), Eq(EEXIST))));
+  ASSERT_THAT(rename(fifo2.c_str(), outside.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rename(src.c_str(), dst.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(src), IsPosixErrorOkAndHolds(false));
+}
+
+// Renaming a directory over a directory that holds only a bound Unix socket
+// fails with ENOTEMPTY or EEXIST, and the socket file is kept.
+TEST(RenameTest, DirectoryDoesNotOverwriteDirectoryWithSocket) {
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string src = JoinPath(dir.path(), "src");
+  const std::string dst = JoinPath(dir.path(), "dst");
+  ASSERT_THAT(mkdir(src.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(dst.c_str(), 0755), SyscallSucceeds());
+
+  // Bind with a relative name, because the absolute path can be longer than
+  // sun_path.
+  const std::string cwd = ASSERT_NO_ERRNO_AND_VALUE(GetCWD());
+  ASSERT_THAT(chdir(dst.c_str()), SyscallSucceeds());
+  auto restore_cwd =
+      Cleanup([&] { EXPECT_THAT(chdir(cwd.c_str()), SyscallSucceeds()); });
+  int sock_fd;
+  ASSERT_THAT(sock_fd = socket(AF_UNIX, SOCK_STREAM, 0), SyscallSucceeds());
+  const FileDescriptor sock(sock_fd);
+  struct sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  strcpy(addr.sun_path, "sock");
+  ASSERT_THAT(
+      bind(sock.get(), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)),
+      SyscallSucceeds());
+  restore_cwd.Release()();
+
+  EXPECT_THAT(rename(src.c_str(), dst.c_str()),
+              SyscallFailsWithErrno(AnyOf(Eq(ENOTEMPTY), Eq(EEXIST))));
+  EXPECT_THAT(Exists(src), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(Exists(JoinPath(dst, "sock")), IsPosixErrorOkAndHolds(true));
+}
+
 TEST(RenameTest, FailsWhenOldParentNotWritable) {
   // Drop capabilities that allow us to override file and directory permissions.
   AutoCapability cap1(CAP_DAC_OVERRIDE, false);
@@ -552,6 +626,30 @@ TEST(Renameat2Test, ExchangeDirectories) {
               IsPosixErrorOkAndHolds(true));
   EXPECT_THAT(Exists(JoinPath(d2.path(), Basename(f2.path()))),
               IsPosixErrorOkAndHolds(false));
+}
+
+// Exchanging two directories does not require either to be empty, even when
+// one holds only a named pipe. The pipe moves with its directory.
+TEST(Renameat2Test, ExchangeDirectoryWithFifo) {
+  SKIP_IF(!RenameExchangeSupported());
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string d1 = JoinPath(dir.path(), "d1");
+  const std::string d2 = JoinPath(dir.path(), "d2");
+  ASSERT_THAT(mkdir(d1.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(d2.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkfifo(JoinPath(d2, "fifo").c_str(), 0644), SyscallSucceeds());
+
+  ASSERT_THAT(
+      renameat2(AT_FDCWD, d1.c_str(), AT_FDCWD, d2.c_str(), RENAME_EXCHANGE),
+      SyscallSucceeds());
+  EXPECT_THAT(Exists(JoinPath(d1, "fifo")), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(Exists(JoinPath(d2, "fifo")), IsPosixErrorOkAndHolds(false));
+
+  const std::string d3 = JoinPath(dir.path(), "d3");
+  ASSERT_THAT(mkdir(d3.c_str(), 0755), SyscallSucceeds());
+  EXPECT_THAT(rename(d3.c_str(), d1.c_str()),
+              SyscallFailsWithErrno(AnyOf(Eq(ENOTEMPTY), Eq(EEXIST))));
+  EXPECT_THAT(rename(d3.c_str(), d2.c_str()), SyscallSucceeds());
 }
 
 TEST(Renameat2Test, PathDoesNotExist) {
@@ -960,11 +1058,14 @@ TEST(Renameat2Test, MountPointIsBusy) {
         TEST_CHECK_SUCCESS(
             mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr));
       }
-      for (const char* d : {"a", "a/d", "a/empty", "b", "b/e", "b/e/x"}) {
+      for (const char* d :
+           {"a", "a/d", "a/empty", "b", "b/e", "b/e/x", "b/f"}) {
         TEST_CHECK_SUCCESS(mkdir(p(d).c_str(), 0755));
       }
-      // b/e is not empty below its mount.
-      for (const char* d : {"a/d", "b/e"}) {
+      TEST_CHECK_SUCCESS(mkfifo(p("b/f/fifo").c_str(), 0644));
+      // b/e and b/f are not empty below their mounts. b/f holds only a named
+      // pipe.
+      for (const char* d : {"a/d", "b/e", "b/f"}) {
         TEST_CHECK_SUCCESS(mount("tmpfs", p(d).c_str(), "tmpfs", 0, nullptr));
       }
       TEST_CHECK_ERRNO(renameat2(AT_FDCWD, p("a/d").c_str(), AT_FDCWD,
@@ -974,6 +1075,7 @@ TEST(Renameat2Test, MountPointIsBusy) {
                                  p("b/e").c_str(), RENAME_WHITEOUT),
                        EBUSY);
       TEST_CHECK_ERRNO(rename(p("a/empty").c_str(), p("b/e").c_str()), EBUSY);
+      TEST_CHECK_ERRNO(rename(p("a/empty").c_str(), p("b/f").c_str()), EBUSY);
     };
     EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
   }
