@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
+	"gvisor.dev/gvisor/pkg/sentry/selfmaps"
 )
 
 // userRegs represents KVM user registers.
@@ -262,7 +263,7 @@ func (c *cpuidEntries) Set(in cpuid.In, out cpuid.Out) {
 var hasFSGSBASE bool
 
 // updateGlobalOnce does global initialization. It has to be called only once.
-func updateGlobalOnce(fd int) error {
+func updateGlobalOnce(fd int, maps *selfmaps.File) error {
 	hasFSGSBASE = cpuid.HostFeatureSet().UseFSGSBASE()
 	fpu.InitHostState()
 
@@ -290,6 +291,6 @@ func updateGlobalOnce(fd int) error {
 		Function: s,
 	})
 	initFaultBlocks()
-	physicalInit()
+	physicalInit(maps)
 	return nil
 }

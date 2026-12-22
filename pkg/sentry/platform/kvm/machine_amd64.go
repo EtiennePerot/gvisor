@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/selfmaps"
 	ktime "gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sync"
 )
@@ -556,10 +557,10 @@ func (m *machine) mapUpperHalfRegion(
 	}
 }
 
-func (m *machine) mapUpperHalf(pageTable *pagetables.PageTables) {
+func (m *machine) mapUpperHalf(maps *selfmaps.File, pageTable *pagetables.PageTables) {
 	// Map all the executable regions so that all the entry functions
 	// are mapped in the upper half.
-	if err := applyVirtualRegions(func(vr virtualRegion) bool {
+	if err := applyVirtualRegions(maps, func(vr virtualRegion) bool {
 		if excludeVirtualRegion(vr) || vr.filename == "[vsyscall]" {
 			return false
 		}
@@ -614,7 +615,7 @@ func (m *machine) initVCPUCounts() {
 	}
 }
 
-func archPhysicalRegions(physicalRegions []physicalRegion) []physicalRegion {
+func archPhysicalRegions(_ *selfmaps.File, physicalRegions []physicalRegion) []physicalRegion {
 	return physicalRegions
 }
 

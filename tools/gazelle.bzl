@@ -81,6 +81,7 @@ GAZELLE_PACKAGES = [
     "pkg/sentry/seccheck/sinks/remote/server",
     "pkg/sentry/seccheck/sinks/remote/test",
     "pkg/sentry/seccheck/sinks/remote/wire",
+    "pkg/sentry/selfmaps",
     "pkg/sentry/socket",
     "pkg/sentry/socket/hostinet",
     "pkg/sentry/socket/netlink",
