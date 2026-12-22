@@ -763,7 +763,7 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 		lfOpts.Test = specutils.TestName(conf, spec)
 	}
 	if specutils.IsDebugCommand(conf, "netgofer") {
-		if err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
 			return fmt.Errorf("donating debug log file: %w", err)
 		}
 	}

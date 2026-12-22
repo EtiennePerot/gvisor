@@ -1936,7 +1936,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	}
 
 	if specutils.IsDebugCommand(conf, "gofer") {
-		if err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
 			return nil, nil, nil, nil, err
 		}
 	}

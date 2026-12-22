@@ -1229,6 +1229,9 @@ func sentryGODEBUG(conf *config.Config) []string {
 	} else if conf.ProfileHeapRate != 0 {
 		godebug = append(godebug, "memprofilerate="+strconv.Itoa(conf.ProfileHeapRate))
 	}
+	if conf.GCTrace > 0 {
+		godebug = append(godebug, "gctrace="+strconv.Itoa(conf.GCTrace))
+	}
 	return godebug
 }
 
@@ -1303,12 +1306,13 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		Test:      specutils.TestName(conf, args.Spec),
 	}
 	if specutils.IsDebugCommand(conf, "boot") {
-		if err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
 			return fmt.Errorf("donating debug log file: %w", err)
 		}
 	}
 	lfOpts.Command = "panic"
-	if err := donations.DonateDebugLogFile("panic-log-fd", conf.PanicLog, lfOpts); err != nil {
+	panicLogStderr, err := donations.DonateDebugLogFile("panic-log-fd", conf.PanicLog, lfOpts)
+	if err != nil {
 		return fmt.Errorf("donating panic log file: %w", err)
 	}
 	covFilename := conf.CoverageReport
@@ -1317,7 +1321,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	}
 	if covFilename != "" && coverage.Available() {
 		lfOpts.Command = "cov"
-		if err := donations.DonateDebugLogFile("coverage-fd", covFilename, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("coverage-fd", covFilename, lfOpts); err != nil {
 			return fmt.Errorf("donating coverage log file: %w", err)
 		}
 	}
@@ -1679,6 +1683,9 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			cmd.Stderr = os.Stderr
 		}
 	}
+	if panicLogStderr != nil {
+		cmd.Stderr = panicLogStderr
+	}
 	if err := s.configureStdios(conf, stdios[:]); err != nil {
 		return fmt.Errorf("configuring stdios: %w", err)
 	}
@@ -1690,7 +1697,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		cmd.Args = append(cmd.Args, "--profiling-metrics-fd-lossy=true")
 	} else if conf.ProfilingMetricsLog != "" {
 		lfOpts.Command = "metrics"
-		if err := donations.DonateDebugLogFile("profiling-metrics-fd", conf.ProfilingMetricsLog, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("profiling-metrics-fd", conf.ProfilingMetricsLog, lfOpts); err != nil {
 			return err
 		}
 		lfOpts.Command = "boot"
