@@ -212,12 +212,15 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 	}
 }
 
-// MTU returns the tun endpoint MTU (maximum transmission unit).
+// MaxWriteSize returns the maximum write length in bytes for d: the endpoint
+// MTU plus any packet information and Ethernet headers that the device flags
+// require.
 //
 // +checklocksexclude:d.mu
-func (d *Device) MTU() (uint32, error) {
+func (d *Device) MaxWriteSize() (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
+	flags := d.flags
 	d.mu.RUnlock()
 	if endpoint == nil {
 		return 0, linuxerr.EBADFD
@@ -225,7 +228,14 @@ func (d *Device) MTU() (uint32, error) {
 	if !endpoint.IsAttached() {
 		return 0, linuxerr.EIO
 	}
-	return endpoint.MTU(), nil
+	size := int64(endpoint.MTU())
+	if !flags.NoPacketInfo {
+		size += PacketInfoHeaderSize
+	}
+	if flags.TAP {
+		size += header.EthernetMinimumSize
+	}
+	return size, nil
 }
 
 // Write takes ownership of data and injects one inbound packet into the network

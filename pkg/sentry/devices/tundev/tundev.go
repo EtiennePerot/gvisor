@@ -16,7 +16,6 @@
 package tundev
 
 import (
-	"io"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -155,19 +154,19 @@ func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 	if src.NumBytes() == 0 {
 		return 0, unix.EINVAL
 	}
-	mtu, err := fd.device.MTU()
+	maxSize, err := fd.device.MaxWriteSize()
 	if err != nil {
 		return 0, err
 	}
-	if int64(mtu) < src.NumBytes() {
+	if maxSize < src.NumBytes() {
 		return 0, unix.EMSGSIZE
 	}
-	view := buffer.NewView(int(src.NumBytes()))
-	if _, err := io.CopyN(view, src.Reader(ctx), src.NumBytes()); err != nil {
-		view.Release()
+	var data buffer.Buffer
+	if _, err := data.WriteFromReader(src.Reader(ctx), src.NumBytes()); err != nil {
+		data.Release()
 		return 0, err
 	}
-	return fd.device.Write(buffer.MakeWithView(view))
+	return fd.device.Write(data)
 }
 
 // Readiness implements watier.Waitable.Readiness.

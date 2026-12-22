@@ -802,6 +802,98 @@ TEST_F(TuntapTest, LargeWritesFailWithEMSGSIZE) {
   EXPECT_THAT(writev(fd.get(), iov, 2), SyscallFailsWithErrno(EMSGSIZE));
 }
 
+TEST_F(TuntapTest, WriteMTUSizedFrameWithHeaders) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  // The packet information and Ethernet headers do not count against the MTU.
+  struct {
+    bool tap;
+    bool no_pi;
+  } const cases[] = {
+      {true, false}, {true, true}, {false, false}, {false, true}};
+  for (const auto& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "tap=" << c.tap << " no_pi=" << c.no_pi);
+    const auto& [fd, link] = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
+        c.tap ? kTapName : kTunName, kTapIPAddr, c.tap, c.no_pi));
+
+    std::vector<char> frame;
+    if (!c.no_pi) {
+      pihdr pi = {};
+      pi.pi_protocol = htons(ETH_P_IP);
+      frame.insert(frame.end(), reinterpret_cast<char*>(&pi),
+                   reinterpret_cast<char*>(&pi) + sizeof(pi));
+    }
+    if (c.tap) {
+      ethhdr eth = {};
+      memcpy(eth.h_dest, kMacA, ETH_ALEN);
+      memcpy(eth.h_source, kMacB, ETH_ALEN);
+      eth.h_proto = htons(ETH_P_IP);
+      frame.insert(frame.end(), reinterpret_cast<char*>(&eth),
+                   reinterpret_cast<char*>(&eth) + sizeof(eth));
+    }
+    // Linux rejects IFF_TUN | IFF_NO_PI packets without an IP version.
+    frame.push_back(0x45);
+    frame.resize(frame.size() - 1 + link.mtu);
+
+    EXPECT_THAT(write(fd.get(), frame.data(), frame.size()),
+                SyscallSucceedsWithValue(frame.size()));
+
+    // Linux does not check the write length against the MTU.
+    if (IsRunningOnGvisor()) {
+      frame.push_back(0);
+      EXPECT_THAT(write(fd.get(), frame.data(), frame.size()),
+                  SyscallFailsWithErrno(EMSGSIZE));
+    }
+  }
+}
+
+// At the maximum TUN MTU, the packet information header makes the write larger
+// than 64 KiB.
+TEST_F(TuntapTest, WriteMaxMTUFrameWithPacketInfo) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  const auto& [fd, link] = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
+      kTunName, kTapIPAddr, /*tap=*/false, /*no_pi=*/false));
+
+  constexpr uint32_t kMaxMTU = 65535;
+  const auto nlsk =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct {
+    struct nlmsghdr hdr;
+    struct ifinfomsg ifm;
+    struct rtattr attr;
+    uint32_t mtu;
+  } req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_SETLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.hdr.nlmsg_seq = 1;
+  req.ifm.ifi_family = AF_UNSPEC;
+  req.ifm.ifi_index = link.index;
+  req.attr.rta_type = IFLA_MTU;
+  req.attr.rta_len = RTA_LENGTH(sizeof(req.mtu));
+  req.mtu = kMaxMTU;
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(nlsk, req.hdr.nlmsg_seq, &req, sizeof(req)));
+
+  pihdr pi = {};
+  pi.pi_protocol = htons(ETH_P_IP);
+  std::vector<char> frame(sizeof(pi) + kMaxMTU);
+  memcpy(frame.data(), &pi, sizeof(pi));
+  EXPECT_THAT(write(fd.get(), frame.data(), frame.size()),
+              SyscallSucceedsWithValue(frame.size()));
+
+  // A fault after the first 64 KiB fails the whole write.
+  auto inaccessible =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  constexpr size_t kFirst = 65536;
+  iovec iov[] = {
+      {.iov_base = frame.data(), .iov_len = kFirst},
+      {.iov_base = inaccessible.ptr(), .iov_len = frame.size() - kFirst}};
+  EXPECT_THAT(writev(fd.get(), iov, 2), SyscallFailsWithErrno(EFAULT));
+}
+
 TEST_F(TuntapTest, SendUdpTriggersArpResolution) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
 
