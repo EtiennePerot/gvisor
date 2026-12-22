@@ -25,15 +25,17 @@ env:
 priority: ${PRIORITY:-0}
 
 steps:
-  - <<: *common
+  - retry: *retry_settings
     <<: *source_test
     label: ":fire: Smoke tests (AMD64)"
+    timeout_in_minutes: 25
     command: make smoke-tests
-  - <<: *common
+  - retry: *retry_settings
     <<: *source_test
     env:
       GLIBC_TUNABLES: glibc.pthread.rseq=0
     label: ":fire: Smoke race tests"
+    timeout_in_minutes: 40
     command: make smoke-race-tests
   - <<: *common
     <<: *source_test
