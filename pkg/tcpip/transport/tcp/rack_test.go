@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -77,6 +78,60 @@ func (ctx *rackTestContext) cleanup() {
 	ctx.snd.reorderTimer.cleanup()
 	for _, seg := range ctx.segs {
 		seg.DecRef()
+	}
+}
+
+func TestEifelDSACKHistory(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		recovery tcpip.TCPRecovery
+	}{
+		{"SACK", 0},
+		{"RACK", tcpip.TCPRACKLossDetection},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			st := stack.New(stack.Options{Clock: clock})
+			defer st.Close()
+
+			// Both senders share a stack and receive the same ACK, which covers
+			// all outstanding data and echoes the original transmission. The
+			// order matters: the first connection adds a duplicate segment to
+			// the statistics of the stack, which must not affect the second.
+			for _, conn := range []struct {
+				name          string
+				peerSentDSACK bool
+			}{
+				{"PeerSentDSACK", true},
+				{"PeerSentNoDSACK", false},
+			} {
+				t.Run(conn.name, func(t *testing.T) {
+					ep := &Endpoint{stack: st, tcpRecovery: test.recovery}
+					ep.mu.Lock()
+					defer ep.mu.Unlock()
+					ep.SACKPermitted = true
+					ep.SendTSOk = true
+					ep.keepalive.timer = newTestTimer(clock, func() {})
+					s := sender{ep: ep}
+					s.SndUna, s.SndNxt = 2, 2
+					s.MaxPayloadSize = 1
+					s.rc.init(&s, 0)
+					if conn.peerSentDSACK {
+						ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
+						defer ack.DecRef()
+						ack.flags, ack.ackNumber = header.TCPFlagAck, s.SndUna
+						ack.parsedOptions = header.TCPOptions{TS: true, SACKBlocks: []header.SACKBlock{{Start: 1, End: 2}}}
+						s.handleRcvdSegment(ack)
+					}
+					s.state = tcpip.RTORecovery
+					s.retransmitTS = 20
+					s.detectSpuriousRecovery(false /* hasDSACK */, 10 /* tsEchoReply */)
+					if got, want := s.spuriousRecovery, conn.peerSentDSACK; got != want {
+						t.Errorf("got spuriousRecovery = %t, want %t", got, want)
+					}
+				})
+			}
+		})
 	}
 }
 
