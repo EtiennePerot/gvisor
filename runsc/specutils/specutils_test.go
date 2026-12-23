@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/moby/sys/capability"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -1470,34 +1471,83 @@ func TestNSPath(t *testing.T) {
 	}
 }
 
+// rerunInUserNS runs the calling test again in a child process that is root
+// in a new user namespace, with `cloneflags` and `extraEnv` added.
+// Skip if the host refuses user namespaces.
+func rerunInUserNS(t *testing.T, cloneflags uintptr, extraEnv ...string) {
+	t.Helper()
+	cmd := exec.Command("/proc/self/exe", "-test.run=^"+t.Name()+"$", "-test.v")
+	for _, env := range os.Environ() {
+		if strings.HasPrefix(env, "TEST_PREMATURE_EXIT_FILE=") ||
+			strings.HasPrefix(env, "XML_OUTPUT_FILE=") ||
+			strings.HasPrefix(env, "GUNIT_OUTPUT=") {
+			continue
+		}
+		cmd.Env = append(cmd.Env, env)
+	}
+	cmd.Env = append(cmd.Env, extraEnv...)
+	cmd.SysProcAttr = &unix.SysProcAttr{
+		Cloneflags: unix.CLONE_NEWUSER | cloneflags,
+		UidMappings: []syscall.SysProcIDMap{
+			{ContainerID: 0, HostID: os.Getuid(), Size: 1},
+		},
+		GidMappings: []syscall.SysProcIDMap{
+			{ContainerID: 0, HostID: os.Getgid(), Size: 1},
+		},
+		GidMappingsEnableSetgroups: false,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOSPC) {
+			t.Skipf("user namespace unsupported: %v", err)
+		}
+		t.Fatalf("subtest in userns failed (%v):\n%s", err, out)
+	}
+}
+
+// TestHasCapabilities checks that `HasCapabilities` gives the effective set
+// of the calling thread, without procfs.
+func TestHasCapabilities(t *testing.T) {
+	const childEnv = "HAS_CAPABILITIES_TEST_CHILD"
+	if os.Getenv(childEnv) == "" {
+		rerunInUserNS(t, unix.CLONE_NEWNS, childEnv+"=1")
+		return
+	}
+	// The child has all capabilities, in its own mount namespace.
+	if err := unix.Mount("none", "/proc", "tmpfs", 0, ""); err != nil {
+		t.Fatalf("cannot cover /proc: %v", err)
+	}
+	// The lack of unlock is intentional.
+	runtime.LockOSThread()
+	// Chosen such that this has one capability in each word of the sets.
+	caps := []capability.Cap{capability.CAP_SYS_CHROOT, capability.CAP_BPF}
+	if !HasCapabilities(caps...) {
+		t.Fatalf("HasCapabilities(%v) = false, want true", caps)
+	}
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		t.Fatalf("unix.Capget() failed: %v", err)
+	}
+	for _, c := range caps {
+		data[c/32].Effective &^= 1 << (c % 32)
+	}
+	if err := unix.Capset(&hdr, &data[0]); err != nil {
+		t.Fatalf("unix.Capset() failed: %v", err)
+	}
+	for _, c := range caps {
+		if HasCapabilities(c) || HasCapabilities(capability.CAP_SYS_ADMIN, c) {
+			t.Errorf("HasCapabilities is true with %v, which is not in the effective set", c)
+		}
+	}
+	if !HasCapabilities(capability.CAP_SYS_ADMIN) {
+		t.Errorf("HasCapabilities(%v) = false, want true", capability.CAP_SYS_ADMIN)
+	}
+}
+
 func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 	if os.Getuid() != 0 {
-		cmd := exec.Command("/proc/self/exe", "-test.run=^TestApplyNSRestoresThreadNamespace$", "-test.v")
-		for _, env := range os.Environ() {
-			if strings.HasPrefix(env, "TEST_PREMATURE_EXIT_FILE=") ||
-				strings.HasPrefix(env, "XML_OUTPUT_FILE=") ||
-				strings.HasPrefix(env, "GUNIT_OUTPUT=") {
-				continue
-			}
-			cmd.Env = append(cmd.Env, env)
-		}
-		cmd.SysProcAttr = &unix.SysProcAttr{
-			Cloneflags: unix.CLONE_NEWUSER | unix.CLONE_NEWNET,
-			UidMappings: []syscall.SysProcIDMap{
-				{ContainerID: 0, HostID: os.Getuid(), Size: 1},
-			},
-			GidMappings: []syscall.SysProcIDMap{
-				{ContainerID: 0, HostID: os.Getgid(), Size: 1},
-			},
-			GidMappingsEnableSetgroups: false,
-		}
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) {
-				t.Skipf("user namespace unsupported: %v", err)
-			}
-			t.Fatalf("subtest in userns failed (%v):\n%s", err, out)
-		}
+		rerunInUserNS(t, unix.CLONE_NEWNET)
 		return
 	}
 
