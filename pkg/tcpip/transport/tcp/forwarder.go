@@ -186,7 +186,7 @@ func (f *Forwarder) performHandshake(s *segment, opts header.TCPSynOptions, queu
 	if err != nil {
 		return nil, err
 	}
-	child := f.listen.createConnectingEndpoint(s, route, opts, queue)
+	child := f.listen.createConnectingEndpoint(s, route, opts, nil /* listener */, queue)
 	h, err := child.startPassiveHandshake(isn, s.sequenceNumber, opts, nil /* listener */, 0 /* deferAccept */)
 	if err != nil {
 		return nil, err

@@ -74,10 +74,10 @@ type listenContext struct {
 	stack    *stack.Stack
 	protocol *protocol
 
-	// rcvWnd is the receive buffer size used for new endpoints when
-	// listenEP is nil (e.g. tcp.Forwarder). When listenEP is non-nil,
-	// accepted connections and SYN-cookie SYN-ACKs read the listener's
-	// current receive buffer settings directly.
+	// rcvWnd is the receive buffer size used for new endpoints that have no
+	// listening endpoint (e.g. tcp.Forwarder). Otherwise, accepted
+	// connections and SYN-cookie SYN-ACKs read the listener's current
+	// receive buffer settings directly.
 	rcvWnd seqnum.Size
 
 	// nonce are random bytes that are initialized once when the context
@@ -170,10 +170,11 @@ func (l *listenContext) findReplyRoute(s *segment) (*stack.Route, tcpip.Error) {
 }
 
 // createConnectingEndpoint creates a connecting child and takes ownership of
-// route. The child is returned locked.
+// route. The child is returned locked. A forwarded connection has no listening
+// endpoint.
 //
 // +checklocksacquire:n.mu
-func (l *listenContext) createConnectingEndpoint(s *segment, route *stack.Route, rcvdSynOpts header.TCPSynOptions, queue *waiter.Queue) (n *Endpoint) {
+func (l *listenContext) createConnectingEndpoint(s *segment, route *stack.Route, rcvdSynOpts header.TCPSynOptions, listener *Endpoint, queue *waiter.Queue) (n *Endpoint) {
 	// Create a new endpoint.
 	netProto := l.netProto
 	if netProto == 0 {
@@ -187,13 +188,13 @@ func (l *listenContext) createConnectingEndpoint(s *segment, route *stack.Route,
 	n.boundNICID = s.pkt.NICID
 	n.route = route
 	n.effectiveNetProtos = []tcpip.NetworkProtocolNumber{s.pkt.NetworkProtocolNumber}
-	if l.listenEP != nil {
+	if listener != nil {
 		// Inherit the listener's current receive buffer size so post-Listen()
 		// SO_RCVBUF updates are reflected on newly accepted connections, and
 		// disable auto-tuning only when the listener explicitly locked its
 		// buffer via SO_RCVBUF (not merely because stack-wide tuning was off
 		// when the listener was created).
-		rcvBufSize, rcvBufLocked := l.listenEP.childReceiveBufferSettings()
+		rcvBufSize, rcvBufLocked := listener.childReceiveBufferSettings()
 
 		n.ops.SetReceiveBufferSize(rcvBufSize, false /* notify */)
 		if rcvBufLocked {
@@ -234,7 +235,7 @@ func (e *Endpoint) startHandshake(s *segment, opts header.TCPSynOptions) (*hands
 	if err != nil {
 		return nil, err
 	}
-	ep := e.listenCtx.createConnectingEndpoint(s, route, opts, &waiter.Queue{})
+	ep := e.listenCtx.createConnectingEndpoint(s, route, opts, e, &waiter.Queue{})
 	ep.owner = e.owner
 
 	e.propagateInheritableOptionsLocked(ep)
@@ -593,7 +594,7 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 			e.acceptMu.Unlock()
 			return err
 		}
-		n := ctx.createConnectingEndpoint(s, route, rcvdSynOptions, &waiter.Queue{})
+		n := ctx.createConnectingEndpoint(s, route, rcvdSynOptions, e, &waiter.Queue{})
 
 		// Propagate any inheritable options from the listening endpoint
 		// to the newly created endpoint.
