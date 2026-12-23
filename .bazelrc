@@ -62,6 +62,7 @@ build --build_tag_filters=-nogo
 test:unit-tests --test_tag_filters=-nogo,-requires-kvm --build_tag_filters=-nogo,-network_plugins
 test:unit-tests //:all //pkg/... //tools/... //runsc/...
 test:unit-tests //vdso/... //sandboxexec/... //examples/... //test/runner/... //test/trace/...
+test:unit-tests //test/secfuzz:secfuzz_test
 
 # Select the ordinary syscall tests used by public CI.
 test:syscalls-amd64 --test_tag_filters=-allsave,-runsc_slimvm
