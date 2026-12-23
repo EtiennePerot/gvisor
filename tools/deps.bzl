@@ -145,37 +145,48 @@ def _deps_test_impl(ctx):
         lines.extend(["\t%s" % dep.label for dep in deps])
     return [AnalysisTestResultInfo(success = False, message = "\n".join(lines))]
 
-# Checks that targets only depend on an allowlist of other targets. Targets can
-# be specified directly, or prefixes can be used to allow entire packages or
-# directory trees.
-#
-# This recursively checks the "deps" attribute of each target, dependencies
-# expressed other ways are not checked. For example, protobuf targets pull in
-# protobuf code, but aren't analyzed by deps_test.
-deps_test = rule(
-    implementation = _deps_test_impl,
-    attrs = {
-        "targets": attr.label_list(
-            doc = "The targets to check the transitive dependencies of.",
-            aspects = [_deps_check],
-        ),
-        "allowed": attr.label_list(
-            doc = "The allowed dependency targets.",
-        ),
-        "allowed_prefixes": attr.string_list(
-            doc = "Any packages beginning with these prefixes are allowed.",
-        ),
-        "denied_prefixes": attr.string_list(
-            doc = "Packages beginning with these prefixes are not allowed, " +
-                  "even if covered by allowed_prefixes. Targets listed in " +
-                  "allowed are still allowed.",
-        ),
-        "definitely_not_allowed_prefixes": attr.string_list(
-            doc = "Packages beginning with these prefixes must not be " +
-                  "covered by allowed or allowed_prefixes. Makes " +
-                  "'never add these' possible to be defined explicitly in " +
-                  "the BUILD file.",
-        ),
-    },
-    analysis_test = True,
-)
+def deps_test_rule(targets_cfg = None):
+    """Creates an analysis test that checks a dependency allowlist.
+
+    Allow specific targets or use prefixes for packages and directory trees.
+
+    This recursively checks the "deps" attribute of each target, dependencies
+    expressed other ways are not checked. For example, protobuf targets pull in
+    protobuf code, but aren't analyzed by deps_test.
+
+    Args:
+        targets_cfg: Optional configuration transition on the checked targets.
+
+    Returns:
+        The dependency analysis test rule.
+    """
+    return rule(
+        implementation = _deps_test_impl,
+        attrs = {
+            "targets": attr.label_list(
+                doc = "The targets to check the transitive dependencies of.",
+                aspects = [_deps_check],
+                cfg = targets_cfg,
+            ),
+            "allowed": attr.label_list(
+                doc = "The allowed dependency targets.",
+            ),
+            "allowed_prefixes": attr.string_list(
+                doc = "Any packages beginning with these prefixes are allowed.",
+            ),
+            "denied_prefixes": attr.string_list(
+                doc = "Packages beginning with these prefixes are not allowed, " +
+                      "even if covered by allowed_prefixes. Targets listed in " +
+                      "allowed are still allowed.",
+            ),
+            "definitely_not_allowed_prefixes": attr.string_list(
+                doc = "Packages beginning with these prefixes must not be " +
+                      "covered by allowed or allowed_prefixes. Makes " +
+                      "'never add these' possible to be defined explicitly in " +
+                      "the BUILD file.",
+            ),
+        },
+        analysis_test = True,
+    )
+
+deps_test = deps_test_rule()
