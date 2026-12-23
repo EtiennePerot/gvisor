@@ -83,6 +83,29 @@ TEST(NetdeviceTest, Loopback) {
   EXPECT_EQ(ifr.ifr_hwaddr.sa_data[5], 0);
 }
 
+TEST(NetdeviceTest, LoopbackIPv4Address) {
+  SKIP_IF(IsRunningWithHostinet());
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  struct ifreq ifr = {};
+  snprintf(ifr.ifr_name, IFNAMSIZ, "lo");
+
+  // Open MPI reuses the same ifreq for the interface index and address.
+  ASSERT_THAT(ioctl(sock.get(), SIOCGIFINDEX, &ifr), SyscallSucceeds());
+  ASSERT_THAT(ioctl(sock.get(), SIOCGIFADDR, &ifr), SyscallSucceeds());
+  EXPECT_EQ(ifr.ifr_addr.sa_family, AF_INET);
+
+  // Only the sockaddr_in is overwritten. The rest of the union is unchanged.
+  memset(&ifr.ifr_ifru, 0xa5, sizeof(ifr.ifr_ifru));
+  struct ifreq expected = ifr;
+  struct sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  memcpy(&expected.ifr_addr, &addr, sizeof(addr));
+  ASSERT_THAT(ioctl(sock.get(), SIOCGIFADDR, &ifr), SyscallSucceeds());
+  EXPECT_EQ(memcmp(&ifr, &expected, sizeof(ifr)), 0);
+}
+
 TEST(NetdeviceTest, Netmask) {
   // We need an interface index to identify the loopback device.
   FileDescriptor sock =
@@ -252,10 +275,25 @@ TEST(NetdeviceTest, SetInterfaceFlagsDownUp) {
 
   FileDescriptor sock =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+
+  // A failed address query leaves the entire ifreq unchanged.
+  auto expect_address_error = [&](const char* name, int error) {
+    struct ifreq req = {};
+    snprintf(req.ifr_name, IFNAMSIZ, "%s", name);
+    memset(&req.ifr_ifru, 0xa5, sizeof(req.ifr_ifru));
+    const struct ifreq original = req;
+    EXPECT_THAT(ioctl(sock.get(), SIOCGIFADDR, &req),
+                SyscallFailsWithErrno(error))
+        << name;
+    EXPECT_EQ(memcmp(&req, &original, sizeof(req)), 0) << name;
+  };
+
+  // A new network namespace has only lo, which starts down without IPv4.
+  expect_address_error("lo", EADDRNOTAVAIL);
+  expect_address_error("nodev0", ENODEV);
+
   struct ifreq ifr = {};
   snprintf(ifr.ifr_name, IFNAMSIZ, "lo");
-
-  // A new network namespace's loopback starts down.
   ASSERT_THAT(ioctl(sock.get(), SIOCGIFFLAGS, &ifr), SyscallSucceeds());
   EXPECT_EQ(ifr.ifr_flags & IFF_UP, 0);
 
