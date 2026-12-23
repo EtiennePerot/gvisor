@@ -15,13 +15,16 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/capability.h>
+#include <linux/prctl.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -32,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <ostream>
 #include <string>
@@ -52,6 +56,7 @@
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
@@ -924,6 +929,278 @@ TEST(ProcSysNetPortRange, CanReadAndWrite) {
   ASSERT_TRUE(absl::SimpleAtoi(range.front(), &min));
   ASSERT_TRUE(absl::SimpleAtoi(range.back(), &max));
   EXPECT_EQ(min + kSize, max);
+}
+
+// kNobody is the user and group that a test changes to if it runs as root, so
+// that root of a user namespace that it creates is not root outside of it.
+constexpr uid_t kNobody = 65534;
+
+// kSkipStatus is the exit status of a child process that cannot set up a test.
+constexpr int kSkipStatus = 77;
+
+// IsSkipStatus returns true if status is the wait status of a child process
+// that exited with kSkipStatus. In gVisor, the setup must always work.
+bool IsSkipStatus(int status) {
+  return !IsRunningOnGvisor() && WIFEXITED(status) &&
+         WEXITSTATUS(status) == kSkipStatus;
+}
+
+// WriteOnce writes data to the file at path, and returns true on success. It
+// is async-signal-safe.
+bool WriteOnce(const char* path, absl::string_view data) {
+  const int fd = open(path, O_WRONLY);
+  if (fd < 0) {
+    return false;
+  }
+  const bool ok =
+      write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size());
+  return close(fd) == 0 && ok;
+}
+
+// InMappedUserNamespace calls fn in a forked child that is root of a new user
+// namespace, and that has also created a new network namespace if new_netns is
+// true. If the test runs as root, the child first tries to change to an
+// unprivileged user, so that root of the new user namespace is not root
+// outside of it. The child exits with kSkipStatus if it cannot create the
+// namespaces, if it cannot change the user and unprivileged_root is true, or
+// if it changes the group but not the user. Returns the wait status of the
+// child.
+//
+// fn must be async-signal-safe.
+PosixErrorOr<int> InMappedUserNamespace(bool new_netns, bool unprivileged_root,
+                                        const std::function<void()>& fn) {
+  const bool is_root = getuid() == 0;
+  const std::string own_uid_map = absl::StrFormat("0 %d 1", getuid());
+  const std::string own_gid_map = absl::StrFormat("0 %d 1", getgid());
+  const std::string nobody_map = absl::StrFormat("0 %d 1", kNobody);
+  return InForkedProcess([&] {
+    bool dropped_root = false;
+    if (is_root) {
+      if (setgroups(0, nullptr) == 0 &&
+          setresgid(kNobody, kNobody, kNobody) == 0) {
+        if (setresuid(kNobody, kNobody, kNobody) != 0) {
+          _exit(kSkipStatus);
+        }
+        // Changing the user makes the process non-dumpable, which makes its
+        // /proc/self/{uid,gid}_map belong to root.
+        TEST_PCHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+        dropped_root = true;
+      } else if (unprivileged_root) {
+        _exit(kSkipStatus);
+      }
+    }
+    if (unshare(CLONE_NEWUSER | (new_netns ? CLONE_NEWNET : 0)) != 0 ||
+        !WriteOnce("/proc/self/uid_map",
+                   dropped_root ? nobody_map : own_uid_map)) {
+      _exit(kSkipStatus);
+    }
+    // Linux refuses to write gid_map while setgroups is allowed.
+    WriteOnce("/proc/self/setgroups", "deny");
+    if (!WriteOnce("/proc/self/gid_map",
+                   dropped_root ? nobody_map : own_gid_map)) {
+      _exit(kSkipStatus);
+    }
+    fn();
+  });
+}
+
+// SameSysctlValue returns true if got is want followed by a newline, where any
+// space or tab in got matches any space or tab in want. It is
+// async-signal-safe.
+bool SameSysctlValue(absl::string_view got, absl::string_view want) {
+  if (got.size() != want.size() + 1 || got.back() != '\n') {
+    return false;
+  }
+  auto is_blank = [](char c) { return c == ' ' || c == '\t'; };
+  for (size_t i = 0; i < want.size(); i++) {
+    if (got[i] != want[i] && !(is_blank(got[i]) && is_blank(want[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ReadSysctl reads the file at fd into buf, and returns what it read. It is
+// async-signal-safe.
+absl::string_view ReadSysctl(int fd, char* buf, size_t size) {
+  const ssize_t n = pread(fd, buf, size, 0);
+  TEST_PCHECK(n >= 0);
+  return absl::string_view(buf, n);
+}
+
+// WriteSysctl writes value to the file at fd, and checks that the file reads
+// it back. It is async-signal-safe.
+void WriteSysctl(int fd, const char* value) {
+  const size_t len = strlen(value);
+  TEST_PCHECK(pwrite(fd, value, len, 0) == static_cast<ssize_t>(len));
+  char buf[64];
+  TEST_CHECK(SameSysctlValue(ReadSysctl(fd, buf, sizeof(buf)), value));
+}
+
+struct NetnsSysctl {
+  const char* path;
+  // Two valid values that differ.
+  const char* values[2];
+};
+
+class ProcSysNetNamespaceTest : public ::testing::TestWithParam<NetnsSysctl> {};
+
+// Root of a user namespace that owns a network namespace can write the
+// sysctls of that network namespace. The writes do not change the sysctl in
+// other network namespaces.
+TEST_P(ProcSysNetNamespaceTest, WritableByOwner) {
+  // A restore gives network namespaces other than the root one new stacks.
+  const DisableSave ds;
+  const NetnsSysctl sysctl = GetParam();
+  SKIP_IF(access(sysctl.path, F_OK) != 0);
+  const std::string before =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents(sysctl.path));
+  // The last value written differs from the value in the network namespace
+  // of the test, so a write that reaches that namespace changes it.
+  const bool same = SameSysctlValue(before, sysctl.values[0]);
+  const char* first = same ? sysctl.values[0] : sysctl.values[1];
+  const char* last = same ? sysctl.values[1] : sysctl.values[0];
+
+  const int status = ASSERT_NO_ERRNO_AND_VALUE(InMappedUserNamespace(
+      /*new_netns=*/true, /*unprivileged_root=*/false, [&] {
+        const int fd = open(sysctl.path, O_RDWR);
+        TEST_PCHECK(fd >= 0);
+        // Each value changes the value in the new
+        // network namespace at least once.
+        WriteSysctl(fd, first);
+        WriteSysctl(fd, last);
+        TEST_PCHECK(close(fd) == 0);
+      }));
+  if (IsSkipStatus(status)) {
+    GTEST_SKIP() << "cannot create a user namespace";
+  }
+  EXPECT_EQ(status, 0);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(sysctl.path)), before);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PerNetworkNamespace, ProcSysNetNamespaceTest,
+    ::testing::Values(
+        NetnsSysctl{kIpForward, {"0", "1"}},
+        NetnsSysctl{"/proc/sys/net/ipv6/conf/all/forwarding", {"0", "1"}},
+        NetnsSysctl{kIPv6KeepAddrOnDown, {"0", "1"}},
+        NetnsSysctl{"/proc/sys/net/ipv4/conf/all/route_localnet", {"0", "1"}},
+        NetnsSysctl{"/proc/sys/net/ipv4/conf/default/route_localnet",
+                    {"0", "1"}},
+        NetnsSysctl{kRangeFile, {"40000 50000", "40001 50001"}},
+        NetnsSysctl{"/proc/sys/net/ipv4/tcp_recovery", {"0", "1"}},
+        NetnsSysctl{"/proc/sys/net/ipv4/tcp_rmem",
+                    {"4096\t65536\t1048576", "4096\t65537\t1048576"}},
+        NetnsSysctl{"/proc/sys/net/ipv4/tcp_sack", {"0", "1"}},
+        NetnsSysctl{"/proc/sys/net/ipv4/tcp_wmem",
+                    {"4096\t32768\t1048576", "4096\t32769\t1048576"}}));
+
+// An open sysctl file keeps referring to the network namespace that it was
+// opened in.
+TEST(ProcSysNetNamespace, OpenFileKeepsNetworkNamespace) {
+  const DisableSave ds;
+  const int status = ASSERT_NO_ERRNO_AND_VALUE(InMappedUserNamespace(
+      /*new_netns=*/true, /*unprivileged_root=*/false, [] {
+        // On Linux, an open sysctl file does not keep its network namespace
+        // alive, but the namespace file does.
+        const int ns_fd = open("/proc/self/ns/net", O_RDONLY);
+        TEST_PCHECK(ns_fd >= 0);
+        const int old_fd = open(kIpForward, O_RDWR);
+        TEST_PCHECK(old_fd >= 0);
+        TEST_PCHECK(unshare(CLONE_NEWNET) == 0);
+        const int new_fd = open(kIpForward, O_RDONLY);
+        TEST_PCHECK(new_fd >= 0);
+
+        char buf[8];
+        const bool enabled =
+            SameSysctlValue(ReadSysctl(new_fd, buf, sizeof(buf)), "1");
+        WriteSysctl(old_fd, enabled ? "0" : "1");
+        TEST_CHECK(SameSysctlValue(ReadSysctl(new_fd, buf, sizeof(buf)),
+                                   enabled ? "1" : "0"));
+        TEST_PCHECK(close(new_fd) == 0);
+        TEST_PCHECK(close(old_fd) == 0);
+        TEST_PCHECK(close(ns_fd) == 0);
+      }));
+  if (IsSkipStatus(status)) {
+    GTEST_SKIP() << "cannot create a user namespace";
+  }
+  EXPECT_EQ(status, 0);
+}
+
+// Root of a user namespace cannot write the sysctls of a network namespace
+// that another user namespace owns.
+TEST(ProcSysNetNamespace, NotWritableByOtherUserNamespace) {
+  const int status = ASSERT_NO_ERRNO_AND_VALUE(InMappedUserNamespace(
+      /*new_netns=*/false, /*unprivileged_root=*/true, [] {
+        TEST_CHECK(open(kIpForward, O_WRONLY) < 0);
+        TEST_PCHECK(errno == EACCES);
+      }));
+  if (IsSkipStatus(status)) {
+    GTEST_SKIP() << "cannot create a user namespace with an unprivileged root";
+  }
+  EXPECT_EQ(status, 0);
+}
+
+// Root of a user namespace whose root is not root outside of it cannot open
+// the sysctls of a network namespace that the user namespace owns for writing
+// without CAP_NET_ADMIN.
+TEST(ProcSysNetNamespace, NotWritableWithoutCapNetAdmin) {
+  const int status = ASSERT_NO_ERRNO_AND_VALUE(InMappedUserNamespace(
+      /*new_netns=*/true, /*unprivileged_root=*/true, [] {
+        TEST_CHECK(SetCapability(CAP_NET_ADMIN, false).ok());
+        TEST_CHECK(open(kIpForward, O_WRONLY) < 0);
+        TEST_PCHECK(errno == EACCES);
+      }));
+  if (IsSkipStatus(status)) {
+    GTEST_SKIP() << "cannot create a user namespace with an unprivileged root";
+  }
+  EXPECT_EQ(status, 0);
+}
+
+// A user that is not root can write the sysctls of a network namespace if it
+// has CAP_NET_ADMIN in the user namespace that owns the network namespace.
+// Each write checks the current capabilities of the writer.
+TEST(ProcSysNetNamespace, WritableWithCapNetAdmin) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const DisableSave ds;
+  const std::string before = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kIpForward));
+
+  const int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    // A new network namespace keeps the network namespace of the test
+    // unchanged.
+    TEST_PCHECK(unshare(CLONE_NEWNET) == 0);
+    TEST_PCHECK(prctl(PR_SET_KEEPCAPS, 1) == 0);
+    if (setgroups(0, nullptr) != 0 ||
+        setresgid(kNobody, kNobody, kNobody) != 0 ||
+        setresuid(kNobody, kNobody, kNobody) != 0) {
+      _exit(kSkipStatus);
+    }
+
+    // setresuid() clears the effective capabilities.
+    TEST_CHECK(SetCapability(CAP_NET_ADMIN, true).ok());
+    const int fd = open(kIpForward, O_RDWR);
+    TEST_PCHECK(fd >= 0);
+    char buf[8];
+    const bool enabled = SameSysctlValue(ReadSysctl(fd, buf, sizeof(buf)), "1");
+    WriteSysctl(fd, enabled ? "0" : "1");
+
+    TEST_CHECK(SetCapability(CAP_NET_ADMIN, false).ok());
+    TEST_CHECK(pwrite(fd, enabled ? "1" : "0", 1, 0) < 0);
+    TEST_PCHECK(errno == EPERM);
+    TEST_CHECK(
+        SameSysctlValue(ReadSysctl(fd, buf, sizeof(buf)), enabled ? "0" : "1"));
+    TEST_PCHECK(close(fd) == 0);
+    TEST_CHECK(open(kIpForward, O_WRONLY) < 0);
+    TEST_PCHECK(errno == EACCES);
+  }));
+  if (IsSkipStatus(status)) {
+    GTEST_SKIP() << "cannot change to an unprivileged user";
+  }
+  EXPECT_EQ(status, 0);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kIpForward)), before);
 }
 
 }  // namespace

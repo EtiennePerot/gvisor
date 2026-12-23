@@ -26,7 +26,11 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -152,6 +156,70 @@ func TestRejectedForwardingWrite(t *testing.T) {
 	}
 	if got := buf.String(); got != "0\n" {
 		t.Errorf("Generate() = %q, want %q", got, "0\n")
+	}
+}
+
+// TestNetnsSysctlData checks the value that each netnsSysctlData reads and
+// writes, and that it fails with ENOENT in a network namespace without a
+// stack.
+func TestNetnsSysctlData(t *testing.T) {
+	ctx := contexttest.Context(t)
+	stack := inet.NewTestStack()
+	netns := inet.NewRootNamespace(stack, nil, auth.NewRootUserNamespace())
+	for _, tc := range []struct {
+		sysctl netnsSysctl
+		want   func(file *netnsSysctlFile) vfs.WritableDynamicBytesSource
+	}{
+		{ipv4ForwardingSysctl, func(*netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}
+		}},
+		{ipv6ForwardingSysctl, func(*netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &ipForwarding{stack: stack, protocol: ipv6.ProtocolNumber}
+		}},
+		{ipv6KeepAddrOnDownSysctl, func(*netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &ipv6KeepAddrOnDown{stack: stack}
+		}},
+		{portRangeSysctl, func(*netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &portRange{stack: stack}
+		}},
+		{routeLocalnetSysctl, func(*netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &routeLocalnetData{stack: stack}
+		}},
+		{tcpRecoverySysctl, func(*netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &tcpRecoveryData{stack: stack}
+		}},
+		{tcpRMemSysctl, func(file *netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &tcpMemData{stack: stack, dir: tcpRMem, file: file}
+		}},
+		{tcpSackSysctl, func(*netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &tcpSackData{stack: stack}
+		}},
+		{tcpWMemSysctl, func(file *netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &tcpMemData{stack: stack, dir: tcpWMem, file: file}
+		}},
+	} {
+		file := &netnsSysctlFile{sysctl: tc.sysctl}
+		d := &netnsSysctlData{netns: netns, file: file}
+		got, err := d.value()
+		if err != nil {
+			t.Errorf("sysctl %v: value() failed: %v", tc.sysctl, err)
+			continue
+		}
+		if want := tc.want(file); !reflect.DeepEqual(got, want) {
+			t.Errorf("sysctl %v: value() = %#v, want %#v", tc.sysctl, got, want)
+		}
+	}
+
+	d := &netnsSysctlData{
+		netns: inet.NewRootNamespace(nil, nil, auth.NewRootUserNamespace()),
+		file:  &netnsSysctlFile{sysctl: tcpSackSysctl},
+	}
+	var buf bytes.Buffer
+	if err := d.Generate(ctx, &buf); err != linuxerr.ENOENT {
+		t.Errorf("Generate() without a stack = %v, want %v", err, linuxerr.ENOENT)
+	}
+	if n, err := d.Write(ctx, nil, usermem.BytesIOSequence([]byte("1")), 0); n != 0 || err != linuxerr.ENOENT {
+		t.Errorf("Write() without a stack = (%d, %v), want (0, %v)", n, err, linuxerr.ENOENT)
 	}
 }
 

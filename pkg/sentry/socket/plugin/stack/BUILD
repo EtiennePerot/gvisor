@@ -54,7 +54,14 @@ go_test(
     srcs = [
         "socket_noplugin_test.go",
         "socket_test.go",
+        "stack_test.go",
     ],
     embed = [":stack"],
-    deps = ["//pkg/waiter"],
+    deps = [
+        "//pkg/errors/linuxerr",
+        "//pkg/sentry/inet",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/network/ipv6",
+        "//pkg/waiter",
+    ],
 )
