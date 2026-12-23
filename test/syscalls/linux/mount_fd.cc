@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -26,12 +27,16 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
@@ -40,6 +45,7 @@
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -78,6 +84,14 @@
 #define MOUNT_ATTR_NODIRATIME 0x00000080
 #endif
 
+#ifndef MOUNT_ATTR_IDMAP
+#define MOUNT_ATTR_IDMAP 0x00100000
+#endif
+
+#ifndef MOUNT_ATTR_NOSYMFOLLOW
+#define MOUNT_ATTR_NOSYMFOLLOW 0x00200000
+#endif
+
 #ifndef MOVE_MOUNT_F_SYMLINKS
 #define MOVE_MOUNT_F_SYMLINKS 0x00000001
 #define MOVE_MOUNT_F_AUTOMOUNTS 0x00000002
@@ -96,6 +110,19 @@
 #endif
 #ifndef ST_NOEXEC
 #define ST_NOEXEC 0x8
+#endif
+#ifndef ST_NOSUID
+#define ST_NOSUID 0x2
+#endif
+#ifndef ST_NOATIME
+#define ST_NOATIME 0x400
+#endif
+#ifndef ST_RELATIME
+#define ST_RELATIME 0x1000
+#endif
+
+#ifndef SYS_mount_setattr
+#define SYS_mount_setattr 442
 #endif
 
 #ifndef SYS_fsopen
@@ -1295,6 +1322,919 @@ TEST(MoveMountTest, MoveMountDirOntoFileFails) {
   EXPECT_THAT(move_mount(treefd, "", AT_FDCWD, dst.path().c_str(),
                          MOVE_MOUNT_F_EMPTY_PATH),
               SyscallFailsWithErrno(EINVAL));
+}
+
+// mount_setattr(2) tests
+
+// MountAttr is struct mount_attr.
+struct MountAttr {
+  uint64_t attr_set;
+  uint64_t attr_clr;
+  uint64_t propagation;
+  uint64_t userns_fd;
+};
+
+int MountSetattr(int dirfd, const std::string& path, unsigned int flags,
+                 uint64_t attr_set, uint64_t attr_clr,
+                 uint64_t propagation = 0) {
+  MountAttr attr = {attr_set, attr_clr, propagation, 0};
+  return syscall(SYS_mount_setattr, dirfd, path.c_str(), flags, &attr,
+                 sizeof(attr));
+}
+
+// The statfs(2) flags that mount_setattr(2) can change.
+constexpr int kMountAttrStatfsFlags =
+    ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC | ST_NOATIME;
+
+// FdMountFlags returns the kMountAttrStatfsFlags of the mount of fd.
+PosixErrorOr<int> FdMountFlags(int fd) {
+  struct statfs st;
+  if (fstatfs(fd, &st) < 0) {
+    return PosixError(errno, "fstatfs");
+  }
+  return static_cast<int>(st.f_flags & kMountAttrStatfsFlags);
+}
+
+// MountFlags returns the kMountAttrStatfsFlags of the mount at path.
+PosixErrorOr<int> MountFlags(const std::string& path) {
+  struct statfs st;
+  if (statfs(path.c_str(), &st) < 0) {
+    return PosixError(errno, "statfs");
+  }
+  return static_cast<int>(st.f_flags & kMountAttrStatfsFlags);
+}
+
+// HasRelatime returns whether statfs(2) reports ST_RELATIME for the mount at
+// path. ST_RELATIME is not in kMountAttrStatfsFlags, because new mounts have it
+// only on Linux.
+PosixErrorOr<bool> HasRelatime(const std::string& path) {
+  struct statfs st;
+  if (statfs(path.c_str(), &st) < 0) {
+    return PosixError(errno, "statfs");
+  }
+  return (st.f_flags & ST_RELATIME) != 0;
+}
+
+// Propagation returns the mountinfo optional fields of the mount at path.
+PosixErrorOr<MountOptional> Propagation(const std::string& path) {
+  ASSIGN_OR_RETURN_ERRNO(auto optionals, MountOptionals());
+  if (optionals[path].empty()) {
+    return PosixError(ENOENT, absl::StrCat(path, " is not in mountinfo"));
+  }
+  return optionals[path].back();
+}
+
+// IsShared returns true if the mount at path is in a shared peer group.
+PosixErrorOr<bool> IsShared(const std::string& path) {
+  ASSIGN_OR_RETURN_ERRNO(MountOptional opt, Propagation(path));
+  return opt.shared != 0;
+}
+
+TEST(MountSetattrTest, MountSetattrInvalidArguments) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const MountAttr ro = {MOUNT_ATTR_RDONLY, 0, 0, 0};
+  const MountAttr zero = {};
+  const char* path = dir.path().c_str();
+
+  EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, path, 0x1, &ro, sizeof(ro)),
+              SyscallFailsWithErrno(EINVAL));
+  // Flags are checked even if the call changes nothing.
+  EXPECT_THAT(
+      syscall(SYS_mount_setattr, AT_FDCWD, path, 0x1, &zero, sizeof(zero)),
+      SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, path, 0, &ro, 24),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, path, 0, &ro, kPageSize + 1),
+              SyscallFailsWithErrno(E2BIG));
+  EXPECT_THAT(
+      syscall(SYS_mount_setattr, AT_FDCWD, path, 0, nullptr, sizeof(ro)),
+      SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, nullptr, 0, &ro, sizeof(ro)),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountSetattrTest, MountSetattrLargerStruct) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  std::vector<char> buf(kPageSize);
+
+  // Bytes after struct mount_attr must be zero, even if the call changes
+  // nothing.
+  buf[sizeof(MountAttr) + 8] = 1;
+  EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, dir.path().c_str(), 0,
+                      buf.data(), sizeof(MountAttr) + 16),
+              SyscallFailsWithErrno(E2BIG));
+  const MountAttr ro = {MOUNT_ATTR_RDONLY, 0, 0, 0};
+  memcpy(buf.data(), &ro, sizeof(ro));
+  EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, dir.path().c_str(), 0,
+                      buf.data(), sizeof(MountAttr) + 16),
+              SyscallFailsWithErrno(E2BIG));
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+
+  buf[sizeof(MountAttr) + 8] = 0;
+  EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, dir.path().c_str(), 0,
+                      buf.data(), buf.size()),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_RDONLY));
+}
+
+TEST(MountSetattrTest, MountSetattrInvalidAttrs) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  // The attributes are checked before the path is resolved.
+  const std::string path = NewTempAbsPath();
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 1 << 22, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 0, 1 << 22),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 1ULL << 40, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 0, 0, MS_REC),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 0, 0, MS_SHARED | MS_PRIVATE),
+              SyscallFailsWithErrno(EINVAL));
+  // An atime mode can only be set if attr_clr contains all of
+  // MOUNT_ATTR__ATIME.
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 0, MOUNT_ATTR_NOATIME),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_NOATIME, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 0x30, MOUNT_ATTR__ATIME),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 0x40, MOUNT_ATTR__ATIME),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 0, MOUNT_ATTR_IDMAP),
+              SyscallFailsWithErrno(EINVAL));
+  const MountAttr idmap = {MOUNT_ATTR_IDMAP, 0, 0, static_cast<uint64_t>(-1)};
+  EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, path.c_str(), 0, &idmap,
+                      sizeof(idmap)),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(MountSetattrTest, MountSetattrNoChangeSkipsPathResolution) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const MountAttr zero = {};
+  EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD,
+                      reinterpret_cast<const char*>(8), 0, &zero, sizeof(zero)),
+              SyscallSucceeds());
+  EXPECT_THAT(MountSetattr(AT_FDCWD, NewTempAbsPath(), 0, 0, 0),
+              SyscallSucceeds());
+  EXPECT_THAT(MountSetattr(AT_FDCWD, GetAbsoluteTestTmpdir(), 0, 0, 0),
+              SyscallSucceeds());
+  EXPECT_THAT(MountSetattr(-1, "relative", 0, 0, 0), SyscallSucceeds());
+}
+
+TEST(MountSetattrTest, MountSetattrRequiresCapSysAdmin) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string path = dir.path();
+
+  // Drop privileges in another thread to verify the CAP_SYS_ADMIN check.
+  ScopedThread unprivileged([&]() {
+    EXPECT_NO_ERRNO(SetCapability(CAP_SYS_ADMIN, false));
+    EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_RDONLY, 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 0, 0),
+                SyscallFailsWithErrno(EPERM));
+    // The capability is checked before the attributes.
+    EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0, 1 << 22, 0),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(
+        syscall(SYS_mount_setattr, AT_FDCWD, path.c_str(), 0, nullptr, 32),
+        SyscallFailsWithErrno(EPERM));
+    // Flags and size are checked before the capability.
+    EXPECT_THAT(MountSetattr(AT_FDCWD, path, 0x1, MOUNT_ATTR_RDONLY, 0),
+                SyscallFailsWithErrno(EINVAL));
+    const MountAttr ro = {MOUNT_ATTR_RDONLY, 0, 0, 0};
+    EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, path.c_str(), 0, &ro, 0),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, path.c_str(), 0, &ro,
+                        kPageSize + 1),
+                SyscallFailsWithErrno(E2BIG));
+  });
+  unprivileged.Join();
+
+  // CAP_SYS_ADMIN is needed in the user namespace that owns the mount
+  // namespace.
+  EXPECT_THAT(InForkedProcess([&] {
+                TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER));
+                TEST_CHECK_ERRNO(
+                    MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_RDONLY, 0),
+                    EPERM);
+              }),
+              IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(MountFlags(path), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountSetattrTest, MountSetattrNotMountpoint) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string subdir = JoinPath(dir.path(), "subdir");
+  ASSERT_THAT(mkdir(subdir.c_str(), 0755), SyscallSucceeds());
+  const std::string file = JoinPath(dir.path(), "file");
+  ASSERT_NO_ERRNO(CreateWithContents(file, ""));
+
+  EXPECT_THAT(MountSetattr(AT_FDCWD, subdir, 0, MOUNT_ATTR_RDONLY, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(
+      MountSetattr(AT_FDCWD, subdir, AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0),
+      SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, file, 0, MOUNT_ATTR_RDONLY, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, JoinPath(dir.path(), "missing"), 0,
+                           MOUNT_ATTR_RDONLY, 0),
+              SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(MountSetattr(-1, "relative", 0, MOUNT_ATTR_RDONLY, 0),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+
+  // A file descriptor of a directory refers to the directory even after a
+  // mount covers it.
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(subdir, O_PATH));
+  auto const sub_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", subdir, kTmpfs, 0, "", MNT_DETACH));
+  EXPECT_THAT(MountSetattr(fd.get(), "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountFlags(subdir), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  // The path resolves to the mount.
+  EXPECT_THAT(MountSetattr(AT_FDCWD, subdir, 0, MOUNT_ATTR_RDONLY, 0),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(subdir), IsPosixErrorOkAndHolds(ST_RDONLY));
+}
+
+TEST(MountSetattrTest, MountSetattrCoveredMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const lower_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const FileDescriptor lower_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_PATH));
+  auto const upper_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+
+  // A file descriptor of a mount root refers to that mount, even after
+  // another mount covers it.
+  ASSERT_THAT(
+      MountSetattr(lower_fd.get(), "", AT_EMPTY_PATH, MOUNT_ATTR_NOEXEC, 0),
+      SyscallSucceeds());
+  EXPECT_THAT(FdMountFlags(lower_fd.get()), IsPosixErrorOkAndHolds(ST_NOEXEC));
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountSetattrTest, MountSetattrSetAndClearFlags) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string file = JoinPath(dir.path(), "file");
+
+  ASSERT_THAT(
+      MountSetattr(AT_FDCWD, dir.path(), AT_NO_AUTOMOUNT, MOUNT_ATTR_RDONLY, 0),
+      SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_RDONLY));
+  EXPECT_THAT(open(file.c_str(), O_CREAT | O_WRONLY, 0644),
+              SyscallFailsWithErrno(EROFS));
+
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, 0, MOUNT_ATTR_RDONLY),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_NO_ERRNO(CreateWithContents(file, ""));
+
+  ASSERT_THAT(
+      MountSetattr(AT_FDCWD, dir.path(), 0,
+                   MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC, 0),
+      SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()),
+              IsPosixErrorOkAndHolds(ST_NOSUID | ST_NODEV | ST_NOEXEC));
+
+  // Flags that are not in attr_clr are kept.
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, 0, MOUNT_ATTR_NODEV),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()),
+              IsPosixErrorOkAndHolds(ST_NOSUID | ST_NOEXEC));
+
+  // A flag in both attr_set and attr_clr is set.
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_RDONLY,
+                           MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()),
+              IsPosixErrorOkAndHolds(ST_RDONLY | ST_NOEXEC));
+
+  // attr_clr can contain flags that the mount does not have.
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, 0,
+                           MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOEXEC |
+                               MOUNT_ATTR_NODIRATIME | MOUNT_ATTR_NOSYMFOLLOW),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+
+  // userns_fd is ignored without MOUNT_ATTR_IDMAP.
+  const MountAttr ro = {MOUNT_ATTR_RDONLY, 0, 0, 5};
+  ASSERT_THAT(syscall(SYS_mount_setattr, AT_FDCWD, dir.path().c_str(), 0, &ro,
+                      sizeof(ro)),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_RDONLY));
+}
+
+TEST(MountSetattrTest, MountSetattrAtime) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_NOATIME,
+                           MOUNT_ATTR__ATIME),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_NOATIME));
+
+  // The atime mode is kept if attr_clr does not contain MOUNT_ATTR__ATIME.
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_NOEXEC, 0),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()),
+              IsPosixErrorOkAndHolds(ST_NOATIME | ST_NOEXEC));
+
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_STRICTATIME,
+                           MOUNT_ATTR__ATIME | MOUNT_ATTR_NOEXEC),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(HasRelatime(dir.path()), IsPosixErrorOkAndHolds(false));
+
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_NOATIME,
+                           MOUNT_ATTR__ATIME),
+              SyscallSucceeds());
+  if (IsRunningOnGvisor()) {
+    // gVisor does not support relatime, so the mount does not change.
+    EXPECT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_RELATIME,
+                             MOUNT_ATTR__ATIME),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0,
+                             MOUNT_ATTR_RDONLY | MOUNT_ATTR_RELATIME,
+                             MOUNT_ATTR__ATIME),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_NOATIME));
+    return;
+  }
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_RELATIME,
+                           MOUNT_ATTR__ATIME),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(HasRelatime(dir.path()), IsPosixErrorOkAndHolds(true));
+}
+
+TEST(MountSetattrTest, MountSetattrReadOnlyWithWriterFails) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string file = JoinPath(dir.path(), "file");
+
+  {
+    const FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(file, O_CREAT | O_WRONLY, 0644));
+    // No flag changes if the mount cannot become read-only.
+    EXPECT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0,
+                             MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOEXEC, 0),
+                SyscallFailsWithErrno(EBUSY));
+    EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  }
+
+  // A file that is open for reading does not prevent it.
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(file, O_RDONLY));
+  EXPECT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_RDONLY, 0),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_RDONLY));
+  EXPECT_THAT(open(file.c_str(), O_WRONLY), SyscallFailsWithErrno(EROFS));
+}
+
+TEST(MountSetattrTest, MountSetattrRecursive) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string sub = JoinPath(dir.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+  auto const sub_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", sub, kTmpfs, 0, "", MNT_DETACH));
+
+  // Without AT_RECURSIVE, mounts below the target do not change.
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, MOUNT_ATTR_RDONLY, 0),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_RDONLY));
+  EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(0));
+
+  ASSERT_THAT(
+      MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE, MOUNT_ATTR_NOEXEC, 0),
+      SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()),
+              IsPosixErrorOkAndHolds(ST_RDONLY | ST_NOEXEC));
+  EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(ST_NOEXEC));
+
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE, 0,
+                           MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOEXEC),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountSetattrTest, MountSetattrRecursiveWithWriterFailsForAllMounts) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  ASSERT_THAT(mount("", dir.path().c_str(), "", MS_PRIVATE, 0),
+              SyscallSucceeds());
+  const std::string ro_sub = JoinPath(dir.path(), "ro_sub");
+  ASSERT_THAT(mkdir(ro_sub.c_str(), 0755), SyscallSucceeds());
+  auto const ro_sub_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", ro_sub, kTmpfs, 0, "", MNT_DETACH));
+  ASSERT_THAT(MountSetattr(AT_FDCWD, ro_sub, 0, MOUNT_ATTR_RDONLY, 0),
+              SyscallSucceeds());
+  const std::string sub = JoinPath(dir.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+  auto const sub_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", sub, kTmpfs, 0, "", MNT_DETACH));
+
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(sub, "file"), O_CREAT | O_WRONLY, 0644));
+  // Neither the flags nor the propagation type change.
+  EXPECT_THAT(MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE,
+                           MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID, 0, MS_SHARED),
+              SyscallFailsWithErrno(EBUSY));
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(MountFlags(ro_sub), IsPosixErrorOkAndHolds(ST_RDONLY));
+  EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(IsShared(dir.path()), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(IsShared(ro_sub), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(IsShared(sub), IsPosixErrorOkAndHolds(false));
+  EXPECT_NO_ERRNO(CreateWithContents(JoinPath(dir.path(), "file"), ""));
+}
+
+TEST(MountSetattrTest, MountSetattrFailedRecursiveReadOnlyDoesNotFailWriters) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string sub = JoinPath(dir.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+  auto const sub_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", sub, kTmpfs, 0, "", MNT_DETACH));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(sub, "file"), O_CREAT | O_WRONLY, 0644));
+
+  // Each recursive change fails with EBUSY: sub has a file open for writing,
+  // and the target may have a write in progress. Writes to the target must
+  // not fail with EROFS meanwhile. Both threads use dir_fd instead of paths,
+  // so that each change and each write takes less time.
+  const FileDescriptor dir_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_RDONLY | O_DIRECTORY));
+  DisableSave ds;  // Each expected EBUSY would otherwise request a save.
+  std::atomic<bool> started(false);
+  std::atomic<bool> done(false);
+  std::atomic<int> write_errno(0);
+  ScopedThread writer([&] {
+    while (!done.load() && write_errno.load() == 0) {
+      if (mkdirat(dir_fd.get(), "newdir", 0755) < 0 ||
+          unlinkat(dir_fd.get(), "newdir", AT_REMOVEDIR) < 0) {
+        write_errno.store(errno);
+      }
+      started.store(true);
+    }
+  });
+  while (!started.load()) {
+    sched_yield();
+  }
+  const absl::Time deadline = absl::Now() + absl::Seconds(2);
+  int changes = 0;
+  while (changes < 10000 && absl::Now() < deadline && write_errno.load() == 0 &&
+         !HasFailure()) {
+    EXPECT_THAT(MountSetattr(dir_fd.get(), "", AT_EMPTY_PATH | AT_RECURSIVE,
+                             MOUNT_ATTR_RDONLY, 0),
+                SyscallFailsWithErrno(EBUSY));
+    changes++;
+  }
+  done.store(true);
+  writer.Join();
+  ds.reset();
+  EXPECT_EQ(write_errno.load(), 0)
+      << strerror(write_errno.load()) << " after " << changes << " changes";
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(0));
+
+  // When both mounts are read-only, writes to them fail at once.
+  fd.reset();
+  ASSERT_THAT(
+      MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0),
+      SyscallSucceeds());
+  EXPECT_THAT(mkdirat(dir_fd.get(), "newdir", 0755),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(open(JoinPath(sub, "file").c_str(), O_WRONLY),
+              SyscallFailsWithErrno(EROFS));
+}
+
+TEST(MountSetattrTest, MountSetattrEmptyPathAndSymlinks) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_PATH));
+
+  EXPECT_THAT(MountSetattr(fd.get(), "", 0, MOUNT_ATTR_RDONLY, 0),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_THAT(MountSetattr(fd.get(), "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY, 0),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_RDONLY));
+
+  auto const link = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateSymlinkTo(GetAbsoluteTestTmpdir(), dir.path()));
+  ASSERT_THAT(MountSetattr(AT_FDCWD, link.path(), 0, 0, MOUNT_ATTR_RDONLY),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  // With AT_SYMLINK_NOFOLLOW, the target is the symlink, which is not a mount.
+  EXPECT_THAT(MountSetattr(AT_FDCWD, link.path(), AT_SYMLINK_NOFOLLOW,
+                           MOUNT_ATTR_RDONLY, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountSetattrTest, MountSetattrPropagation) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  ASSERT_THAT(mount("", dir.path().c_str(), "", MS_PRIVATE, 0),
+              SyscallSucceeds());
+  const std::string sub = JoinPath(dir.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+  auto const sub_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", sub, kTmpfs, 0, "", MNT_DETACH));
+
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, 0, 0, MS_SHARED),
+              SyscallSucceeds());
+  EXPECT_THAT(IsShared(dir.path()), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(IsShared(sub), IsPosixErrorOkAndHolds(false));
+
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), 0, 0, 0, MS_PRIVATE),
+              SyscallSucceeds());
+  EXPECT_THAT(IsShared(dir.path()), IsPosixErrorOkAndHolds(false));
+
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE, 0, 0, MS_SHARED),
+              SyscallSucceeds());
+  EXPECT_THAT(IsShared(dir.path()), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(IsShared(sub), IsPosixErrorOkAndHolds(true));
+
+  // A shared mount that has no peers and no master becomes private when made
+  // a slave.
+  ASSERT_THAT(MountSetattr(AT_FDCWD, sub, 0, 0, 0, MS_SLAVE),
+              SyscallSucceeds());
+  const MountOptional sub_opt = ASSERT_NO_ERRNO_AND_VALUE(Propagation(sub));
+  EXPECT_EQ(sub_opt.shared, 0);
+  EXPECT_EQ(sub_opt.master, 0);
+
+  ASSERT_THAT(MountSetattr(AT_FDCWD, dir.path(), AT_RECURSIVE,
+                           MOUNT_ATTR_RDONLY, 0, MS_PRIVATE),
+              SyscallSucceeds());
+  EXPECT_THAT(IsShared(dir.path()), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(IsShared(sub), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(ST_RDONLY));
+  EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(ST_RDONLY));
+}
+
+TEST(MountSetattrTest, MountSetattrDetachedTree) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string sub = JoinPath(dir.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+  auto const sub_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", sub, kTmpfs, 0, "", MNT_DETACH));
+
+  int treefd = open_tree(AT_FDCWD, dir.path().c_str(),
+                         OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
+  ASSERT_THAT(treefd, SyscallSucceeds());
+  const FileDescriptor tree(treefd);
+
+  ASSERT_THAT(MountSetattr(tree.get(), "", AT_EMPTY_PATH | AT_RECURSIVE,
+                           MOUNT_ATTR_RDONLY, 0, MS_PRIVATE),
+              SyscallSucceeds());
+  EXPECT_THAT(FdMountFlags(tree.get()), IsPosixErrorOkAndHolds(ST_RDONLY));
+  // The mounts that the tree was cloned from do not change.
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(0));
+
+  // Only the root of a detached tree can be the target.
+  const FileDescriptor tree_sub =
+      ASSERT_NO_ERRNO_AND_VALUE(OpenAt(tree.get(), "sub", O_PATH));
+  EXPECT_THAT(
+      MountSetattr(tree_sub.get(), "", AT_EMPTY_PATH, MOUNT_ATTR_NOEXEC, 0),
+      SyscallFailsWithErrno(EINVAL));
+
+  auto const dst = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(move_mount(tree.get(), "", AT_FDCWD, dst.path().c_str(),
+                         MOVE_MOUNT_F_EMPTY_PATH),
+              SyscallSucceeds());
+  auto const cleanup_dst =
+      Cleanup([&] { umount2(dst.path().c_str(), MNT_DETACH); });
+  const std::string dst_sub = JoinPath(dst.path(), "sub");
+  EXPECT_THAT(MountFlags(dst.path()), IsPosixErrorOkAndHolds(ST_RDONLY));
+  EXPECT_THAT(MountFlags(dst_sub), IsPosixErrorOkAndHolds(ST_RDONLY));
+
+  // The tree is now attached in this mount namespace.
+  ASSERT_THAT(MountSetattr(tree.get(), "", AT_EMPTY_PATH | AT_RECURSIVE, 0,
+                           MOUNT_ATTR_RDONLY),
+              SyscallSucceeds());
+  EXPECT_THAT(MountFlags(dst.path()), IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(MountFlags(dst_sub), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountSetattrTest, MountSetattrDetachedTreeOfSharedMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const base_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", base.path(), kTmpfs, 0, "", MNT_DETACH));
+  ASSERT_THAT(mount("", base.path().c_str(), "", MS_PRIVATE, 0),
+              SyscallSucceeds());
+  const std::string src = JoinPath(base.path(), "src");
+  const std::string dst = JoinPath(base.path(), "dst");
+  ASSERT_THAT(mkdir(src.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(dst.c_str(), 0755), SyscallSucceeds());
+  auto const src_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", src, kTmpfs, 0, "", MNT_DETACH));
+  ASSERT_THAT(mount("", src.c_str(), "", MS_SHARED, 0), SyscallSucceeds());
+  const std::string src_x = JoinPath(src, "x");
+  ASSERT_THAT(mkdir(src_x.c_str(), 0755), SyscallSucceeds());
+
+  // A clone of a shared mount is in the same peer group until it is made
+  // private.
+  int treefd = open_tree(AT_FDCWD, src.c_str(),
+                         OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
+  ASSERT_THAT(treefd, SyscallSucceeds());
+  const FileDescriptor tree(treefd);
+  ASSERT_THAT(MountSetattr(tree.get(), "", AT_EMPTY_PATH | AT_RECURSIVE,
+                           MOUNT_ATTR_RDONLY, 0, MS_PRIVATE),
+              SyscallSucceeds());
+  ASSERT_THAT(move_mount(tree.get(), "", AT_FDCWD, dst.c_str(),
+                         MOVE_MOUNT_F_EMPTY_PATH),
+              SyscallSucceeds());
+  auto const cleanup_dst = Cleanup([&] { umount2(dst.c_str(), MNT_DETACH); });
+  EXPECT_THAT(IsShared(src), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(IsShared(dst), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(MountFlags(dst), IsPosixErrorOkAndHolds(ST_RDONLY));
+
+  // A new mount below the source does not propagate to the private clone.
+  auto const x_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", src_x, kTmpfs, 0, "", MNT_DETACH));
+  auto const optionals = ASSERT_NO_ERRNO_AND_VALUE(MountOptionals());
+  EXPECT_FALSE(optionals.contains(JoinPath(dst, "x")));
+}
+
+TEST(MountSetattrTest, MountSetattrDetachedTreeOfDirectoryAndFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const std::string subdir = JoinPath(dir.path(), "subdir");
+  ASSERT_THAT(mkdir(subdir.c_str(), 0755), SyscallSucceeds());
+  const std::string file = JoinPath(dir.path(), "file");
+  // A writer of the source mount does not prevent the clone from becoming
+  // read-only.
+  const FileDescriptor writer =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file, O_CREAT | O_WRONLY, 0644));
+
+  for (const std::string& path : {subdir, file, dir.path()}) {
+    SCOPED_TRACE(path);
+    int treefd =
+        open_tree(AT_FDCWD, path.c_str(), OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+    ASSERT_THAT(treefd, SyscallSucceeds());
+    const FileDescriptor tree(treefd);
+    ASSERT_THAT(
+        MountSetattr(tree.get(), "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY, 0),
+        SyscallSucceeds());
+    EXPECT_THAT(FdMountFlags(tree.get()), IsPosixErrorOkAndHolds(ST_RDONLY));
+  }
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountSetattrTest, MountSetattrFsmount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  int fsfd = fsopen(kTmpfs, FSOPEN_CLOEXEC);
+  ASSERT_THAT(fsfd, SyscallSucceeds());
+  const FileDescriptor fs(fsfd);
+  ASSERT_THAT(fsconfig(fs.get(), FSCONFIG_CMD_CREATE, NULL, NULL, 0),
+              SyscallSucceeds());
+  int mntfd = fsmount(fs.get(), FSMOUNT_CLOEXEC, 0);
+  ASSERT_THAT(mntfd, SyscallSucceeds());
+  const FileDescriptor mnt(mntfd);
+
+  ASSERT_THAT(MountSetattr(mnt.get(), "", AT_EMPTY_PATH,
+                           MOUNT_ATTR_RDONLY | MOUNT_ATTR_NODEV, 0, MS_SHARED),
+              SyscallSucceeds());
+  EXPECT_THAT(FdMountFlags(mnt.get()),
+              IsPosixErrorOkAndHolds(ST_RDONLY | ST_NODEV));
+}
+
+TEST(MountSetattrTest, MountSetattrOtherMountNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_PATH));
+  int treefd = open_tree(AT_FDCWD, dir.path().c_str(),
+                         OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+  ASSERT_THAT(treefd, SyscallSucceeds());
+  const FileDescriptor tree(treefd);
+  const std::string path = dir.path();
+
+  EXPECT_THAT(
+      InForkedProcess([&] {
+        TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+        // fd refers to a mount in the previous mount namespace.
+        TEST_CHECK_ERRNO(
+            MountSetattr(fd.get(), "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY, 0),
+            EINVAL);
+        TEST_CHECK_ERRNO(
+            MountSetattr(fd.get(), "", AT_EMPTY_PATH, 0, 0, MS_SHARED), EINVAL);
+        // A call that changes nothing succeeds.
+        TEST_CHECK_SUCCESS(MountSetattr(fd.get(), "", AT_EMPTY_PATH, 0, 0));
+        // A detached tree can be changed from any mount namespace.
+        TEST_CHECK_SUCCESS(
+            MountSetattr(tree.get(), "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY, 0));
+        struct statfs st;
+        TEST_CHECK_SUCCESS(fstatfs(tree.get(), &st));
+        TEST_CHECK((st.f_flags & kMountAttrStatfsFlags) == ST_RDONLY);
+        // The copy of the mount in this namespace can be changed.
+        TEST_CHECK_SUCCESS(
+            MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_RDONLY, 0));
+        TEST_CHECK_SUCCESS(statfs(path.c_str(), &st));
+        TEST_CHECK((st.f_flags & kMountAttrStatfsFlags) == ST_RDONLY);
+      }),
+      IsPosixErrorOkAndHolds(0));
+  EXPECT_THAT(MountFlags(dir.path()), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountSetattrTest, MountSetattrUnmountedMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_PATH));
+  dir_mount.Release()();
+
+  EXPECT_THAT(MountSetattr(fd.get(), "", AT_EMPTY_PATH, MOUNT_ATTR_RDONLY, 0),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(MountSetattrTest, MountSetattrLockedFlags) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, MS_NOSUID | MS_NODEV, "", MNT_DETACH));
+  const std::string sub = JoinPath(dir.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0755), SyscallSucceeds());
+  auto const sub_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", sub, kTmpfs, 0, "", MNT_DETACH));
+  ASSERT_THAT(
+      MountSetattr(AT_FDCWD, sub, 0, MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOEXEC, 0),
+      SyscallSucceeds());
+  const std::string path = dir.path();
+  const std::string file = JoinPath(path, "file");
+  const bool gvisor = IsRunningOnGvisor();
+
+  const std::function<void()> child = [&] {
+    // The mounts were copied into a mount namespace that a less privileged
+    // user namespace owns, so the flags that they have cannot be cleared.
+    TEST_CHECK_ERRNO(MountSetattr(AT_FDCWD, path, 0, 0, MOUNT_ATTR_NOSUID),
+                     EPERM);
+    TEST_CHECK_ERRNO(MountSetattr(AT_FDCWD, sub, 0, 0, MOUNT_ATTR_RDONLY),
+                     EPERM);
+    // The atime mode cannot change either.
+    TEST_CHECK_ERRNO(
+        MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_NOATIME, MOUNT_ATTR__ATIME),
+        EPERM);
+    // The atime mode that the mount has can be requested: relatime on Linux.
+    // gVisor updates atime as with strictatime and does not support relatime,
+    // so it fails that request without checking the lock.
+    if (gvisor) {
+      TEST_CHECK_ERRNO(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_RELATIME,
+                                    MOUNT_ATTR__ATIME),
+                       EINVAL);
+      TEST_CHECK_SUCCESS(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_STRICTATIME,
+                                      MOUNT_ATTR__ATIME));
+    } else {
+      TEST_CHECK_SUCCESS(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_RELATIME,
+                                      MOUNT_ATTR__ATIME));
+      TEST_CHECK_ERRNO(MountSetattr(AT_FDCWD, path, 0, MOUNT_ATTR_STRICTATIME,
+                                    MOUNT_ATTR__ATIME),
+                       EPERM);
+    }
+    // The mounts are checked in order, the target first.
+    const int writer = open(file.c_str(), O_CREAT | O_WRONLY, 0644);
+    TEST_CHECK_SUCCESS(writer);
+    TEST_CHECK_ERRNO(MountSetattr(AT_FDCWD, path, AT_RECURSIVE,
+                                  MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOEXEC),
+                     EBUSY);
+    TEST_CHECK_SUCCESS(close(writer));
+    // If the change is not allowed for one mount, no mount changes.
+    TEST_CHECK_ERRNO(MountSetattr(AT_FDCWD, path, AT_RECURSIVE,
+                                  MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOEXEC),
+                     EPERM);
+    struct statfs st;
+    TEST_CHECK_SUCCESS(statfs(path.c_str(), &st));
+    TEST_CHECK((st.f_flags & kMountAttrStatfsFlags) == (ST_NOSUID | ST_NODEV));
+    TEST_CHECK_SUCCESS(statfs(sub.c_str(), &st));
+    TEST_CHECK((st.f_flags & kMountAttrStatfsFlags) == (ST_RDONLY | ST_NOEXEC));
+    // Flags that the mounts did not have can be set and cleared again.
+    TEST_CHECK_SUCCESS(
+        MountSetattr(AT_FDCWD, path, AT_RECURSIVE, MOUNT_ATTR_RDONLY, 0));
+    TEST_CHECK_ERRNO(open(file.c_str(), O_WRONLY), EROFS);
+    TEST_CHECK_SUCCESS(MountSetattr(AT_FDCWD, path, 0, 0, MOUNT_ATTR_RDONLY));
+    TEST_CHECK_SUCCESS(statfs(path.c_str(), &st));
+    TEST_CHECK((st.f_flags & kMountAttrStatfsFlags) == (ST_NOSUID | ST_NODEV));
+    // A clone of a mount keeps the locked flags.
+    const int tree =
+        open_tree(AT_FDCWD, path.c_str(),
+                  OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE);
+    TEST_CHECK_SUCCESS(tree);
+    TEST_CHECK_SUCCESS(MountSetattr(tree, "", AT_EMPTY_PATH | AT_RECURSIVE,
+                                    MOUNT_ATTR_RDONLY, 0, MS_PRIVATE));
+    TEST_CHECK_ERRNO(
+        MountSetattr(tree, "", AT_EMPTY_PATH, 0, MOUNT_ATTR_NOSUID), EPERM);
+    TEST_CHECK_SUCCESS(fstatfs(tree, &st));
+    TEST_CHECK((st.f_flags & kMountAttrStatfsFlags) ==
+               (ST_RDONLY | ST_NOSUID | ST_NODEV));
+    TEST_CHECK_SUCCESS(close(tree));
+  };
+  EXPECT_THAT(InForkedUserMountNamespace([] {}, child),
+              IsPosixErrorOkAndHolds(0));
+
+  // The flags are not locked in the mount namespace that owns the mounts.
+  EXPECT_THAT(
+      MountSetattr(AT_FDCWD, sub, 0, 0, MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOEXEC),
+      SyscallSucceeds());
+  EXPECT_THAT(MountFlags(sub), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountSetattrTest, MountSetattrDetachedTreeInChildUserNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const dir_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "", MNT_DETACH));
+  int treefd = open_tree(AT_FDCWD, dir.path().c_str(),
+                         OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+  ASSERT_THAT(treefd, SyscallSucceeds());
+  const FileDescriptor tree(treefd);
+  ASSERT_THAT(MountSetattr(tree.get(), "", AT_EMPTY_PATH,
+                           MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID, 0),
+              SyscallSucceeds());
+
+  // The flags of the clone were set in the user namespace that owns it, so
+  // they are not locked for the holder of its file descriptor.
+  const std::function<void()> child = [&] {
+    TEST_CHECK_SUCCESS(MountSetattr(tree.get(), "", AT_EMPTY_PATH, 0,
+                                    MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID));
+    struct statfs st;
+    TEST_CHECK_SUCCESS(fstatfs(tree.get(), &st));
+    TEST_CHECK((st.f_flags & kMountAttrStatfsFlags) == 0);
+    // The tree cannot be cloned from another mount namespace.
+    TEST_CHECK_ERRNO(
+        open_tree(tree.get(), "",
+                  OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH),
+        EINVAL);
+  };
+  EXPECT_THAT(InForkedUserMountNamespace([] {}, child),
+              IsPosixErrorOkAndHolds(0));
 }
 
 }  // namespace

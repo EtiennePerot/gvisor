@@ -16,8 +16,10 @@ package vfs
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -797,6 +799,67 @@ func BenchmarkSaveMounts(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				runtime.KeepAlive(vfs.saveMounts())
+			}
+		})
+	}
+}
+
+// TestCheckBeginWriteWaitsForUndoableReadOnly checks that a writer that finds a
+// mount read-only while SetMountAttrAt may still undo the change waits until
+// the change is kept or undone.
+func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
+	for _, undo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("undo=%t", undo), func(t *testing.T) {
+			var mnt Mount
+			mnt.readOnlySeq.BeginWrite()
+			if err := mnt.setReadOnlyLocked(true); err != nil {
+				t.Fatalf("setReadOnlyLocked(true) failed: %v", err)
+			}
+			errc := make(chan error, 1)
+			go func() {
+				errc <- mnt.CheckBeginWrite()
+			}()
+			// Wait until the writer has found mnt read-only. A writer that
+			// returns without waiting may undo its increment of mnt.writers
+			// before this loop sees it, so also check errc.
+			deadline := time.Now().Add(10 * time.Second)
+			for mnt.writers.Load() != math.MinInt64+1 {
+				select {
+				case err := <-errc:
+					t.Fatalf("CheckBeginWrite returned %v before the change was kept or undone", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("writer did not find mnt read-only: writers = %#x", mnt.writers.Load())
+				}
+				runtime.Gosched()
+			}
+			select {
+			case err := <-errc:
+				t.Fatalf("CheckBeginWrite returned %v before the change was kept or undone", err)
+			case <-time.After(10 * time.Millisecond):
+			}
+			// Writers of other read-only mounts do not wait.
+			var other Mount
+			if err := other.setReadOnlyLocked(true); err != nil {
+				t.Fatalf("setReadOnlyLocked(true) failed: %v", err)
+			}
+			if err := other.CheckBeginWrite(); err != linuxerr.EROFS {
+				t.Fatalf("CheckBeginWrite of another mount: got %v, want %v", err, linuxerr.EROFS)
+			}
+			var want error = linuxerr.EROFS
+			wantWriters := int64(math.MinInt64)
+			if undo {
+				mnt.setReadOnlyLocked(false)
+				want = nil
+				wantWriters = 1
+			}
+			mnt.readOnlySeq.EndWrite()
+			if err := <-errc; err != want {
+				t.Fatalf("CheckBeginWrite: got %v, want %v", err, want)
+			}
+			if got := mnt.writers.Load(); got != wantWriters {
+				t.Errorf("writers: got %#x, want %#x", got, wantWriters)
 			}
 		})
 	}
