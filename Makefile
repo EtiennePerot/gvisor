@@ -913,23 +913,38 @@ website-deploy: website-push ## Deploy a new version of the website.
 ##
 ## Webhook helpers.
 ##
-##   The webhook is built locally.
-##     WEBHOOK_IMAGE - The name of the container image.
+##   WEBHOOK_IMAGE - Docker image reference, with an optional registry and tag.
 ##
 WEBHOOK_IMAGE := gcr.io/gvisor-presubmit/webhook
 
-webhook-build: ## Build the webhookimage locally.
-	@$(call run,//webhook:image,$(WEBHOOK_IMAGE))
+ifeq ($(DOCKER_BUILD),true)
+webhook_docker_env = env DOCKER_HOST="unix://$(DOCKER_SOCKET)"
+endif
+
+webhook-build: ## Build and load the webhook image into the local Docker daemon.
+	@$(call wrapper,$(webhook_docker_env) $(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //webhook:load -- --tag "$(WEBHOOK_IMAGE)")
 .PHONY: webhook-build
 
-webhook-push: webhook-build ## Push a new image.
-	@docker push $(WEBHOOK_IMAGE)
-.PHONY: website-push
+webhook-push: webhook-build ## Push the local image with the host Docker client.
+	@docker push "$(WEBHOOK_IMAGE)"
+.PHONY: webhook-push
 
-webhook-update: test/kubernetes/gvisor-injection-admission-webhook.yaml.in
-	@WEBHOOK=$(WEBHOOK_IMAGE):$$($(call run,//webhook:image,$(WEBHOOK_IMAGE)) | cut -d':' -f2) && \
-	INIT=$(call remote_image,certs):$(call tag,certs) && \
-	cat $< | sed -e "s|%WEBHOOK%|$${WEBHOOK}|g" | sed -e "s|%INIT%|$${INIT}|g" > test/kubernetes/gvisor-injection-admission-webhook.yaml
+# Docker may change the manifest format on push while preserving the config.
+webhook_manifest_digest = \
+  if type == "array" then error("webhook-update requires a single-platform image, got a manifest list") \
+  elif (.OCIManifest // .SchemaV2Manifest).config.digest != $$config then \
+    error("published image differs from this build. Run make webhook-push") \
+  else .Descriptor.digest | select(length > 0) end
+
+webhook-update: test/kubernetes/gvisor-injection-admission-webhook.yaml.in ## Pin the published image matching this build.
+	@$(call wrapper,$(BAZEL) build $(BASE_OPTIONS) $(BAZEL_OPTIONS) --remote_download_outputs=toplevel //webhook:manifest)
+	@set -euo pipefail; \
+	manifest=$$( $(call wrapper,$(BAZEL) cquery $(BASE_OPTIONS) $(BAZEL_OPTIONS) --output=files //webhook:manifest) ); \
+	config=$$( $(call wrapper,cat -- "$$manifest") | jq -er '.config.digest | strings | select(length > 0)' ); \
+	digest=$$(docker manifest inspect --verbose "$(WEBHOOK_IMAGE)" | \
+	    jq -er --arg config "$$config" '$(webhook_manifest_digest)'); \
+	sed -e "s|%WEBHOOK%|$(WEBHOOK_IMAGE)@$$digest|g" \
+	    -e "s|%INIT%|$(call remote_image,certs):$(call tag,certs)|g" "$<" > "$(patsubst %.in,%,$<)"
 .PHONY: webhook-update
 
 ## Syzkaller smoke test.
