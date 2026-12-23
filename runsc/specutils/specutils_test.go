@@ -1812,6 +1812,71 @@ func TestMountConfs(t *testing.T) {
 	}
 }
 
+func TestOpenMountTarget(t *testing.T) {
+	dir := realTempDir(t)
+	work := filepath.Join(dir, "work")
+	for _, d := range []string{filepath.Join(work, "sub"), filepath.Join(work, "..sub"), filepath.Join(dir, "outside")} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("os.MkdirAll(%q) failed: %v", d, err)
+		}
+	}
+	if err := os.Symlink("sub", filepath.Join(work, "to-sub")); err != nil {
+		t.Fatalf("os.Symlink() failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "file"), nil, 0644); err != nil {
+		t.Fatalf("os.WriteFile() failed: %v", err)
+	}
+	t.Chdir(work)
+	for _, tc := range []struct {
+		name string
+		dst  string
+		// wantErr is text of the error.
+		// Empty means success.
+		wantErr string
+	}{
+		{name: "relative", dst: "sub"},
+		// A name that starts with `..` is not a `..` component.
+		{name: "name-with-dots", dst: "..sub"},
+		{name: "absolute", dst: filepath.Join(work, "sub")},
+		// A mount point can be a file.
+		{name: "file", dst: "file"},
+		// A link of procfs is a symlink too.
+		{name: "below-procfs-link", dst: fmt.Sprintf("/proc/%d/cwd/sub", os.Getpid()), wantErr: "is a symlink"},
+		{name: "symlink", dst: "to-sub", wantErr: "is a symlink"},
+		{name: "below-symlink", dst: "to-sub/x", wantErr: "is a symlink"},
+		// The destination must be a clean path that goes down.
+		{name: "dot", dst: ".", wantErr: "is not a clean path"},
+		{name: "dot-dot", dst: "..", wantErr: "is not a clean path"},
+		{name: "dot-dot-first", dst: "../outside", wantErr: "is not a clean path"},
+		{name: "dot-dot-last", dst: "sub/..", wantErr: "is not a clean path"},
+		{name: "absolute-dot-dot-last", dst: work + "/sub/..", wantErr: "is not a clean path"},
+		{name: "absolute-slash-last", dst: work + "/", wantErr: "is not a clean path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fd, path, err := OpenMountTarget(tc.dst, "")
+			if err == nil {
+				defer unix.Close(fd)
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("OpenMountTarget(%q) err = %v, want an error with %q", tc.dst, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("OpenMountTarget(%q) failed: %v", tc.dst, err)
+			}
+			want, err := filepath.Abs(tc.dst)
+			if err != nil {
+				t.Fatalf("filepath.Abs(%q) failed: %v", tc.dst, err)
+			}
+			if got, err := os.Readlink(path); err != nil || got != want {
+				t.Errorf("os.Readlink(%q) = %q, %v, want %q", path, got, err, want)
+			}
+		})
+	}
+}
+
 func TestApplyResolvedMounts(t *testing.T) {
 	// Mounts without a config are between the two mounts that are not
 	// directories, so that config and mount indices differ.

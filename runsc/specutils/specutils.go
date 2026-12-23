@@ -1080,18 +1080,14 @@ func CreateMountPointFile(dst string) error {
 	return nil
 }
 
-// ErrSymlinkMount is returned by SafeMount when the mount destination is found
-// to be a symlink.
+// ErrSymlinkMount is returned by SafeMount and OpenMountTarget when a
+// component of the mount destination is found to be a symlink.
 type ErrSymlinkMount struct {
 	error
 }
 
-// SafeMount is like unix.Mount, but will fail if dst is a symlink. procPath is
-// the path to procfs. If it is "", procfs is assumed to be mounted at /proc.
-//
-// SafeMount can fail when dst contains a symlink. However, it is called in the
-// normal case with a destination consisting of a known root (/proc/root) and
-// symlink-free path (from resolveSymlink).
+// SafeMount is like `unix.Mount`, but fails if `dst` has a symlink component.
+// `procPath` is the path to procfs. Empty means `/proc`.
 func SafeMount(src, dst, fstype string, flags uintptr, data, procPath string) error {
 	fd, safePath, err := OpenMountTarget(dst, procPath)
 	if err != nil {
@@ -1105,33 +1101,34 @@ func SafeMount(src, dst, fstype string, flags uintptr, data, procPath string) er
 	return nil
 }
 
-// OpenMountTarget pins dst and verifies its path through procfs. The caller
-// owns the returned O_PATH FD and can mount through its procfs path.
+// OpenMountTarget pins `dst` without following symlinks in any component.
+// This guards against a mount over the target of a symlink.
+// `dst` must be a clean path, and not `.` or a path with `..`.
+// Returns an `O_PATH` FD owned by the caller, and its procfs path to mount
+// through.
 func OpenMountTarget(dst, procPath string) (int, string, error) {
-	// Open the destination.
-	fd, err := unix.Open(dst, unix.O_PATH|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return -1, "", fmt.Errorf("failed to safely mount: Open(%s, _, _): %w", dst, err)
+	if filepath.Clean(dst) != dst || dst == "." || dst == ".." || strings.HasPrefix(dst, "../") {
+		return -1, "", fmt.Errorf("failed to safely mount: %q is not a clean path, or is \".\" or has a \"..\" component", dst)
 	}
-
-	// Use /proc/self/fd/ to verify that we opened the intended destination. This
-	// guards against dst being a symlink, in which case we could accidentally
-	// mount over the symlink's target.
+	how := unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	}
+	if !filepath.IsAbs(dst) {
+		// Refuse paths that lead above the working directory.
+		how.Resolve |= unix.RESOLVE_BENEATH
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, dst, &how)
+	if err == unix.ELOOP {
+		return -1, "", &ErrSymlinkMount{fmt.Errorf("failed to safely mount: a component of %q is a symlink", dst)}
+	}
+	if err != nil {
+		return -1, "", fmt.Errorf("failed to safely mount: Openat2(%q): %w", dst, err)
+	}
 	if procPath == "" {
 		procPath = "/proc"
 	}
-	safePath := filepath.Join(procPath, "self/fd", strconv.Itoa(fd))
-	target, err := os.Readlink(safePath)
-	if err != nil {
-		unix.Close(fd)
-		return -1, "", fmt.Errorf("failed to safely mount: Readlink(%s): %w", safePath, err)
-	}
-	if dst != target {
-		unix.Close(fd)
-		return -1, "", &ErrSymlinkMount{fmt.Errorf("failed to safely mount: expected to open %s, but found %s", dst, target)}
-	}
-
-	return fd, safePath, nil
+	return fd, filepath.Join(procPath, "self/fd", strconv.Itoa(fd)), nil
 }
 
 // RetryEintr retries the function until an error different than EINTR is
