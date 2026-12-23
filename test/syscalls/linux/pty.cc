@@ -163,8 +163,10 @@ PosixErrorOr<size_t> PollAndReadFd(int fd, void* buf, size_t count,
       return PosixError(EINVAL, absl::StrCat("Bad poll ret ", ret));
     }
 
-    ssize_t n =
-        ReadFd(fd, static_cast<char*>(buf) + completed, count - completed);
+    // Read only once. After a partial read, ReadFd reads again. If that read
+    // fails with EAGAIN, ReadFd returns -1 and discards the bytes it read.
+    ssize_t n = RetryEINTR(read)(fd, static_cast<char*>(buf) + completed,
+                                 count - completed);
     if (n < 0) {
       if (errno == EAGAIN) {
         // Linux sometimes returns EAGAIN from this read, despite the fact that
@@ -1547,9 +1549,7 @@ TEST_F(PtyTest, SwitchNoncanonToCanonNoNewlineBig) {
 // If the canonical input buffer is empty, and we switch to non-canonical
 // mode, the input buffer should not be readable.
 TEST_F(PtyTest, SwitchCanonToNoncanonEmptyInput) {
-  constexpr char kInput[] = "";
-  ASSERT_THAT(WriteFd(master_.get(), kInput, sizeof(kInput)),
-              SyscallSucceedsWithValue(sizeof(kInput)));
+  ASSERT_THAT(WriteFd(master_.get(), "", 0), SyscallSucceedsWithValue(0));
 
   DisableCanonical();
 
