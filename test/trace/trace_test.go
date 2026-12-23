@@ -16,6 +16,8 @@
 package trace
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
@@ -501,18 +503,12 @@ func checkSentryExec(msg test.Message) error {
 		// expected SHA256.
 		binaryPathForSha256 = "/bin/true"
 	}
-	out, err := exec.Command("sha256sum", binaryPathForSha256).CombinedOutput()
+	binary, err := os.ReadFile(binaryPathForSha256)
 	if err != nil {
-		return fmt.Errorf("Not able to calculate SHA256sum: %v", err)
+		return fmt.Errorf("Not able to read %q: %v", binaryPathForSha256, err)
 	}
-	want, _, _ := strings.Cut(string(out), " ")
-
-	got := ""
-	for _, b := range p.BinarySha256 {
-		got += fmt.Sprintf("%02x", b)
-	}
-	if want != got {
-		return fmt.Errorf("BinarySHA256, got: %q, want: %q", got, want)
+	if want := sha256.Sum256(binary); !bytes.Equal(p.BinarySha256, want[:]) {
+		return fmt.Errorf("BinarySHA256, got: %x, want: %x", p.BinarySha256, want)
 	}
 
 	if p.BinaryOverlayfsUpper {
