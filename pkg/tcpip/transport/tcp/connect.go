@@ -146,7 +146,7 @@ func (e *Endpoint) handleTimer(f func() tcpip.Error) {
 		}
 		e.lastError = err
 		e.lastErrorMu.Unlock()
-		e.cleanupLocked()
+		e.cleanupFailedOpenLocked()
 		e.setEndpointState(StateError)
 		e.mu.Unlock()
 		e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
@@ -1508,7 +1508,7 @@ func (e *Endpoint) handshakeFailed(err tcpip.Error) {
 		e.h.retransmitTimer.stop()
 	}
 	e.hardError = err
-	e.cleanupLocked()
+	e.cleanupFailedOpenLocked()
 	e.setEndpointState(StateError)
 }
 
