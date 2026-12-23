@@ -17,7 +17,6 @@ machine. This document explains how the project is run.
 *   [Communication channels](#communication-channels)
 *   [Code of Conduct](#code-of-conduct)
 *   [Security Response Team](#security-response-team)
-    *   [Security disclosure](#security-disclosure)
 *   [Voting](#voting)
     *   [Org-balanced voting](#org-balanced-voting)
 *   [When to evolve this governance](#when-to-evolve-this-governance)
@@ -196,12 +195,15 @@ announced ahead of time via the
 on the [community calendar](https://gvisor.dev/community/). Anyone can join.
 Time zones permitting, maintainers are expected to participate.
 
-Maintainers will also have closed meetings in order to discuss security reports
-or Code of Conduct violations. Such meetings should be scheduled by any
-maintainer on receipt of a security issue or Code of Conduct report. All current
-maintainers must be invited to such closed meetings, except, for a Code of
-Conduct report, maintainers who are excluded under the
+Maintainers will also have closed meetings in order to discuss Code of Conduct
+violations. Such meetings should be scheduled by any maintainer on receipt of a
+Code of Conduct report. All current maintainers must be invited to such closed
+meetings, except maintainers who are excluded under the
 [Code of Conduct](#code-of-conduct) section.
+
+The [Security Response Team](#security-response-team) has closed meetings in
+order to discuss security reports. The [security policy](SECURITY.md) specifies
+who can get information about an issue under embargo.
 
 ## Communication channels
 
@@ -219,9 +221,13 @@ The project maintains the following channels:
     and feature requests.
 *   [GitHub security advisories](https://github.com/gvisor/gvisor/security/advisories):
     **private** vulnerability reporting via GitHub. Reports are visible only to
-    the reporter and the Security Response Team until disclosed, subject to the
-    [security disclosure](#security-disclosure) policy below. They are private
-    so that vulnerabilities can be fixed before they are disclosed publicly.
+    the reporter, the Security Response Team, and the contributors that the
+    [security policy](SECURITY.md) permits, until disclosed. They are private so
+    that vulnerabilities can be fixed before they are disclosed publicly.
+*   [Security distributor list](g3doc/security_distributors.md): **private**
+    list for early notification of security issues under embargo. It is private
+    because its messages contain vulnerabilities that are not yet disclosed.
+    Organizations that meet the published criteria can apply.
 *   [gvisor-syzkaller](mailto:gvisor-syzkaller@googlegroups.com): **private**
     syzkaller bug tracking list. It is private because automated fuzzing reports
     may contain undisclosed vulnerabilities. Access is not limited to
@@ -267,32 +273,8 @@ expertise. The maintainers will review who is assigned to this at least once a
 year.
 
 The Security Response Team is responsible for handling all reports of security
-holes and breaches according to the [security policy](SECURITY.md), and for the
-disclosure process described below.
-
-### Security disclosure
-
-Security issues reach the team either through external reports filed as GitHub
-security advisories, or through internal project audits. Access to non-public
-advisories and to audit results is limited to the Security Response Team.
-
-Once the team becomes aware of a potential security issue, they will assess the
-scope and potential impact. If reported externally, they will determine a
-reasonable embargo period with the reporter.
-
-During the embargo period, the team will prioritize a fix for the security
-issue. They may choose to disclose the issue to additional trusted contributors
-in order to facilitate a fix, subjecting them to the embargo, or notify affected
-users in order to give them an advanced opportunity to mitigate the issue. The
-inclusion of specific users in this disclosure is left to the discretion of the
-maintainers and contributors involved, and depends on the scale of known project
-use and exposure.
-
-Once a fix is widely available or the embargo period ends, the team will make
-technical details about the vulnerability and associated fixes available.
-
-Please follow the [security issue reporting rules](SECURITY.md) when reporting
-security issues.
+holes and breaches. The [security policy](SECURITY.md) gives the rules for
+reports, embargo, and disclosure.
 
 ## Voting
 

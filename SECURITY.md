@@ -274,11 +274,174 @@ non-gVisor sandbox) and affect supported, non-experimental features:
 
 ## Security advisory access
 
-Policies for access to non-public security advisories, vulnerability embargo,
-and vulnerability disclosure are outlined in the
-[governance policy](GOVERNANCE.md).
+Only the Security Response Team, the reporter of an advisory, and the
+contributors that the [embargo policy](#embargo-policy) permits have access to a
+non-public security advisory. Only the Security Response Team has access to the
+non-public results of security audits. The [governance policy](GOVERNANCE.md)
+defines this team. The sections below give the rules for vulnerability embargo
+and vulnerability disclosure.
 
 [gvisor-security-advisories]: https://github.com/gvisor/gvisor/security/advisories
+
+## Embargo policy
+
+This policy applies to reports that the project receives on or after
+2026-12-21. Earlier reports keep the terms agreed with their reporters.
+
+### Which issues are under embargo
+
+Only issues that qualify for a CVE, as the table in
+[Security issues in scope for CVEs](#security-issues-in-scope-for-cves) shows,
+are under embargo. All other issues are fixed in public. A report is under
+embargo until the Security Response Team classifies it. If the report does not
+qualify for a CVE, it stays under embargo for a short time after that, as
+[Issues that do not qualify for a CVE](#issues-that-do-not-qualify-for-a-cve)
+specifies. An issue that is under the embargo of a different project stays
+private until that embargo ends. These rules also apply to issues that the
+project finds itself, for example in an audit. For such issues, the date of the
+report is the date when the Security Response Team learns of the issue.
+
+For an issue under the embargo of a different project, the rules of that
+project decide who can get the information and the disclosure date. The
+Security Response Team notifies the distributor list only if that project
+permits it. If those rules conflict with this policy, the rules of that project
+apply.
+
+The Security Response Team can share an issue under embargo with contributors
+who are necessary to make the fix. Until the disclosure time, these contributors
+must not give the information to persons who do not already have it.
+
+Before the disclosure time, nobody may publish the details of an issue under
+embargo, its fix, source code that contains the fix, or binaries that contain
+the fix, except as the
+[release rules](g3doc/security_distributors.md#what-can-be-released-before-the-disclosure-time)
+permit. This rule applies to the Security Response Team, to the contributors
+who get information about the issue, and to the members of the distributor
+list. The
+[member obligations](g3doc/security_distributors.md#member-obligations) specify
+what members can tell their users. The project asks the reporter to obey the
+same rule and to keep the issue confidential until the disclosure time.
+
+The Security Response Team assigns one of its members to each issue under
+embargo. This member is the contact for the reporter and sends the notifications
+to the distributor list.
+
+The fix is made and reviewed in the temporary private fork of the
+[GitHub security advisory][gvisor-security-advisories]. The fix is not public
+before the disclosure time.
+
+### Issues that do not qualify for a CVE
+
+If the Security Response Team decides that an issue does not qualify for a CVE,
+it tells the reporter the decision and the classification. Within 7 days of
+this message, the reporter can object one time, with new evidence. If the
+reporter objects, a member of the Security Response Team who did not make the
+first decision, or the full team if there is no such member, makes a second
+decision. If the second decision is that the issue qualifies for a CVE, the
+issue stays under embargo.
+
+The report is no longer under embargo when the reporter agrees with the
+decision, when the 7 days end without an objection, or when the second decision
+confirms the first. The Security Response Team then asks the reporter to open a
+public issue or pull request and closes the advisory. If the reporter does not
+open one within 7 days, the Security Response Team can open one. If there is no
+reporter, the report is no longer under embargo at the first decision, and the
+Security Response Team opens the public issue or pull request.
+
+If the issue is a vulnerability in a specific product or service that uses
+gVisor, and not in gVisor itself, the Security Response Team tells the reporter
+to report it to that organization first. The issue then follows the embargo of
+that organization.
+
+### Timeline
+
+```text
+Report     Classified        Fix approved   Public disclosure
+  |             |               (day 0)              (day 21)
+  |-max 7 days->|-- fix reviews -->|------- 21 days ------->|
+  |               max 7 days each  |
+  |                     notification and patch
+  |                     to the distributor list
+  |
+  |<--------- max 90 days, with or without a fix ---------->|
+  |<--- day 83, no fix: set the date ---->|<- min 7 days -->|
+```
+
+The limits in the diagram are rules. These rules also apply:
+
+-   Day 0 is the day when the Security Response Team approves the fix. On that
+    day, it sends the [notification](g3doc/security_distributors.md). A member
+    of the Security Response Team who is not the author of the fix must review
+    and approve it.
+-   The Security Response Team reviews each version of the fix within 7 days
+    after the author puts it in the advisory. The review approves the fix or
+    states the changes that approval needs.
+-   The Security Response Team posts the disclosure date and time on the
+    advisory and gives them in the notification.
+-   The 90-day limit applies before all other rules for the date, except the
+    rule for issues under the embargo of a different project.
+-   Unless a rule below gives a different date, the date is different from day
+    21 only if the Security Response Team and the reporter agree. The reporter
+    states in the report any limits on the disclosure date, and can ask for a
+    different date later. A limit or a request does not change the date by
+    itself. The Security Response Team agrees to a request that is reasonable,
+    for example for an issue that is also under the embargo of a different
+    project.
+-   After the notification, the date moves later only for a very good reason and
+    with the consensus of the Security Response Team.
+-   If the issue becomes public, or there is evidence of exploitation, the
+    Security Response Team discloses as soon as possible, with or without an
+    approved fix.
+-   If there is no reporter, or the reporter does not reply within 7 days of a
+    request from the Security Response Team, the Security Response Team decides
+    alone where these rules need the agreement of the reporter.
+-   When the disclosure time changes, the assigned member of the Security
+    Response Team immediately tells the new time to the reporter, and to the
+    distributor list if the list got a notification. If the time moves later,
+    the assigned member sends this message before the original time.
+-   Except for the 90-day limit, or when the issue becomes public or is
+    exploited, the project does not set a disclosure date before there is an
+    approved fix.
+-   If there is no approved fix, then no later than 83 days after the report
+    the Security Response Team sets the disclosure date and time at the 90-day
+    limit. At the same time, it sends a notification with the available
+    mitigations to the reporter and the distributor list. If a fix is approved
+    after that, the Security Response Team sends a second notification with the
+    fix to the list. The approval does not move the disclosure time later.
+
+### Public disclosure
+
+At the disclosure time, the Security Response Team merges the fix to `master`.
+The fix is then public. The Security Response Team then publishes releases that
+contain the fix, as the [release process](g3doc/release.md#embargo) specifies.
+When the releases are published, or at the disclosure time if there is no fix,
+the Security Response Team:
+
+-   publishes the [GitHub security advisory][gvisor-security-advisories] with
+    its CVE identifier;
+-   sends an announcement to
+    [gvisor-users](mailto:gvisor-users@googlegroups.com) and to
+    [oss-security](https://oss-security.openwall.org/wiki/mailing-lists/oss-security).
+
+### Security Response Team members and their employers
+
+A member of the Security Response Team must not give embargoed information to
+their employer, except through the distributor list. The employer then has the
+same obligations as all other members of the list.
+
+Each member of the Security Response Team and each contributor who has
+information about an issue under embargo has the same obligations as a member of
+the distributor list.
+
+## Distributor list
+
+A private list gives distributors and operators of gVisor early notification of
+issues under embargo, so that they can prepare fixes for their users. See the
+[security distributor list](g3doc/security_distributors.md) for the membership
+criteria, the application procedure, the members, and their obligations.
+
+When one person at a member organization receives the fix, the project treats
+the whole organization as having the fix.
 
 ## Information you must send as part of security vulnerability reports
 

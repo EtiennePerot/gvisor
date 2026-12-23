@@ -35,6 +35,14 @@ doc(
 )
 
 doc(
+    name = "security_distributors",
+    src = "security_distributors.md",
+    category = "Project",
+    permalink = "/security/distributors/",
+    weight = "31",
+)
+
+doc(
     name = "community",
     src = "community.md",
     category = "Project",
