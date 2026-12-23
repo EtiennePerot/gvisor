@@ -15,7 +15,7 @@
 // Package wordpress is a gVisor compatibility test for WordPress backed by MySQL.
 //
 // The WordPress and MySQL versions under test are pinned in
-// images/compatibility/wordpress/{wordpress,mysql}/Dockerfile.
+// MODULE.bazel.
 package wordpress
 
 import (

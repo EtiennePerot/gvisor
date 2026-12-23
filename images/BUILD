@@ -16,7 +16,6 @@ filegroup(
         "//images/benchmarks:sources",
         "//images/benchmarks/bun-spawn:sources",
         "//images/benchmarks/profile-helper:sources",
-        "//images/compatibility:sources",
         "//images/gpu/ollama/client:sources",
     ],
 )

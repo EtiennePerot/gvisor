@@ -7,16 +7,15 @@ To reduce iteration time, these tests are *not* a part of our CI/CD pipeline.
 
 ## Application versions
 
-The images used for each stack are in `images/compatibility/<application>`. The
-application version under test is determined by the Dockerfile present in these
-directories.
+The test image targets are in `images/compatibility/BUILD`. The image pulls in
+`MODULE.bazel` pin the application versions and platform manifests.
 
 ## Running
 
-First load the required images (built from `images/compatibility/...`):
+First load the required images:
 
 ```
-make load-compatibility_gitea
+make load-compatibility_gitea_gitea load-compatibility_gitea_postgres
 # or load every image at once. this can take a while:
 make load-compatibility
 ```

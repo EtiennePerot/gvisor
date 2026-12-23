@@ -16,7 +16,7 @@
 // MQTT broker.
 //
 // The Mosquitto version under test is pinned in
-// images/compatibility/mosquitto/mosquitto/Dockerfile.
+// MODULE.bazel.
 package mosquitto
 
 import (

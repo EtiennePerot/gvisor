@@ -15,7 +15,7 @@
 // Package keycloak is a gVisor compatibility test for Keycloak.
 //
 // The Keycloak version under test is pinned in
-// images/compatibility/keycloak/keycloak/Dockerfile.
+// MODULE.bazel.
 package keycloak
 
 import (

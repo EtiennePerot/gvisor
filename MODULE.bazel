@@ -424,6 +424,204 @@ img_pull(
     tag = "18.4",
 )
 
+img_pull(
+    name = "test_compatibility_gitea_amd64",
+    digest = "sha256:0b35a8706dd0171866ca4b787b53b272a519fff5ba7520ef4bddbe58121411f9",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "gitea/gitea",
+    tag = "1.26.2",
+)
+
+img_pull(
+    name = "test_compatibility_gitea_arm64",
+    digest = "sha256:7bae791181c231e42f32aa7ff2890454946c70a1438645882a3e4f6c98c2ad5f",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "gitea/gitea",
+    tag = "1.26.2",
+)
+
+img_pull(
+    name = "test_compatibility_gitea_postgres_amd64",
+    digest = "sha256:9a70e4d1c03a5066080292db2dd95ee3965d3651316e21989fa0935afb8ce8ca",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/postgres",
+    tag = "16.4",
+)
+
+img_pull(
+    name = "test_compatibility_gitea_postgres_arm64",
+    digest = "sha256:f6a3e92973e341fb60ad892159e2089711f3ce3ba5a1ea99dff58d6aeb443241",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/postgres",
+    tag = "16.4",
+)
+
+img_pull(
+    name = "test_compatibility_kafka_amd64",
+    digest = "sha256:ccd1314e47ec76909e01f86308b4dcf2064f19f7c89759234322314b0e319e26",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "apache/kafka",
+    tag = "4.3.1",
+)
+
+img_pull(
+    name = "test_compatibility_kafka_arm64",
+    digest = "sha256:c2b5172ab20d66381ec1729796a410fd611135821994526d4d42d2f256054af3",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "apache/kafka",
+    tag = "4.3.1",
+)
+
+img_pull(
+    name = "test_compatibility_keycloak_amd64",
+    digest = "sha256:22c8cf9e79af88d320499c93994bb2c319ca255092d8ae7c7a45dd46d68192e2",
+    layer_handling = "eager",
+    registries = ["quay.io"],
+    repository = "keycloak/keycloak",
+    tag = "26.6.4",
+)
+
+img_pull(
+    name = "test_compatibility_keycloak_arm64",
+    digest = "sha256:e01d6e9c68cdfcc1f5518ad2722ab6e8a827ad10ea3143818b4885625908f05a",
+    layer_handling = "eager",
+    registries = ["quay.io"],
+    repository = "keycloak/keycloak",
+    tag = "26.6.4",
+)
+
+img_pull(
+    name = "test_compatibility_mosquitto_amd64",
+    digest = "sha256:8c7d1b58606baca19f7e5ccbaececac9a92f34ae6c56e7ce3b8f78a05cf98210",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/eclipse-mosquitto",
+    tag = "2.0.22",
+)
+
+img_pull(
+    name = "test_compatibility_mosquitto_arm64",
+    digest = "sha256:49175e3b4f7609389193c86525f3f235b236b0843cae27960a62fad6649eeebf",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/eclipse-mosquitto",
+    tag = "2.0.22",
+)
+
+img_pull(
+    name = "test_compatibility_nextcloud_amd64",
+    digest = "sha256:d9e45dcd6b4bb7ea17b956ca79c4a769dbcd68c2852d70d37fe747cb3aa735a1",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/nextcloud",
+    tag = "34.0.0",
+)
+
+img_pull(
+    name = "test_compatibility_nextcloud_arm64",
+    digest = "sha256:51a460d9ca5891e9eb8ea75e2c5730482252de21e966a337c8612896574fbb2d",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/nextcloud",
+    tag = "34.0.0",
+)
+
+img_pull(
+    name = "test_compatibility_rabbitmq_amd64",
+    digest = "sha256:fc486b63d4416c0ffba886ac1c97605e9e9d0d9ecc6de68db6a284b93d3d3952",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/rabbitmq",
+    tag = "4.3.2-management",
+)
+
+img_pull(
+    name = "test_compatibility_rabbitmq_arm64",
+    digest = "sha256:50a22d20fe8232c5bb6d55badc27a05c1e00631c45127670c47a5c90011f37b8",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/rabbitmq",
+    tag = "4.3.2-management",
+)
+
+img_pull(
+    name = "test_compatibility_redis_amd64",
+    digest = "sha256:5d2c689b4b55fc3fab4b0cc8aaa950f85b508c76c1e0f35a90d8f411d55a8b2b",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/redis",
+    tag = "8.8.0",
+)
+
+img_pull(
+    name = "test_compatibility_redis_arm64",
+    digest = "sha256:60e8bb8da065f2d1939331f0b85a129fa1cc081dd76ab5c0defb42eb1108076d",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/redis",
+    tag = "8.8.0",
+)
+
+img_pull(
+    name = "test_compatibility_valkey_amd64",
+    digest = "sha256:d7a741fd71c38f2043d1cfdfb2b1e05fc4ce804d3779c2d17b47905ecc79302a",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "valkey/valkey",
+    tag = "9.0.4",
+)
+
+img_pull(
+    name = "test_compatibility_valkey_arm64",
+    digest = "sha256:176142f9bddb49561609f8b55b662825527f92e23d8b1ca56cbc52c5932abdff",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "valkey/valkey",
+    tag = "9.0.4",
+)
+
+img_pull(
+    name = "test_compatibility_wordpress_mysql_amd64",
+    digest = "sha256:b09034342b94a61117ccbf223a4c20f1eef060fcf11b6a721126a9a15286ea3b",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/mysql",
+    tag = "9.7.1",
+)
+
+img_pull(
+    name = "test_compatibility_wordpress_mysql_arm64",
+    digest = "sha256:67818b6f65e184dd1660f018cd0504d32101dd07855d4fcf395135d337c9a619",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/mysql",
+    tag = "9.7.1",
+)
+
+img_pull(
+    name = "test_compatibility_wordpress_amd64",
+    digest = "sha256:f2bf6bf5a736312c1b1cea66943aaef3729f36dd676c265d258efd5114639287",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/wordpress",
+    tag = "7.0.0-php8.4-apache",
+)
+
+img_pull(
+    name = "test_compatibility_wordpress_arm64",
+    digest = "sha256:8da2cedc8ee15b1c8576bb188aa6f2fce191e85259f90ad4fd468c795d1af043",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/wordpress",
+    tag = "7.0.0-php8.4-apache",
+)
+
 # The profiling DaemonSet runs GNU rm --one-file-system on a host mount.
 img_pull(
     name = "profile_helper_ubuntu",

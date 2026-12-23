@@ -15,7 +15,7 @@
 // Package kafka is a gVisor compatibility test for Apache Kafka (KRaft mode).
 //
 // The Kafka version under test is pinned in
-// images/compatibility/kafka/kafka/Dockerfile.
+// MODULE.bazel.
 package kafka
 
 import (

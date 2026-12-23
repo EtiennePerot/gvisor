@@ -16,7 +16,7 @@
 // MariaDB.
 //
 // The version under test is pinned in
-// images/compatibility/nextcloud/nextcloud/Dockerfile.
+// MODULE.bazel.
 package nextcloud
 
 import (

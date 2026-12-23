@@ -15,7 +15,7 @@
 // Package redis is a gVisor compatibility test for Redis.
 //
 // The Redis version under test is pinned in
-// images/compatibility/redis/redis/Dockerfile.
+// MODULE.bazel.
 package redis
 
 import (

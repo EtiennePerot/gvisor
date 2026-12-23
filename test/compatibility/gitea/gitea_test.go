@@ -14,7 +14,7 @@
 
 // Package gitea is a gVisor compatibility test for Gitea backed by PostgreSQL.
 //
-// The Gitea version under test is specified in images/compatibility/gitea/Dockerfile.
+// The Gitea version under test is specified in MODULE.bazel.
 package gitea
 
 import (

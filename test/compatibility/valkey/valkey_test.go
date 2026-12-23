@@ -15,7 +15,7 @@
 // Package valkey is a gVisor compatibility test for Valkey (a Redis fork).
 //
 // The Valkey version under test is pinned in
-// images/compatibility/valkey/valkey/Dockerfile.
+// MODULE.bazel.
 package valkey
 
 import (

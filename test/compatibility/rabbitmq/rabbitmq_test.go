@@ -15,7 +15,7 @@
 // Package rabbitmq is a gVisor compatibility test for RabbitMQ.
 //
 // The RabbitMQ version under test is pinned in
-// images/compatibility/rabbitmq/rabbitmq/Dockerfile.
+// MODULE.bazel.
 package rabbitmq
 
 import (
