@@ -177,11 +177,12 @@ func TestFailedHostWaiterRegistration(t *testing.T) {
 	if err := unix.Dup3(null, fds[0], unix.O_CLOEXEC); err != nil {
 		t.Fatal(err)
 	}
-	entry, ch := waiter.NewChannelEntry(waiter.EventIn)
+	// Add a new interest so the notifier attempts to update host epoll.
+	entry, ch := waiter.NewChannelEntry(waiter.EventOut)
 	if got, want := endpoint.EventRegister(&entry), error(unix.EPERM); !errors.Is(got, want) {
 		t.Fatalf("EventRegister: got %v, want %v", got, want)
 	}
-	endpoint.WaitQueue.Notify(waiter.EventIn)
+	endpoint.WaitQueue.Notify(waiter.EventIn | waiter.EventOut)
 	select {
 	case <-ready:
 	default:
