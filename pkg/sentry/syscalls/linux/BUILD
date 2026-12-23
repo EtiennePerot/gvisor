@@ -1,3 +1,4 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("//tools:defs.bzl", "go_library", "go_library_srcs", "go_test")
 
 package(
@@ -143,12 +144,16 @@ go_library_srcs(
     library = "@org_golang_x_sys//unix:go_default_library",
 )
 
-genrule(
+run_binary(
     name = "linux_syscalls_test",
     srcs = [":zsysnum_linux"],
     outs = ["linux_syscalls_test.go"],
-    cmd = "$(execpath //pkg/sentry/syscalls/linux/genlinuxsyscalls) --package=linux --out=$@ $(SRCS)",
-    tools = ["//pkg/sentry/syscalls/linux/genlinuxsyscalls"],
+    args = [
+        "--package=linux",
+        "--out=$(execpath linux_syscalls_test.go)",
+        "$(execpaths :zsysnum_linux)",
+    ],
+    tool = "//pkg/sentry/syscalls/linux/genlinuxsyscalls",
 )
 
 go_test(
