@@ -15,6 +15,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,10 +38,28 @@ func TestPassFDCLI(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer cleanup()
+			bundle, err = filepath.EvalSymlinks(bundle)
+			if err != nil {
+				t.Fatal(err)
+			}
+			relRoot, err := filepath.Rel(bundle, "/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec.Root.Path = relRoot
+			specJSON, err := json.Marshal(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundle, "config.json"), specJSON, 0644); err != nil {
+				t.Fatal(err)
+			}
+			bundleParent, bundle := filepath.Dir(bundle), filepath.Base(bundle)
 			id := testutil.RandomContainerID()
 			command := func(files []*os.File, args ...string) *exec.Cmd {
 				cmd := exec.Command(specutils.ExePath, append(conf.ToFlags(), args...)...)
 				cmd.ExtraFiles = files
+				cmd.Dir = bundleParent
 				return cmd
 			}
 			run := func(files []*os.File, args ...string) {
