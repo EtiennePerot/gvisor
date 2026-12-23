@@ -114,6 +114,7 @@ go_test(
         "list_test.go",
         "mitigate_test.go",
         "passfd_test.go",
+        "path_test.go",
         "pidfile_test.go",
         "ps_test.go",
         "read_test.go",

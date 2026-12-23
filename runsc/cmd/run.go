@@ -80,9 +80,11 @@ func (r *Run) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Sp
 		return id, r.spec, nil
 	}
 
-	if r.bundleDir == "" {
-		r.bundleDir = getwdOrDie()
+	bundleDir, err := absBundleDir(r.bundleDir)
+	if err != nil {
+		return "", nil, err
 	}
+	r.bundleDir = bundleDir
 	spec, err := specutils.ReadSpec(r.bundleDir, specutils.SpecOpts{Conf: conf, NoRootContainer: r.noRootContainer})
 	if err != nil {
 		return "", nil, fmt.Errorf("reading spec: %w", err)
