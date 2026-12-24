@@ -20,6 +20,17 @@ import (
 	"unsafe"
 )
 
+const (
+	// avx2MinLen is the shortest length for which we call `addBlocksAVX2`.
+	// For shorter buffers, the call can cost more than it saves.
+	avx2MinLen = 2048
+
+	// avx2MaxLen bounds the time that `addBlocksAVX2` runs for.
+	// The Go scheduler cannot preempt it.
+	// Longer buffers use the Go loop.
+	avx2MaxLen = 1 << 20
+)
+
 // Note: odd indicates whether initial is a partial checksum over an odd number
 // of bytes.
 func calculateChecksum(buf []byte, odd bool, initial uint16) (uint16, bool) {
@@ -85,6 +96,12 @@ func calculateChecksum(buf []byte, odd bool, initial uint16) (uint16, bool) {
 	if sliceAddr(buf)&4 != 0 {
 		acc += uint64(*(*uint32)(unsafe.Pointer(&buf[0])))
 		buf = buf[4:]
+	}
+	if len(buf) >= avx2MinLen {
+		if len(buf) <= avx2MaxLen && hasAVX2() {
+			acc = addBlocksAVX2(acc, buf)
+			buf = buf[len(buf)&^63:]
+		}
 	}
 
 	// Sum 64 bytes at a time. Beyond this point, additions to acc may
