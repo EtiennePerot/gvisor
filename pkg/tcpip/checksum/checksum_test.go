@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 )
 
@@ -116,6 +117,10 @@ func TestChecksum(t *testing.T) {
 		257,
 		1023,
 		1024,
+		avx2MinLen - 1,
+		avx2MinLen,
+		avx2MinLen + 7,
+		avx2MinLen + 8,
 	}
 	type testCase struct {
 		buf     []byte
@@ -149,10 +154,44 @@ func TestChecksum(t *testing.T) {
 						if got := Checksum(buf, tc.initial); got != want {
 							t.Fatalf("case %d: Checksum(%x, %#x) = %#x, want %#x", i, buf, tc.initial, got, want)
 						}
+						// The second `Add` starts on an odd byte.
+						want = old(buf, 0)
+						split := min(1, len(buf))
+						var c Checksumer
+						c.Add(buf[:split])
+						c.Add(buf[split:])
+						if got := c.Checksum(); got != want {
+							t.Fatalf("case %d: Checksumer of %x split at 1 = %#x, want %#x", i, buf, got, want)
+						}
 					}
 				})
 			}
 		})
+	}
+}
+
+// TestChecksumNearAVX2MaxLen tests lengths on both sides of `avx2MaxLen`.
+func TestChecksumNearAVX2MaxLen(t *testing.T) {
+	random := make([]byte, avx2MaxLen+16)
+	_, _ = rand.New(rand.NewSource(42)).Read(random)
+	for name, data := range map[string][]byte{
+		"random": random,
+		// All-ones bytes give the largest sums.
+		"ones": bytes.Repeat([]byte{0xff}, avx2MaxLen+16),
+	} {
+		for _, size := range []int{avx2MaxLen, avx2MaxLen + 8} {
+			for offset := 0; offset < 8; offset++ {
+				buf := data[offset : offset+size]
+				// `old` is correct only for short buffers.
+				want := uint16(0x1234)
+				for chunk := range slices.Chunk(buf, 1<<15) {
+					want = old(chunk, want)
+				}
+				if got := Checksum(buf, 0x1234); got != want {
+					t.Errorf("%s, size %d, offset %d: Checksum = %#x, want %#x", name, size, offset, got, want)
+				}
+			}
+		}
 	}
 }
 
@@ -194,7 +233,7 @@ func TestIncrementalChecksum(t *testing.T) {
 }
 
 func BenchmarkChecksum(b *testing.B) {
-	var bufSizes = []int{64, 128, 256, 512, 1024, 1500, 2048, 4096, 8192, 16384, 32767, 32768, 65535, 65536}
+	var bufSizes = []int{4, 8, 20, 40, 64, 128, 256, 512, 1024, 1500, 2048, 4096, 8192, 16384, 32767, 32768, 65535, 65536}
 
 	checkSumImpls := []struct {
 		fn   func([]byte, uint16) uint16
