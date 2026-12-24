@@ -22,6 +22,7 @@ go_library(
         "//pkg/coretag",
         "//pkg/cpuid",
         "//pkg/fd",
+        "//pkg/fsutil",
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/metric",
@@ -59,6 +60,7 @@ go_test(
     srcs = ["chroot_test.go"],
     embed = [":sentrycmd"],
     deps = [
+        "//runsc/boot/sentryapi",
         "//runsc/config",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",

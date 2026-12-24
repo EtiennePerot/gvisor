@@ -15,6 +15,7 @@
 package sentrycmd
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -24,6 +25,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -220,4 +222,59 @@ func writeFile(t *testing.T, fpath string, contents string) {
 	}
 	f.WriteString(contents)
 	f.Close()
+}
+
+// TestValidateOpenFDs checks which directory FDs `validateOpenFDs` accepts.
+func TestValidateOpenFDs(t *testing.T) {
+	openDir := func(dir string) int {
+		t.Helper()
+		fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("cannot open %q: %v", dir, err)
+		}
+		t.Cleanup(func() { _ = unix.Close(fd) })
+		return fd
+	}
+	selfFDDirFD := openDir("/proc/self/fd")
+	if err := validateOpenFDs(selfFDDirFD, nil); err != nil {
+		t.Errorf("no directory FD: got %v, expected no error", err)
+	}
+	if err := validateOpenFDs(-1, nil); !errors.Is(err, unix.EBADF) {
+		t.Errorf("no FD directory: got %v, expected %v", err, unix.EBADF)
+	}
+
+	// Make the list of the open FDs longer than one read of directory entries
+	// by `fsutil.ForEachDirent`, and ensure directories are last in the list.
+	for range 400 {
+		fd, err := unix.Dup(1)
+		if err != nil {
+			t.Fatalf("cannot duplicate FD 1: %v", err)
+		}
+		t.Cleanup(func() { _ = unix.Close(fd) })
+	}
+	passFDs := []sentryapi.FDMapping{{Host: openDir("/")}}
+	// The offset of `selfFDDirFD` is now after the last entry.
+	if err := validateOpenFDs(selfFDDirFD, passFDs); err != nil {
+		t.Errorf("passed directory FD: got %v, expected no error", err)
+	}
+	strayDirFD := openDir("/proc")
+	expected := fmt.Sprintf("FD %d is a directory for /proc", strayDirFD)
+	if err := validateOpenFDs(selfFDDirFD, passFDs); err == nil || err.Error() != expected {
+		t.Errorf("stray directory FD after a passed one: got %v, expected %q", err, expected)
+	}
+
+	otherDir := t.TempDir()
+	otherDirFD := openDir(otherDir)
+	writeFile(t, path.Join(otherDir, "0"), "")
+	expected = fmt.Sprintf("the FD directory (FD %d) does not list itself", otherDirFD)
+	if err := validateOpenFDs(otherDirFD, nil); err == nil || err.Error() != expected {
+		t.Errorf("directory that is not the FD directory: got %v, expected %q", err, expected)
+	}
+	// With an entry for `otherDirFD`, `otherDir` passes as the FD directory.
+	writeFile(t, path.Join(otherDir, strconv.Itoa(otherDirFD)), "")
+	// An FD that is closed after the listing has an entry, but is not open.
+	writeFile(t, path.Join(otherDir, strconv.Itoa(1<<30)), "")
+	if err := validateOpenFDs(otherDirFD, nil); err != nil {
+		t.Errorf("entry of an FD that is not open: got %v, expected no error", err)
+	}
 }
