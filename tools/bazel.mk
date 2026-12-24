@@ -44,10 +44,8 @@
 ##                              (default: no device file is exposed).
 ##
 ##   To opt out of these wrappers, set DOCKER_BUILD=false.
-ifneq ($(MAKECMDGOALS),)
-ifeq ($(filter-out help testlogs,$(MAKECMDGOALS)),)
+ifeq ($(MAKECMDGOALS),help)
 DOCKER_BUILD := false
-endif
 endif
 DOCKER_BUILD ?= true
 ifeq ($(DOCKER_BUILD),true)
@@ -411,11 +409,3 @@ clean: ## Cleans the bazel cache.
 
 runsc-race:
 	@$(call build,--config=race runsc:runsc-race)
-
-testlogs: ## Returns the most recent set of test logs.
-	@if test -f .build_events.json; then \
-	  cat .build_events.json | jq -r \
-	    'select(.testSummary?.overallStatus? | tostring | test("(FAILED|FLAKY|TIMEOUT)")) | "\(.id.testSummary.label) \(.testSummary.failed[].uri)"' | \
-	    sed -e 's|file://||'; \
-	fi
-.PHONY: testlogs

@@ -6,7 +6,12 @@ source .buildkite/hooks/libhook
 rm -f repo.key
 
 # Upload all relevant test failures.
-make -s testlogs 2>/dev/null | grep // | sort | uniq | (
+if [[ -f .build_events.json ]]; then
+  jq -r '
+    select(.testSummary?.overallStatus? | tostring | test("(FAILED|FLAKY|TIMEOUT)"))
+    | "\(.id.testSummary.label) \(.testSummary.failed[].uri | sub("^file://"; ""))"
+  ' .build_events.json
+fi | grep // | sort -u | (
   declare log_count=0
   while read target log; do
     if test -z "${target}"; then
